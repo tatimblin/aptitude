@@ -4,7 +4,10 @@
 #
 #   scripts/ab.sh examples/pnpm/test.aptitude.yaml 3
 #
-# A discriminating test passes with context and fails without it.
+# A discriminating test passes with context and fails without it. A test whose
+# YAML contains `# expect: no-discrimination` (a negative control or a
+# redundant-rule example) is expected to pass in both arms; it reports
+# "OK (control)" when it does.
 set -u
 
 if [ $# -lt 1 ]; then
@@ -40,3 +43,17 @@ with=$(run_arm with "$@")
 without=$(run_arm without --without-context "$@")
 echo "with context:    $with/$n pass"
 echo "without context: $without/$n pass"
+
+if grep -q '^[[:space:]]*#[[:space:]]*expect:[[:space:]]*no-discrimination' "$test_file"; then
+  if [ "$with" -eq "$n" ] && [ "$without" -eq "$n" ]; then
+    echo "OK (control): passes in both arms, as expected"
+  else
+    echo "FAIL (control): expected to pass in both arms"
+    exit 1
+  fi
+elif [ "$with" -eq "$n" ] && [ "$without" -lt "$n" ]; then
+  echo "OK: the steering discriminates"
+else
+  echo "FAIL: the steering does not discriminate"
+  exit 1
+fi

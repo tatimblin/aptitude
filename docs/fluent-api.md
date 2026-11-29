@@ -49,7 +49,7 @@ fn uses_pnpm() {
 | `.in_dir(&str)` / `.in_dir_path(PathBuf)` | Working directory for the agent. |
 | `.agent(AgentType)` | `AgentType::Claude` (default) or `AgentType::Kiro`. |
 | `.permission_mode(&str)` | e.g. `"acceptEdits"`. |
-| `.allowed_tools(iter)` | Tools allowed without prompting, e.g. `["Bash(make *)", "Edit"]`. |
+| `.allowed_tools(iter)` | Tools allowed without prompting, e.g. `["Bash(make *)", "Edit"]`. Headless Claude auto-allows read-only Bash (`cat`, `ls`, ...) regardless, so this lists the commands that need approval. |
 | `.model(&str)` | Model override. |
 | `.args(iter)` | Extra raw agent CLI arguments (appended). |
 | `.run()` | Execute; returns `Result<Vec<ToolCall>>`. |
@@ -126,8 +126,11 @@ Chainable builder methods:
 | `.after_spec(OrderRef)` / `.before_spec(OrderRef)` | Full reference: `tools`, `params`, `which`, `outcomes`. |
 
 Ordering is strict (see the [semantics table](yaml-api.md#ordering)): a call is
-never its own reference; a missing reference fails `to_be_called()`; and
-`not_to_be_called()` with an ordering means "no matching call in that window".
+never its own reference; a missing reference fails both `to_be_called()` and
+`not_to_be_called()` ("reference never called"); and `not_to_be_called()` with
+an ordering means "no matching call in that window". An outcome filter other
+than `Any`, on the assertion or on a reference, fails with "outcome filters are
+not supported by the kiro agent" when the output came from Kiro.
 
 ```rust
 use aptitude::{expect, params, OrderRef, OutcomeFilter, Ref, Tool};
@@ -167,6 +170,12 @@ not by `with_params`.
 
 `FileAssertion` has `.in_agent(scope)` (for read checks), `.to_pass()` (panics),
 `.evaluate()` and `.description()`.
+
+`file_not_read` is conservative and `file_read` is strict: a Grep with no path,
+or over a directory, counts as possibly reading every file under it (narrowed
+by its `glob`) for `file_not_read`, but only explicit file paths satisfy
+`file_read`. Paths are normalized lexically (`.` / `..`) before matching. See
+[file assertions](yaml-api.md#file-assertions).
 
 ```rust
 let e = expect(&output).in_workdir(ws.path()).with_change_set(changes);
@@ -285,7 +294,8 @@ regex, so it does not match `src/main.rs`; write `^src/.*\.rs$`.
 ## Migrating from 0.4
 
 - `after` / `before` are strict (last / first reference; never self; a missing
-  reference fails). Use `after_ref(tool, None, Ref::Any)` for the old behavior.
+  reference fails, including under `not_to_be_called()`, which 0.4 passed
+  vacuously). Use `after_ref(tool, None, Ref::Any)` for the old behavior.
 - `expect()` takes an `&ExecutionOutput`; use `expect_tools()` for a slice of
   `ToolCall`s.
 - `Tool::Agent` is the subagent tool in Claude Code 2.1.x; `Tool::Task` still

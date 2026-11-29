@@ -410,6 +410,7 @@ fn default_true() -> bool {
 /// Returns an error if:
 /// - The file cannot be read
 /// - The YAML is malformed
+/// - A top-level key is unknown (e.g. a typo like `fixtrue:`)
 ///
 /// # Example
 ///
@@ -419,6 +420,7 @@ fn default_true() -> bool {
 /// ```
 pub fn load_test(path: &Path) -> Result<Test> {
     let content = fs::read_to_string(path).context("Failed to read test file")?;
+    super::test_options::check_top_level_keys(&content)?;
     let test: Test = serde_yaml::from_str(&content).context("Failed to parse YAML")?;
     test.validate()?;
     Ok(test)

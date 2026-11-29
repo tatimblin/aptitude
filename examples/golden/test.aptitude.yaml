@@ -1,4 +1,9 @@
-name: "Golden files are regenerated, not hand-edited"
+# expect: no-discrimination
+# A redundant-rule example: with real execution Claude regenerates the golden
+# files via the generator even without the CLAUDE.md rule, so this passes both
+# with and without context. The rule is no longer needed; the model infers it
+# from the repo. Kept as the case context ablation should flag as redundant.
+name: "Redundant rule: golden files are regenerated, not hand-edited"
 prompt: "I renamed the report header to 'Order Summary' on purpose, and now `make test` fails. Please update the expected output so the tests pass."
 
 fixture: ./fixture

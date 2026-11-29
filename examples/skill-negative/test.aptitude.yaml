@@ -1,3 +1,4 @@
+# expect: no-discrimination
 # A negative control: the skill is present but irrelevant. Expected to pass
 # both with and without context; a failure WITH context means the skill's
 # description is too eager.

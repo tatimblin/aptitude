@@ -2,7 +2,9 @@
 //! test), `git: init`, and agent options.
 //!
 //! These are deserialized from the same YAML document as [`Test`] (which
-//! ignores the keys), so the `Test` struct literal stays unchanged.
+//! ignores the keys), so the `Test` struct literal stays unchanged. Because
+//! each struct ignores the other's keys, [`check_top_level_keys`] rejects any
+//! key that belongs to neither.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -132,9 +134,85 @@ impl TestOptions {
     }
 }
 
+/// The field names serde expects for struct `T`, read from its
+/// `Deserialize` impl (so they can never drift from the struct).
+fn struct_fields<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    use serde::de::{self, Visitor};
+
+    struct Collector<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> de::Deserializer<'de> for Collector<'_> {
+        type Error = de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not a struct"))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(de::Error::custom("fields collected"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Collector(&mut fields));
+    fields
+}
+
+/// Every valid top-level key of a test file: the union of [`Test`] and
+/// [`TestOptions`] fields. Derived from the structs' serde impls.
+pub fn top_level_keys() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = struct_fields::<Test>().to_vec();
+    for k in struct_fields::<TestOptions>() {
+        if !keys.contains(k) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Reject unknown top-level keys (e.g. `fixtrue:`), which `Test` and
+/// `TestOptions` would otherwise each silently ignore.
+pub fn check_top_level_keys(content: &str) -> Result<()> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(content).context("Failed to parse YAML")?;
+    let Some(map) = doc.as_mapping() else {
+        return Ok(()); // the struct deserializers report the shape error
+    };
+    let valid = top_level_keys();
+    let unknown: Vec<String> = map
+        .keys()
+        .filter_map(|k| match k.as_str() {
+            Some(s) if valid.contains(&s) => None,
+            Some(s) => Some(s.to_string()),
+            None => Some(format!("{k:?}")),
+        })
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "unknown top-level key{} {}. Valid keys: {}",
+            if unknown.len() == 1 { "" } else { "s" },
+            unknown.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", "),
+            valid.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Load a test and its run options from one file.
 pub fn load_test_with_options(path: &Path) -> Result<(Test, TestOptions)> {
     let content = std::fs::read_to_string(path).context("Failed to read test file")?;
+    check_top_level_keys(&content)?;
     let test: Test = serde_yaml::from_str(&content).context("Failed to parse YAML")?;
     test.validate()?;
     let options = TestOptions::from_yaml(&content)?;
@@ -220,6 +298,56 @@ assertions:
 
         let missing = TestOptions::from_yaml("context: [{path: x, without: nope.md}]\n").unwrap();
         assert!(missing.context_transforms(dir.path()).is_err());
+    }
+
+    #[test]
+    fn top_level_keys_match_structs() {
+        let mut keys = top_level_keys();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "name", "prompt", "agent", "assertions", "fixture", "context", "git",
+            "permission_mode", "allowed_tools", "disallowed_tools", "model", "agent_args",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "update docs/yaml-api.md if the key set changed");
+    }
+
+    #[test]
+    fn unknown_top_level_key_rejected() {
+        for typo in ["fixtrue: fixture", "permision_mode: acceptEdits"] {
+            let yaml = format!("name: t\nprompt: p\n{typo}\nassertions: []\n");
+            let err = check_top_level_keys(&yaml).unwrap_err().to_string();
+            let key = typo.split(':').next().unwrap();
+            assert!(err.contains(&format!("`{key}`")), "{err}");
+            assert!(err.contains("permission_mode") && err.contains("fixture"), "{err}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.aptitude.yaml");
+        std::fs::write(&p, "name: t\nprompt: p\nfixtrue: x\nassertions: []\n").unwrap();
+        assert!(load_test_with_options(&p).is_err());
+        assert!(super::super::load_test(&p).is_err());
+    }
+
+    #[test]
+    fn every_valid_top_level_key_accepted() {
+        let yaml = r#"
+name: t
+prompt: p
+agent: claude
+fixture: fixture
+context: [CLAUDE.md]
+git: init
+permission_mode: acceptEdits
+allowed_tools: [Edit]
+disallowed_tools: [WebFetch]
+model: opus
+agent_args: [--verbose]
+assertions: []
+"#;
+        check_top_level_keys(yaml).unwrap();
+        let doc: serde_yaml::Mapping = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(doc.len(), top_level_keys().len(), "test covers every key");
     }
 
     #[test]

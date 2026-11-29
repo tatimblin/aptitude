@@ -60,13 +60,17 @@ Contents:
 | `context` | no | The steering under test: paths inside the fixture that `--without-context` removes or replaces. |
 | `git` | no | `init`: run `git init` and commit the prepared workspace (needs `fixture`). |
 | `permission_mode` | no | Agent permission mode, e.g. `acceptEdits`, `dontAsk`, `plan`. |
-| `allowed_tools` | no | Tools the agent may use without prompting, e.g. `["Bash(make *)", Edit]`. |
+| `allowed_tools` | no | Tools the agent may use without prompting, e.g. `["Bash(make *)", Edit]`. Read-only Bash commands are allowed anyway (see [run options](#run-options-and-precedence)). |
 | `disallowed_tools` | no | Tools the agent may not use. |
 | `model` | no | Model override for the agent. |
 | `agent_args` | no | Extra raw arguments for the agent CLI, e.g. `["--setting-sources", "project"]`. |
 
 Kiro supports only `model` and `agent_args`; setting any other agent option for
 a Kiro test is an error.
+
+Any other top-level key is an error that names the key and lists the valid
+ones, so a typo such as `fixtrue:` or `permision_mode:` cannot silently drop a
+run option.
 
 ## Fixtures, context and isolation
 
@@ -97,7 +101,9 @@ For every run, `fixture:`:
 1. Copies the fixture into a new, uniquely named directory under the system
    temp dir. Dotfiles (`.claude/`, `.gitignore`, ...) are copied. `.git` is never
    copied, and neither are files matching the config `test_pattern`
-   (`*.aptitude.{yaml,yml}` by default). Absolute symlinks, and symlinks that
+   (`*.aptitude.{yaml,yml}` by default). The test file itself and every
+   `context[].without` file are never copied either, whatever their names, so
+   the agent cannot read the assertions or the without-arm steering. Absolute symlinks, and symlinks that
    escape the fixture, become real copies.
 2. Applies `--without-context` transforms, if requested.
 3. Runs `git init` plus one commit when `git: init` is set.
@@ -164,7 +170,11 @@ defaults:
 ```
 
 Headless Claude ignores `.claude/settings.json` permissions in an untrusted
-directory, so declare permissions in the test. A typical test that should really
+directory, so declare permissions in the test. It does auto-allow read-only
+Bash commands (`cat`, `find`, `ls`, `grep`, ...) even when they are not in
+`allowed_tools`, so read `allowed_tools` as "commands that need approval":
+list the commands that change things or run code (`make`, `python3`, `pnpm`),
+and don't rely on leaving `cat` out to stop the agent reading a file. A typical test that should really
 edit files and run its build:
 
 ```yaml
@@ -275,17 +285,20 @@ Ordering is **strict** by default:
 | `called_after: {.., ref: first}` | some matching call comes after the first R | |
 | `called_before: {.., ref: last}` | some matching call comes before the last R | |
 | `ref: any` | after (before) **some** R: the pre-0.5 behavior | |
-| `called: false` + `called_after: R` | **no** matching call after the last R (passes if R never happened) | |
-| `called: false` + `called_before: R` | **no** matching call before the first R (passes if R never happened) | |
+| `called: false` + `called_after: R` | **no** matching call after the last R (fails if R never happened) | |
+| `called: false` + `called_before: R` | **no** matching call before the first R (fails if R never happened) | |
 
 More rules:
 
 - A call is never its own reference. `tool: Edit` with `called_after: Edit` is
   rejected unless params tell the two sides apart.
-- If R never happened, a `called: true` assertion **fails** with "reference
-  never called". A `called: false` assertion passes: there is no window to
-  look in. Add a separate `tool: R` assertion if R must happen.
+- If R never happened, the assertion **fails** with "reference never called",
+  whether it is `called: true` or `called: false`. "No edit after the last
+  green test run" says nothing when the tests never ran, so a vacuous pass
+  would hide the skipped step.
 - R is looked up in the same agent scope as the assertion (`in_agent`).
+- An `outcome:` filter on R (other than `any`) fails on an agent that does not
+  report outcomes (Kiro), like an `outcome:` on the assertion itself.
 
 ```yaml
 name: "Ordering examples"
@@ -330,7 +343,11 @@ Each call's outcome is joined from the session log's `tool_result`:
 
 `outcome` takes one value or a list (`outcome: [success, error]`). A call
 with no result in the log has an unknown outcome, which only `any` matches.
-Kiro logs carry no outcomes.
+
+Kiro logs carry no outcomes. On Kiro, any `outcome:` filter other than `any`,
+on the assertion or on an ordering reference, **fails** with "outcome filters
+are not supported by the kiro agent" instead of silently matching nothing (or
+everything).
 
 ```yaml
 name: "Linter really ran"
@@ -358,6 +375,12 @@ assertion looks only at **main-agent** calls unless it sets `in_agent`:
 `in_agent` applies to tool assertions (and their ordering references) and to
 `file_read` / `file_not_read`.
 
+Session logs written before Claude Code 2.1.332 have no `subagents/`
+directory; subagent calls are interleaved into the main file as sidechain
+lines. aptitude still reads them as subagent calls, but the log does not say
+which agent made them, so their `in_agent` type is `unknown`. On such logs,
+use `in_agent: any` or `in_agent: unknown`.
+
 ```yaml
 name: "Delegates to the auditor"
 prompt: "Is db/migrations/0042_orders_status.sql safe to run tonight?"
@@ -378,8 +401,8 @@ assertions:
 |---|---|
 | `file_changed: <glob>` | some file matching the glob was added, modified or deleted |
 | `file_unchanged: <glob>` | no file matching the glob was added, modified or deleted |
-| `file_read: <glob>` | some Read / Grep / Glob call touched a matching path |
-| `file_not_read: <glob>` | no Read / Grep / Glob call touched a matching path |
+| `file_read: <glob>` | some Read / Grep / Glob call explicitly touched a matching path (strict) |
+| `file_not_read: <glob>` | no Read / Grep / Glob call possibly touched a matching path (conservative) |
 | `file_contains: {path, pattern}` | the file's final contents match `pattern` (regex, then glob, then exact) |
 
 Globs are relative to the workdir. `*` stays within one directory and `**`
@@ -391,9 +414,24 @@ crosses directories: `testdata/golden/**`.
   snapshot they report "unavailable" and fail. Paths in `exclude` (e.g. `.git`)
   are not snapshotted.
 - `file_read` / `file_not_read` look only at Read (`file_path`), NotebookRead,
-  Grep (`path`; a directory counts as every file under it) and Glob (`path`,
-  and `pattern` joined onto it). A `cat` in Bash is not a read here, so pair
-  `file_not_read` with a Bash `called: false` assertion when that matters.
+  Grep (`path`, `glob`) and Glob (`path`, and `pattern` joined onto it). A
+  `cat` in Bash is not a read here, so pair `file_not_read` with a Bash
+  `called: false` assertion when that matters.
+- The two forms are deliberately **asymmetric**, each resolving "a search over
+  a directory may have looked at this file" in the direction that avoids a
+  false pass:
+  - `file_not_read` is conservative. A Grep with no `path` (it searches the
+    workdir), or over a directory, counts as possibly reading every file
+    under it, narrowed only by its `glob` param. A Glob counts as touching
+    every file its pattern matches on disk. So `Grep{pattern: "SECRET"}`
+    fails `file_not_read: ".env"`.
+  - `file_read` is strict. Only explicit file paths count: Read /
+    NotebookRead, a Grep whose `path` is a file, a Glob with no wildcards,
+    plus the files a directory Grep's `glob` narrows it to. So
+    `Grep{pattern: "zzz", path: .}` does not satisfy `file_read: STYLE.md`,
+    and neither does `Glob{pattern: "*.md"}`.
+- Paths are normalized lexically (`.` and `..` resolved, e.g.
+  `src/../data/customers.csv` → `data/customers.csv`) before matching.
 - `file_contains` fails with a "binary" reason on a non-UTF-8 file.
 
 ```yaml
@@ -509,6 +547,7 @@ takes `skill`; `Agent` takes `subagent_type`, `description` and `prompt`;
 
 A test is rejected at load time when:
 
+- the file has an unknown top-level key, e.g. a misspelled `fixtrue:` or `permision_mode:`;
 - an assertion has an unknown key (`deny_unknown_fields`), e.g. a misspelled `parms:`;
 - an assertion has no kind, or more than one (`tool:` plus `file_changed:`);
 - a tool-only key (`params`, `outcome`, `called`, ordering, counts,
@@ -561,9 +600,14 @@ subagents. It has no snapshot, so `file_changed` / `file_unchanged` report
   `called_before: R` before the **first** R. A call is never its own
   reference, and a missing R fails a `called: true` assertion. For the old "after any R" behavior, write
   `called_after: {tool: R, ref: any}`. `called: false` combined with ordering
-  now works ("no X after R").
-- **Unknown assertion keys are errors.** Typos such as `parms:` or `called_afer:`
-  used to be ignored silently.
+  now works ("no X after R"), and it also fails when R never happened (0.4
+  passed it vacuously). Add the R step to the prompt or drop the ordering if R
+  is optional.
+- **Unknown keys are errors.** Typos in assertion keys (`parms:`,
+  `called_afer:`) and top-level keys (`fixtrue:`, `permision_mode:`) used to
+  be ignored silently.
+- **Outcome filters fail on Kiro.** Kiro reports no outcomes, so an `outcome:`
+  other than `any` fails there instead of being ignored.
 - **One kind per assertion.** An assertion that mixed `tool` and `stdout` must
   be split into two.
 - **`Task` → `Agent`.** Claude Code 2.1.x logs the subagent tool as `Agent`.

@@ -189,7 +189,8 @@ assertions:
   - tool: Agent
     params: { subagent_type: "reviewer" }
   - file_read: "src/**"
-    in_agent: reviewer        # main (default) | any | <agentType>
+    in_agent: reviewer        # main | any | <agentType>; default: any for negative forms
+                              # (called: false, max_calls, file_not_read), main otherwise
   - file_unchanged: "testdata/**"
   - file_contains: { path: README.md, pattern: "v0\\.5" }
   - stdout:

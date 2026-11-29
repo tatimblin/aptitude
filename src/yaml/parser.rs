@@ -184,7 +184,9 @@ pub struct Assertion {
     /// `denied`, `not_denied`, `any` (default).
     #[serde(default)]
     pub outcome: Option<OneOrMany<OutcomeFilter>>,
-    /// Agent scope: a subagent type, `any`, or `main` (default: main agent only).
+    /// Agent scope: a subagent type, `any`, or `main`. Default: every agent
+    /// for negative forms (`called: false`, the `max_calls` bound,
+    /// `file_not_read`), the main agent for everything else.
     #[serde(default)]
     pub in_agent: Option<String>,
     /// Assert a matching call comes after the LAST reference call (`ref: last`).

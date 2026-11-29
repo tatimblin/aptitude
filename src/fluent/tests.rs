@@ -701,9 +701,18 @@ fn test_in_agent_scope() {
         sub_call("Read", json!({"file_path": "/sub"}), "Explore"),
     ];
     let e = expect_tools(&calls);
-    // Default: main agent only.
-    assert!(e.tool(Tool::Bash).evaluate_not_called().passed);
+    // Negative default: every agent, so the subagent's Bash breaks the rule.
+    assert!(!e.tool(Tool::Bash).evaluate_not_called().passed);
+    assert!(e.tool(Tool::Bash).in_agent("main").evaluate_not_called().passed);
+    // Positive default: main agent only (exact counts too).
     assert!(e.tool(Tool::Read).times(1).evaluate().passed);
+    assert!(!e.tool(Tool::Bash).evaluate().passed);
+    // Upper bounds count every agent.
+    assert!(!e.tool(Tool::Read).at_most(1).evaluate().passed);
+    assert!(e.tool(Tool::Read).at_most(1).in_agent("main").evaluate().passed);
+    assert!(e.tool(Tool::Read).at_least(1).at_most(2).evaluate().passed);
+    e.tool(Tool::Read).nth_call(1).has_params(params! {"file_path" => "/main"});
+    assert!(e.tool(Tool::Read).try_nth_call(2).is_err());
     // any / type.
     assert!(e.tool(Tool::Bash).in_agent("any").evaluate().passed);
     assert!(e.tool(Tool::Bash).in_agent("general-purpose").evaluate().passed);
@@ -825,8 +834,10 @@ fn test_file_read_and_not_read_via_grep() {
 fn test_file_read_scope() {
     let calls = vec![sub_call("Read", json!({"file_path": "/w/secrets/a"}), "Explore")];
     let e = expect_tools(&calls).in_workdir("/w");
-    assert!(e.file_not_read("secrets/**").evaluate().passed, "main agent only by default");
+    assert!(!e.file_not_read("secrets/**").evaluate().passed, "every agent by default");
     assert!(!e.file_not_read("secrets/**").in_agent("any").evaluate().passed);
+    assert!(e.file_not_read("secrets/**").in_agent("main").evaluate().passed);
+    assert!(!e.file_read("secrets/*").evaluate().passed, "file_read: main agent by default");
     assert!(e.file_read("secrets/*").in_agent("Explore").evaluate().passed);
 }
 

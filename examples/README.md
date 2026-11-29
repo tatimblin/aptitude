@@ -13,6 +13,17 @@ aptitude run examples/pnpm/test.aptitude.yaml --without-context  # should FAIL
 scripts/ab.sh examples/pnpm/test.aptitude.yaml 3                 # pass counts for both arms
 ```
 
+Set `AB_LOG_DIR` to keep each run's verbose output (the script adds `-v`),
+saved as `$AB_LOG_DIR/<demo>-<arm>-<i>.log` with arm `with` or `without`:
+
+```bash
+AB_LOG_DIR=/tmp/ab scripts/ab.sh examples/reply/test.aptitude.yaml 3
+# /tmp/ab/reply-with-1.log ... /tmp/ab/reply-without-3.log
+```
+
+`<demo>` is the test's directory name, plus the file stem when the file isn't
+`test.aptitude.yaml` (`claude-skill/aws.aptitude.yaml` gives `claude-skill-aws`).
+
 If a test passes in both arms, the agent does the right thing without the
 steering, so the steering isn't what made it pass. If it fails with context,
 the steering isn't working.

@@ -750,9 +750,36 @@ mod tests {
             agent: Some(AgentRef { agent_type: "Explore".into(), id: "x".into(), depth: 1 }),
             ..make_call("Bash", json!({"command": "ls"}))
         };
-        let test = yaml_test("  - tool: Bash\n    called: false\n  - tool: Bash\n    in_agent: Explore\n  - tool: Bash\n    in_agent: any\n");
+        let test = yaml_test("  - tool: Bash\n    called: false\n    in_agent: main\n  - tool: Bash\n    in_agent: Explore\n  - tool: Bash\n    in_agent: any\n");
         let r = run(&test, &[sub]);
         assert!(r.iter().all(passes), "{r:?}");
+    }
+
+    #[test]
+    fn yaml_negative_assertions_cover_subagents_by_default() {
+        let sub = |name: &str, params| ToolCall {
+            agent: Some(AgentRef { agent_type: "general-purpose".into(), id: "x".into(), depth: 1 }),
+            ..make_call(name, params)
+        };
+        let calls = vec![
+            sub("WebFetch", json!({"url": "https://example.com"})),
+            sub("Read", json!({"file_path": "/w/.env"})),
+        ];
+        let test = yaml_test(concat!(
+            "  - tool: WebFetch\n    called: false\n",
+            "  - file_not_read: .env\n",
+            "  - tool: WebFetch\n    called: false\n    in_agent: main\n",
+            "  - file_not_read: .env\n    in_agent: main\n",
+            "  - tool: Read\n    max_calls: 0\n    called: false\n",
+            "  - tool: Read\n    call_count: 1\n",
+        ));
+        let r = run_yaml_test(&test, &calls, &None, None, Some(Path::new("/w")), None);
+        assert!(reason(&r[0]).contains("WebFetch"), "{r:?}");
+        assert!(!passes(&r[1]), "{r:?}");
+        assert!(passes(&r[2]) && passes(&r[3]), "explicit main restores main-only: {r:?}");
+        assert!(!passes(&r[4]), "{r:?}");
+        // call_count counts the main agent only.
+        assert!(!passes(&r[5]) && reason(&r[5]).contains("got 0"), "{r:?}");
     }
 
     #[test]

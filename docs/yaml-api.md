@@ -220,10 +220,10 @@ Any assertion may also carry an `id:`, a stable name used in reports and
 | `called` | `true` (default) or `false`. |
 | `params` | Map of parameter name to pattern. Every listed param must match. See [matching](#parameter-and-path-matching). |
 | `outcome` | Only calls that resolved this way. See [outcomes](#outcomes). |
-| `in_agent` | Whose calls: `main` (default), `any`, or a subagent type. See [subagents](#subagents-in_agent). |
+| `in_agent` | Whose calls: `main`, `any`, or a subagent type. The default depends on the form; see [subagents](#subagents-in_agent). |
 | `called_after` / `called_before` | Ordering against a reference call. See [ordering](#ordering). |
-| `call_count` | Exactly N matching calls. |
-| `min_calls` / `max_calls` | At least / at most N matching calls. |
+| `call_count` | Exactly N matching calls (main agent unless `in_agent` is set). |
+| `min_calls` / `max_calls` | At least / at most N matching calls. `min_calls` counts the main agent; `max_calls` counts every agent unless `in_agent` is set. |
 | `first_call_params` / `last_call_params` | Params of the first / last call of the tool(s). |
 | `nth_call_params` | `{n: {param: pattern}}`, params of the nth call (1-based). |
 
@@ -363,14 +363,38 @@ assertions:
 ### Subagents (`in_agent`)
 
 Calls made by subagents (Claude Code's `Agent` tool, formerly `Task`) are read
-from the session's `subagents/` transcripts and merged in time order. Each
-assertion looks only at **main-agent** calls unless it sets `in_agent`:
+from the session's `subagents/` transcripts and merged in time order.
 
 | `in_agent:` | Calls considered |
 |---|---|
-| `main` (default) | the main agent only |
+| `main` | the main agent only |
 | `any` | the main agent and every subagent |
 | `<agentType>` | only subagents of that type, e.g. `pg-lock-auditor` |
+
+Without `in_agent`, the scope depends on the form of the assertion. A rule
+that something must **not** happen covers every agent, so a subagent can't
+break it unnoticed. A claim that something **did** happen looks at the main
+agent, so a subagent can't satisfy it on the main agent's behalf.
+
+| Assertion form | Default scope |
+|---|---|
+| `called: false` (with or without ordering) | any agent |
+| `max_calls` (the upper bound) | any agent |
+| `file_not_read` | any agent |
+| `file_unchanged` / `file_changed` | the filesystem, so every agent's edits (no `in_agent`) |
+| `called: true` (default) | main |
+| `call_count` (exact) | main |
+| `min_calls` | main |
+| `called_after` / `called_before` (positive) | main |
+| `first_call_params` / `last_call_params` / `nth_call_params` | main |
+| `file_read` | main |
+
+An explicit `in_agent` always wins, for every check in the assertion (so
+`in_agent: main` restores main-only scope for `called: false`). In
+`called: true` with `max_calls`, the "was called" and `min_calls` checks look
+at the main agent while the `max_calls` bound counts every agent.
+`call_count` is exact, so it counts the main agent only; pair it with
+`in_agent: any` to count every agent.
 
 `in_agent` applies to tool assertions (and their ordering references) and to
 `file_read` / `file_not_read`.

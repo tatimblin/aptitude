@@ -203,11 +203,13 @@ impl OutputFormatter {
     /// Format a parameter value, showing the primary parameter.
     pub fn format_params(&self, params: &Value) -> String {
         if let Some(obj) = params.as_object() {
-            let primary = obj
-                .get("command")
-                .or_else(|| obj.get("file_path"))
-                .or_else(|| obj.get("pattern"))
-                .or_else(|| obj.get("url"))
+            // The most identifying param first (a Skill call shows its skill
+            // name, not its args), then whatever comes first.
+            const PRIMARY: [&str; 7] =
+                ["skill", "subagent_type", "command", "file_path", "path", "pattern", "url"];
+            let primary = PRIMARY
+                .iter()
+                .find_map(|k| obj.get(*k))
                 .or_else(|| obj.values().next());
 
             match primary {
@@ -422,6 +424,17 @@ mod tests {
         let params = json!({"file_path": "/tmp/test.txt", "content": "hello"});
         let formatted = formatter.format_params(&params);
         assert_eq!(formatted, "/tmp/test.txt");
+    }
+
+    #[test]
+    fn test_format_params_prefers_identifying_keys() {
+        let formatter = OutputFormatter::new(OutputConfig::new());
+        let skill = json!({"args": "aws", "skill": "cloud-status"});
+        assert_eq!(formatter.format_params(&skill), "cloud-status");
+        let agent = json!({"description": "d", "prompt": "p", "subagent_type": "Explore"});
+        assert_eq!(formatter.format_params(&agent), "Explore");
+        let grep = json!({"glob": "*.rs", "path": "/src", "pattern": "fn"});
+        assert_eq!(formatter.format_params(&grep), "/src");
     }
 
     #[test]

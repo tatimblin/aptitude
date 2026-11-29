@@ -117,7 +117,7 @@ Chainable builder methods:
 |---|---|
 | `.with_params(HashMap)` | Param patterns; every listed param must match. |
 | `.outcome(OutcomeFilter)` / `.outcomes(iter)` | `Success`, `Error`, `Denied`, `NotDenied`, `Any` (default). |
-| `.in_agent(scope)` | `"main"` (default), `"any"`, or a subagent type. Accepts `&str` or `AgentScope`. |
+| `.in_agent(scope)` | `"main"`, `"any"`, or a subagent type. Accepts `&str` or `AgentScope`. Without it, `.not_to_be_called()`, `.at_most()` and `file_not_read` cover every agent; `.to_be_called()`, `.times()`, `.at_least()`, ordering and `nth_call` cover the main agent. |
 | `.in_workdir(path)` | Same as on the expectation. |
 | `.times(n)` / `.at_least(n)` / `.at_most(n)` | Count constraints. |
 | `.after(Tool)` | A matching call after the **last** call of `Tool`. |

@@ -8,6 +8,12 @@
 # YAML contains `# expect: no-discrimination` (a negative control or a
 # redundant-rule example) is expected to pass in both arms; it reports
 # "OK (control)" when it does.
+#
+# With AB_LOG_DIR set, each run uses -v and its output is saved to
+# $AB_LOG_DIR/<demo>-<arm>-<i>.log (arm = with | without), e.g.
+#
+#   AB_LOG_DIR=/tmp/ab scripts/ab.sh examples/reply/test.aptitude.yaml 3
+#   # -> /tmp/ab/reply-with-1.log ... /tmp/ab/reply-without-3.log
 set -u
 
 if [ $# -lt 1 ]; then
@@ -25,11 +31,24 @@ else
   bin=aptitude
 fi
 
+# <demo> is the test's directory name, plus the file stem when it isn't
+# test.aptitude.yaml (examples/claude-skill/aws.aptitude.yaml -> claude-skill-aws).
+demo=$(basename "$(dirname "$test_file")")
+stem=$(basename "$test_file"); stem=${stem%.yaml}; stem=${stem%.yml}; stem=${stem%.aptitude}
+[ "$stem" != test ] && demo="$demo-$stem"
+log_dir=${AB_LOG_DIR:-}
+if [ -n "$log_dir" ]; then
+  mkdir -p "$log_dir" || exit 2
+fi
+
 run_arm() { # $1 = label, rest = extra flags
   local label=$1; shift
-  local pass=0 i
+  local pass=0 i out
+  [ -n "$log_dir" ] && set -- "$@" -v
   for ((i = 1; i <= n; i++)); do
-    if "$bin" run "$test_file" "$@" >/dev/null 2>&1; then
+    out=/dev/null
+    [ -n "$log_dir" ] && out="$log_dir/$demo-$label-$i.log"
+    if "$bin" run "$test_file" "$@" >"$out" 2>&1; then
       pass=$((pass + 1)); echo "  $label run $i: pass" >&2
     else
       echo "  $label run $i: FAIL" >&2

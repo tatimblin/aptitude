@@ -88,7 +88,8 @@ pub struct FileAssertion {
     tool_calls: Vec<ToolCall>,
     workdir: Option<PathBuf>,
     change_set: Option<ChangeSet>,
-    scope: AgentScope,
+    /// Explicit scope (None = any agent for `file_not_read`, main for `file_read`).
+    scope: Option<AgentScope>,
 }
 
 impl FileAssertion {
@@ -103,21 +104,33 @@ impl FileAssertion {
             tool_calls,
             workdir,
             change_set,
-            scope: AgentScope::Main,
+            scope: None,
         }
     }
 
-    /// Agent scope for `file_read` / `file_not_read` (default: main agent).
+    /// Agent scope for `file_read` / `file_not_read`. Default: every agent
+    /// for `file_not_read` (a subagent can't read the file unnoticed), the
+    /// main agent for `file_read`.
     pub fn in_agent(mut self, scope: impl Into<AgentScope>) -> Self {
-        self.scope = scope.into();
+        self.scope = Some(scope.into());
         self
+    }
+
+    /// The effective scope for this check.
+    fn effective_scope(&self) -> AgentScope {
+        match (&self.scope, &self.check) {
+            (Some(s), _) => s.clone(),
+            (None, FileCheck::NotRead(_)) => AgentScope::Any,
+            (None, _) => AgentScope::Main,
+        }
     }
 
     /// A human-readable description of the assertion.
     pub fn description(&self) -> String {
         let scope = match (&self.check, &self.scope) {
-            (FileCheck::Read(_) | FileCheck::NotRead(_), AgentScope::Any) => " [in any agent]".to_string(),
-            (FileCheck::Read(_) | FileCheck::NotRead(_), AgentScope::Type(t)) => format!(" [in agent {t}]"),
+            (FileCheck::Read(_) | FileCheck::NotRead(_), Some(AgentScope::Main)) => " [in main agent]".to_string(),
+            (FileCheck::Read(_) | FileCheck::NotRead(_), Some(AgentScope::Any)) => " [in any agent]".to_string(),
+            (FileCheck::Read(_) | FileCheck::NotRead(_), Some(AgentScope::Type(t))) => format!(" [in agent {t}]"),
             _ => String::new(),
         };
         match &self.check {
@@ -235,8 +248,9 @@ impl FileAssertion {
             .as_deref()
             .map(paths::workdir_forms)
             .unwrap_or_default();
+        let scope = self.effective_scope();
         for (i, call) in self.tool_calls.iter().enumerate() {
-            if !self.scope.matches(call.agent.as_ref()) {
+            if !scope.matches(call.agent.as_ref()) {
                 continue;
             }
             let Some(&(_, key)) = READ_TOOLS.iter().find(|(name, _)| *name == call.name) else {

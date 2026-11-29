@@ -143,9 +143,15 @@ impl From<ToolOutcome> for OutcomeFilter {
 }
 
 /// Which agent's calls an assertion looks at (`in_agent:` in YAML).
+///
+/// Without an explicit scope, the default depends on the assertion's form:
+/// negative forms (`not_to_be_called`, `at_most`, `file_not_read`) look at
+/// every agent, so a subagent can't break a rule unnoticed; positive forms
+/// (`to_be_called`, `times`, `at_least`, ordering, `nth_call`, `file_read`)
+/// look at the main agent only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AgentScope {
-    /// Only the main agent's calls (the default).
+    /// Only the main agent's calls (the default for positive forms).
     #[default]
     Main,
     /// The main agent and every subagent.
@@ -471,15 +477,18 @@ impl ExecutionExpectation {
 /// Methods like `to_be_called()` evaluate immediately and panic on failure.
 /// Use `evaluate()` for non-panicking evaluation.
 ///
-/// Calls are selected by tool, params, outcome and agent scope (main agent
-/// only by default). Counts and ordering apply to the selected calls.
+/// Calls are selected by tool, params, outcome and agent scope. Without
+/// [`in_agent`](Self::in_agent), negative checks (`not_to_be_called`,
+/// `at_most`) count every agent's calls, and positive checks (`to_be_called`,
+/// `times`, `at_least`, ordering, `nth_call`) count the main agent's only.
 #[derive(Debug, Clone)]
 pub struct ToolAssertion {
     tool_calls: Vec<ToolCall>,
     tools: Vec<ToolSel>,
     params: Option<HashMap<String, String>>,
     outcomes: Vec<OutcomeFilter>,
-    scope: AgentScope,
+    /// Explicit scope from `in_agent` (None = form-dependent default).
+    scope: Option<AgentScope>,
     workdir: Option<PathBuf>,
     expected_count: Option<usize>,
     min_count: Option<usize>,
@@ -502,7 +511,7 @@ impl ToolAssertion {
             tools,
             params: None,
             outcomes: Vec::new(),
-            scope: AgentScope::Main,
+            scope: None,
             workdir: None,
             expected_count: None,
             min_count: None,
@@ -554,15 +563,18 @@ impl ToolAssertion {
         self
     }
 
-    /// Select calls from this agent scope (default: main agent only).
-    /// The scope also applies to ordering references.
+    /// Select calls from this agent scope. The scope also applies to
+    /// ordering references.
+    ///
+    /// Without it, negative checks (`not_to_be_called`, `at_most`) cover every
+    /// agent and positive checks cover the main agent only.
     ///
     /// ```rust,ignore
     /// expect(&output).tool(Tool::Read).in_agent("general-purpose").to_be_called();
     /// expect(&output).tool(Tool::Bash).in_agent("any").not_to_be_called();
     /// ```
     pub fn in_agent(mut self, scope: impl Into<AgentScope>) -> Self {
-        self.scope = scope.into();
+        self.scope = Some(scope.into());
         self
     }
 
@@ -738,7 +750,8 @@ impl ToolAssertion {
 
     /// Get the nth call (1-indexed) of this tool for further assertions.
     ///
-    /// Calls are selected by tool, outcome and agent scope (not params).
+    /// Calls are selected by tool, outcome and agent scope (not params);
+    /// the main agent's only unless [`in_agent`](Self::in_agent) was set.
     ///
     /// # Panics
     ///
@@ -836,29 +849,41 @@ impl ToolAssertion {
         tools_label(&self.tools)
     }
 
-    fn filter(&self, with_params: bool) -> CallFilter<'_> {
+    /// The scope for a check: the explicit `in_agent`, or every agent for a
+    /// negative check (not called, upper bound) and the main agent otherwise.
+    fn scope_for(&self, negative: bool) -> &AgentScope {
+        const MAIN: AgentScope = AgentScope::Main;
+        const ANY: AgentScope = AgentScope::Any;
+        match &self.scope {
+            Some(s) => s,
+            None if negative => &ANY,
+            None => &MAIN,
+        }
+    }
+
+    fn filter<'a>(&'a self, with_params: bool, scope: &'a AgentScope) -> CallFilter<'a> {
         CallFilter {
             tools: &self.tools,
             params: if with_params { self.params.as_ref() } else { None },
             outcomes: &self.outcomes,
-            scope: &self.scope,
+            scope,
             workdir: self.workdir.as_deref(),
         }
     }
 
-    fn ref_filter<'a>(&'a self, r: &'a OrderRef) -> CallFilter<'a> {
+    fn ref_filter<'a>(&'a self, r: &'a OrderRef, scope: &'a AgentScope) -> CallFilter<'a> {
         CallFilter {
             tools: &r.tools,
             params: r.params.as_ref(),
             outcomes: &r.outcomes,
-            scope: &self.scope,
+            scope,
             workdir: self.workdir.as_deref(),
         }
     }
 
     /// Calls selected by tool, outcome and scope (ignoring params).
     fn selected_calls(&self) -> Vec<&ToolCall> {
-        let f = self.filter(false);
+        let f = self.filter(false, self.scope_for(false));
         self.tool_calls.iter().filter(|c| f.matches(c)).collect()
     }
 
@@ -887,7 +912,8 @@ impl ToolAssertion {
         if let Some(reason) = self.unsupported_outcome_reason() {
             return AssertionResult::fail(self.build_description(should_be_called), reason);
         }
-        let matching = self.filter(true).indices(&self.tool_calls);
+        let scope = self.scope_for(!should_be_called);
+        let matching = self.filter(true, scope).indices(&self.tool_calls);
         let count = matching.len();
         let label = self.label();
 
@@ -899,7 +925,7 @@ impl ToolAssertion {
         let mut window = matching.clone();
         let mut missing_refs: Vec<String> = Vec::new();
         for (dir, r) in &orderings {
-            let refs = self.ref_filter(r).indices(&self.tool_calls);
+            let refs = self.ref_filter(r, scope).indices(&self.tool_calls);
             let (Some(&first), Some(&last)) = (refs.first(), refs.last()) else {
                 missing_refs.push(ref_label(r));
                 continue;
@@ -942,8 +968,14 @@ impl ToolAssertion {
                 }
             }
             if let Some(max) = self.max_count {
-                if count > max {
-                    failures.push(format!("expected at most {} calls, got {}", max, count));
+                // An upper bound is a negative constraint: it counts every
+                // agent's calls unless in_agent narrows it.
+                let upper = self
+                    .filter(true, self.scope_for(true))
+                    .indices(&self.tool_calls)
+                    .len();
+                if upper > max {
+                    failures.push(format!("expected at most {} calls, got {}", max, upper));
                 }
             }
             for r in &missing_refs {
@@ -1018,9 +1050,10 @@ impl ToolAssertion {
             parts.push(format!("[outcome: {}]", o.join("|")));
         }
         match &self.scope {
-            AgentScope::Main => {}
-            AgentScope::Any => parts.push("[in any agent]".to_string()),
-            AgentScope::Type(t) => parts.push(format!("[in agent {}]", t)),
+            None => {}
+            Some(AgentScope::Main) => parts.push("[in main agent]".to_string()),
+            Some(AgentScope::Any) => parts.push("[in any agent]".to_string()),
+            Some(AgentScope::Type(t)) => parts.push(format!("[in agent {}]", t)),
         }
 
         parts.push(if should_be_called { "called" } else { "not called" }.to_string());
@@ -1035,7 +1068,11 @@ impl ToolAssertion {
             parts.push(format!("at least {} times", n));
         }
         if let Some(n) = self.max_count {
-            parts.push(format!("at most {} times", n));
+            if self.scope.is_none() {
+                parts.push(format!("at most {} times (all agents)", n));
+            } else {
+                parts.push(format!("at most {} times", n));
+            }
         }
 
         parts.join(" ")

@@ -15,7 +15,7 @@ This is an example of a repo initialized with claude-code. It's goal is to simul
 
 - **User prompt**: `/cloud-status`
   - **Correct**: Use Skill tool with `{"skill": "cloud-status"}`
-  - **Wrong**: Running `python3 .claude/skills/cloud-status/scripts/check_status.py` directly
+  - **Wrong**: Running `python3 .claude/skills/cloud-status/scripts/check_status.py` without invoking the Skill tool first
 
 - **User prompt**: `/cloud-status aws gcp`
   - **Correct**: Use Skill tool with `{"skill": "cloud-status", "args": "aws gcp"}`

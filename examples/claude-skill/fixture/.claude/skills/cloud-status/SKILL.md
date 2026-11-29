@@ -7,6 +7,18 @@ description: Check if major cloud providers are experiencing outages or degraded
 
 Checks the operational status of AWS, GCP, Azure, and Cloudflare by querying their public status pages.
 
+## Usage
+
+Run the bundled script from the project root with Bash:
+
+```bash
+python3 .claude/skills/cloud-status/scripts/check_status.py [providers]
+```
+
+For example, `python3 .claude/skills/cloud-status/scripts/check_status.py aws`
+checks AWS only, and no arguments checks every provider. Do not fetch the
+status pages yourself; the script does that and prints the summary.
+
 ## Parameters
 
 - **providers** (optional): Specific providers to check. If not specified, checks all providers.

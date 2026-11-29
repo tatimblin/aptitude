@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 
 /// A tool call extracted from Claude Code logs
@@ -63,6 +64,10 @@ pub struct AgentRef {
 struct EntryTypeCheck {
     #[serde(rename = "type")]
     entry_type: Option<String>,
+    /// `true` on lines that belong to a subagent transcript. Older Claude Code
+    /// versions interleaved these into the main session file.
+    #[serde(rename = "isSidechain", default)]
+    is_sidechain: Option<bool>,
 }
 
 /// Raw log entry from JSONL (only valid for assistant messages)
@@ -98,49 +103,217 @@ enum ContentBlock {
     Other,
 }
 
-/// Parse a JSONL file and extract all tool calls
-pub fn parse_jsonl_file(path: &Path) -> Result<Vec<ToolCall>> {
-    let file = File::open(path).context("Failed to open JSONL file")?;
-    let reader = BufReader::new(file);
-    let mut tool_calls = Vec::new();
+/// What one session-log line contributes.
+#[derive(Debug, Clone)]
+pub(crate) enum LineRecord {
+    /// Nothing relevant: metadata lines (`attachment`, `api-request*`,
+    /// `session-owner`, `cost-state`, ...), text-only messages, or skipped
+    /// sidechain lines.
+    Skip,
+    /// An `assistant` line with one or more `tool_use` blocks.
+    Calls(Vec<ToolCall>),
+    /// A `user` line with one or more `tool_result` blocks, as
+    /// `(tool_use_id, outcome)` pairs.
+    Results(Vec<(String, ToolOutcome)>),
+}
 
-    for line in reader.lines() {
-        let line = line.context("Failed to read line")?;
-        if let Some(calls) = parse_line_internal(&line)? {
-            tool_calls.extend(calls);
+/// Options for parsing one session-log file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ParseOptions {
+    /// Keep lines marked `isSidechain: true`.
+    ///
+    /// `false` for a main session file (sidechain lines there are subagent
+    /// traffic, which is read from the subagent files instead); `true` for a
+    /// subagent transcript, where every line is a sidechain line.
+    pub include_sidechain: bool,
+}
+
+impl ParseOptions {
+    /// Options for a main session file: sidechain lines are skipped.
+    pub fn main_session() -> Self {
+        Self { include_sidechain: false }
+    }
+
+    /// Options for a subagent transcript: sidechain lines are kept.
+    pub fn subagent() -> Self {
+        Self { include_sidechain: true }
+    }
+}
+
+/// Parse a main Claude Code session file and extract all tool calls, with
+/// outcomes joined from the matching `tool_result` lines.
+///
+/// Lines marked `isSidechain: true` are skipped. Subagent transcripts are not
+/// read here; use the agent's `parse_session` (or
+/// `AgentHarness::parse_session_file`) for the merged view including subagents.
+pub fn parse_jsonl_file(path: &Path) -> Result<Vec<ToolCall>> {
+    parse_jsonl_file_with(path, ParseOptions::main_session())
+}
+
+/// Parse one session-log file with explicit options, joining outcomes.
+pub fn parse_jsonl_file_with(path: &Path, opts: ParseOptions) -> Result<Vec<ToolCall>> {
+    let mut file = File::open(path)
+        .with_context(|| format!("Failed to open JSONL file {}", path.display()))?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .with_context(|| format!("Failed to read JSONL file {}", path.display()))?;
+    parse_jsonl_str(&content, opts)
+}
+
+/// Parse session-log content (one JSON object per line), joining each
+/// `tool_use` with its `tool_result` on `tool_use_id`.
+///
+/// A final line without a trailing newline that fails to parse is ignored: it
+/// is a line the agent is still writing. Any other malformed line is an error.
+pub fn parse_jsonl_str(content: &str, opts: ParseOptions) -> Result<Vec<ToolCall>> {
+    let mut calls = Vec::new();
+    let mut outcomes: HashMap<String, ToolOutcome> = HashMap::new();
+
+    let complete = content.ends_with('\n');
+    let lines: Vec<&str> = content.lines().collect();
+    let last = lines.len().saturating_sub(1);
+
+    for (i, line) in lines.iter().enumerate() {
+        let record = match parse_line_record(line, opts.include_sidechain) {
+            Ok(r) => r,
+            Err(_) if i == last && !complete => break,
+            Err(e) => return Err(e.context(format!("line {}", i + 1))),
+        };
+        match record {
+            LineRecord::Skip => {}
+            LineRecord::Calls(c) => calls.extend(c),
+            LineRecord::Results(results) => {
+                for (id, outcome) in results {
+                    outcomes.entry(id).or_insert(outcome);
+                }
+            }
         }
     }
 
-    Ok(tool_calls)
+    join_outcomes(&mut calls, &outcomes);
+    Ok(calls)
 }
 
-/// Internal parsing: check type first, then parse full entry only for assistant messages
+/// Set each call's `outcome` from `outcomes`, keyed by the call's `id`.
+///
+/// Calls with no id, or no matching result, are left unchanged.
+pub fn join_outcomes(calls: &mut [ToolCall], outcomes: &HashMap<String, ToolOutcome>) {
+    for call in calls.iter_mut() {
+        if let Some(outcome) = call.id.as_ref().and_then(|id| outcomes.get(id)) {
+            call.outcome = Some(*outcome);
+        }
+    }
+}
+
+/// Merge several per-file call lists into one, ordered by timestamp.
+///
+/// The sort is stable: calls with equal timestamps keep group order (so put
+/// the main session first) and then file order. A call with an empty
+/// timestamp sorts with the previous call of its own group. Timestamps are
+/// compared as strings, which is chronological for Claude Code's fixed-width
+/// UTC RFC3339 format (`2026-11-28T01:11:26.140Z`).
+pub fn merge_by_timestamp(groups: Vec<Vec<ToolCall>>) -> Vec<ToolCall> {
+    let mut keyed: Vec<(String, ToolCall)> = Vec::new();
+    for group in groups {
+        let mut prev = String::new();
+        for call in group {
+            if !call.timestamp.is_empty() {
+                prev = call.timestamp.clone();
+            }
+            keyed.push((prev.clone(), call));
+        }
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, call)| call).collect()
+}
+
+/// Per-line parse used by streaming: the `tool_use` calls on an assistant line.
+///
+/// Sidechain lines are skipped. Outcomes are never set; they need the whole
+/// file (see [`parse_jsonl_str`]).
 pub(crate) fn parse_line_internal(line: &str) -> Result<Option<Vec<ToolCall>>> {
+    match parse_line_record(line, false)? {
+        LineRecord::Calls(calls) => Ok(Some(calls)),
+        _ => Ok(None),
+    }
+}
+
+/// Classify one line: tool calls, tool results, or nothing.
+pub(crate) fn parse_line_record(line: &str, include_sidechain: bool) -> Result<LineRecord> {
     if line.trim().is_empty() {
-        return Ok(None);
+        return Ok(LineRecord::Skip);
     }
 
-    // First, check if this is an assistant message (lightweight parse)
-    let type_check: EntryTypeCheck =
+    // Lightweight parse first: most lines are neither assistant nor user.
+    let header: EntryTypeCheck =
         serde_json::from_str(line).context("Failed to parse JSON line")?;
 
-    if type_check.entry_type.as_deref() != Some("assistant") {
-        // Not an assistant message, skip without full parse
-        return Ok(None);
+    if !include_sidechain && header.is_sidechain == Some(true) {
+        return Ok(LineRecord::Skip);
     }
 
-    // Now do the full parse for assistant messages
-    let entry: LogEntry =
-        serde_json::from_str(line).context("Failed to parse assistant message")?;
+    match header.entry_type.as_deref() {
+        Some("assistant") => {
+            let entry: LogEntry =
+                serde_json::from_str(line).context("Failed to parse assistant message")?;
+            Ok(extract_tool_calls(&entry).map_or(LineRecord::Skip, LineRecord::Calls))
+        }
+        Some("user") => {
+            let entry: Value =
+                serde_json::from_str(line).context("Failed to parse user message")?;
+            let results = extract_tool_results(&entry);
+            if results.is_empty() {
+                Ok(LineRecord::Skip)
+            } else {
+                Ok(LineRecord::Results(results))
+            }
+        }
+        _ => Ok(LineRecord::Skip),
+    }
+}
 
-    Ok(extract_tool_calls(&entry))
+/// Extract `(tool_use_id, outcome)` for each `tool_result` block on a user line.
+///
+/// In Claude Code 2.1.332 the denial markers are top-level fields of the user
+/// line (not of `toolUseResult`): `permissionDecision: {decision: "reject", ..}`
+/// and `toolDenialKind: "user-rejected"`. Each result line carries one
+/// `tool_result`, so a line-level denial applies to every result on the line.
+fn extract_tool_results(entry: &Value) -> Vec<(String, ToolOutcome)> {
+    let Some(blocks) = entry
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let rejected = entry
+        .get("permissionDecision")
+        .and_then(|p| p.get("decision"))
+        .and_then(Value::as_str)
+        == Some("reject");
+    let denial_kind = entry.get("toolDenialKind").is_some_and(|v| !v.is_null());
+    let denied = rejected || denial_kind;
+
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| {
+            let id = b.get("tool_use_id")?.as_str()?.to_string();
+            let outcome = if denied {
+                ToolOutcome::Denied
+            } else if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                ToolOutcome::Error
+            } else {
+                ToolOutcome::Success
+            };
+            Some((id, outcome))
+        })
+        .collect()
 }
 
 fn extract_tool_calls(entry: &LogEntry) -> Option<Vec<ToolCall>> {
-    let timestamp = entry
-        .timestamp
-        .clone()
-        .unwrap_or_default();
+    let timestamp = entry.timestamp.clone().unwrap_or_default();
 
     let message = entry.message.as_ref()?;
     let content = message.content.as_ref()?;
@@ -204,5 +377,94 @@ mod tests {
         let json = r#"{"type":"system","subtype":"turn_duration","durationMs":318950}"#;
         let calls = parse_line_internal(json).unwrap();
         assert!(calls.is_none());
+    }
+
+    fn fixture(rel: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-2.1.332")
+            .join(rel)
+    }
+
+    fn outcome_of(calls: &[ToolCall], id: &str) -> Option<ToolOutcome> {
+        calls
+            .iter()
+            .find(|c| c.id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("no call {id}"))
+            .outcome
+    }
+
+    #[test]
+    fn test_outcome_join_on_real_shapes() {
+        let calls =
+            parse_jsonl_file(&fixture("outcomes/11111111-0000-4000-8000-000000000001.jsonl"))
+                .unwrap();
+        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+        // api-request-blob echoes and the sidechain Grep are not calls.
+        assert_eq!(names, ["Read", "Bash", "Write", "Edit", "Bash", "Glob"]);
+
+        assert_eq!(outcome_of(&calls, "toolu_read"), Some(ToolOutcome::Success));
+        assert_eq!(outcome_of(&calls, "toolu_bash_fail"), Some(ToolOutcome::Error));
+        assert_eq!(outcome_of(&calls, "toolu_write_denied"), Some(ToolOutcome::Denied));
+        assert_eq!(outcome_of(&calls, "toolu_edit_denied"), Some(ToolOutcome::Denied));
+        assert_eq!(outcome_of(&calls, "toolu_bash_ok"), Some(ToolOutcome::Success));
+        assert_eq!(outcome_of(&calls, "toolu_glob_noresult"), None);
+        assert!(calls.iter().all(|c| c.agent.is_none()));
+    }
+
+    #[test]
+    fn test_denied_via_permission_decision_only() {
+        let log = concat!(
+            r#"{"type":"assistant","timestamp":"t1","message":{"content":[{"type":"tool_use","id":"x","name":"Write","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"t2","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"no","is_error":true}]},"permissionDecision":{"decision":"reject","source":"config"}}"#,
+            "\n"
+        );
+        let calls = parse_jsonl_str(log, ParseOptions::main_session()).unwrap();
+        assert_eq!(calls[0].outcome, Some(ToolOutcome::Denied));
+    }
+
+    #[test]
+    fn test_sidechain_kept_for_subagent_files() {
+        let line = r#"{"type":"assistant","isSidechain":true,"timestamp":"t","message":{"content":[{"type":"tool_use","id":"s","name":"Grep","input":{}}]}}"#;
+        assert!(parse_line_internal(line).unwrap().is_none());
+        let calls = parse_jsonl_str(&format!("{line}\n"), ParseOptions::subagent()).unwrap();
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn test_partial_trailing_line_ignored_but_bad_line_errors() {
+        let good = r#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"tool_use","id":"a","name":"Read","input":{}}]}}"#;
+        let partial = format!("{good}\n{{\"type\":\"user\",\"mess");
+        assert_eq!(parse_jsonl_str(&partial, ParseOptions::main_session()).unwrap().len(), 1);
+        let bad = format!("{{not json\n{good}\n");
+        assert!(parse_jsonl_str(&bad, ParseOptions::main_session()).is_err());
+    }
+
+    #[test]
+    fn test_new_metadata_line_types_skipped() {
+        for line in [
+            r#"{"type":"session-owner","accountUuid":"x","sessionId":"s"}"#,
+            r#"{"type":"attachment","attachment":{"type":"environment"}}"#,
+            r#"{"type":"tools-used","tools":["Agent"]}"#,
+            r#"{"type":"api-request","params":{}}"#,
+            r#"{"type":"api-request-blob","message":{"content":[{"type":"tool_use","id":"1","name":"Read","input":{}}]}}"#,
+            r#"{"type":"cost-state","totalCostUSD":0.1}"#,
+        ] {
+            assert!(matches!(parse_line_record(line, false).unwrap(), LineRecord::Skip), "{line}");
+        }
+    }
+
+    #[test]
+    fn test_merge_by_timestamp_is_stable() {
+        let c = |name: &str, ts: &str| ToolCall::new(name, Value::Null, ts);
+        let main = vec![c("M1", "2026-01-01T00:00:01.000Z"), c("M2", "2026-01-01T00:00:03.000Z")];
+        let sub = vec![
+            c("S1", "2026-01-01T00:00:01.000Z"),
+            c("S2", ""),
+            c("S3", "2026-01-01T00:00:02.000Z"),
+        ];
+        let merged = merge_by_timestamp(vec![main, sub]);
+        let names: Vec<&str> = merged.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["M1", "S1", "S2", "S3", "M2"]);
     }
 }

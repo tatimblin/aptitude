@@ -44,6 +44,9 @@ pub struct Test {
     pub agent: Option<String>,
     /// List of assertions to evaluate.
     pub assertions: Vec<Assertion>,
+    // Run options (fixture, context, git, permission_mode, ...) live in
+    // `TestOptions` (test_options.rs), deserialized from the same file, so
+    // existing `Test { .. }` literals keep compiling.
 }
 
 /// A single assertion about tool usage or stdout.

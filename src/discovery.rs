@@ -33,7 +33,7 @@ pub fn discover_tests(dir: &Path, config: &Config) -> Result<Vec<PathBuf>> {
 }
 
 /// Check if a file name matches the glob pattern (with brace expansion).
-fn matches_pattern(path: &Path, pattern: &str) -> bool {
+pub(crate) fn matches_pattern(path: &Path, pattern: &str) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };

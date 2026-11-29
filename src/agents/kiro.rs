@@ -223,6 +223,38 @@ fn current_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Build the `kiro-cli chat --no-interactive` command (without working dir or stdio).
+///
+/// Kiro supports only the `model` and `extra_args` run options; any other
+/// option is rejected rather than silently ignored.
+pub(crate) fn build_kiro_command(config: &ExecutionConfig) -> Result<Command> {
+    let options = &config.options;
+    let mut unsupported = Vec::new();
+    if options.permission_mode.is_some() {
+        unsupported.push("permission_mode");
+    }
+    if !options.allowed_tools.is_empty() {
+        unsupported.push("allowed_tools");
+    }
+    if !options.disallowed_tools.is_empty() {
+        unsupported.push("disallowed_tools");
+    }
+    if !unsupported.is_empty() {
+        anyhow::bail!(
+            "{} not supported by the kiro agent",
+            unsupported.join(", ")
+        );
+    }
+
+    let mut cmd = Command::new("kiro-cli");
+    cmd.arg("chat").arg("--no-interactive");
+    if let Some(model) = &options.model {
+        cmd.arg("--model").arg(model);
+    }
+    cmd.args(config.all_extra_args());
+    Ok(cmd)
+}
+
 #[async_trait]
 impl Agent for KiroAdapter {
     fn name(&self) -> &'static str {
@@ -233,13 +265,7 @@ impl Agent for KiroAdapter {
         // Record start time for filtering database queries
         let start_time_ms = current_time_ms();
 
-        let mut cmd = Command::new("kiro-cli");
-        cmd.arg("chat").arg("--no-interactive");
-
-        // Pass extra args from config
-        for arg in &config.extra_args {
-            cmd.arg(arg);
-        }
+        let mut cmd = build_kiro_command(config)?;
 
         // Set working directory if provided, canonicalize for database matching
         let working_dir = if let Some(dir) = &config.working_dir {
@@ -360,6 +386,29 @@ impl Agent for KiroAdapter {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn test_kiro_rejects_unsupported_options() {
+        for config in [
+            ExecutionConfig::new().with_permission_mode("acceptEdits"),
+            ExecutionConfig::new().with_allowed_tools(["Edit"]),
+            ExecutionConfig::new().with_disallowed_tools(["Bash"]),
+        ] {
+            let err = build_kiro_command(&config).unwrap_err().to_string();
+            assert!(err.contains("not supported by the kiro agent"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_kiro_maps_model_and_args() {
+        let config = ExecutionConfig::new().with_model("m1").with_args(["--trust-all-tools"]);
+        let cmd = build_kiro_command(&config).unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["chat", "--no-interactive", "--model", "m1", "--trust-all-tools"]);
+    }
 
     /// Arbitrary generator for valid tool names (non-empty alphanumeric with underscores)
     fn arb_tool_name() -> impl Strategy<Value = String> {

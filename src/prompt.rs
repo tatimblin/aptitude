@@ -34,7 +34,7 @@
 //! }
 //! ```
 
-use crate::agents::{AgentHarness, AgentType, ExecutionConfig, ExecutionOutput};
+use crate::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig, ExecutionOutput};
 use crate::parser::ToolCall;
 use crate::streaming::StreamHandle;
 use std::path::PathBuf;
@@ -64,6 +64,7 @@ pub struct PromptBuilder {
     text: String,
     working_dir: Option<PathBuf>,
     agent: Option<AgentType>,
+    options: AgentOptions,
 }
 
 impl PromptBuilder {
@@ -73,7 +74,48 @@ impl PromptBuilder {
             text: text.to_string(),
             working_dir: None,
             agent: None,
+            options: AgentOptions::default(),
         }
+    }
+
+    /// Set the agent's permission mode (e.g. `"acceptEdits"` for Claude).
+    pub fn permission_mode(mut self, mode: &str) -> Self {
+        self.options.permission_mode = Some(mode.to_string());
+        self
+    }
+
+    /// Set the tools the agent may use without prompting (e.g. `"Bash(make *)"`).
+    pub fn allowed_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.options.allowed_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the model to use.
+    pub fn model(mut self, model: &str) -> Self {
+        self.options.model = Some(model.to_string());
+        self
+    }
+
+    /// Append raw arguments for the agent CLI.
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.options.extra_args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    fn execution_config(&self) -> ExecutionConfig {
+        let mut config = ExecutionConfig::new().with_options(self.options.clone());
+        if let Some(dir) = &self.working_dir {
+            config = config.with_working_dir(dir.clone());
+        }
+        config
     }
 
     /// Set the working directory for execution.
@@ -140,13 +182,7 @@ impl PromptBuilder {
     /// ```
     pub fn run_full(self) -> anyhow::Result<ExecutionOutput> {
         let harness = AgentHarness::new();
-        let mut config = ExecutionConfig::new();
-
-        if let Some(dir) = self.working_dir {
-            config = config.with_working_dir(dir);
-        }
-
-        harness.execute(self.agent, &self.text, config)
+        harness.execute(self.agent, &self.text, self.execution_config())
     }
 
     /// Execute the prompt in streaming mode, returning a handle for live events.
@@ -171,13 +207,7 @@ impl PromptBuilder {
     /// ```
     pub fn run_streaming(self) -> anyhow::Result<StreamHandle> {
         let harness = AgentHarness::new();
-        let mut config = ExecutionConfig::new();
-
-        if let Some(dir) = self.working_dir {
-            config = config.with_working_dir(dir);
-        }
-
-        harness.execute_streaming(self.agent, &self.text, config)
+        harness.execute_streaming(self.agent, &self.text, self.execution_config())
     }
 
     /// Execute the prompt and return tool calls.
@@ -226,6 +256,22 @@ mod tests {
     fn test_prompt_builder_agent() {
         let builder = prompt("Test").agent(AgentType::Claude);
         assert_eq!(builder.agent, Some(AgentType::Claude));
+    }
+
+    #[test]
+    fn test_prompt_builder_options_threaded_into_config() {
+        let builder = prompt("Test")
+            .in_dir("/tmp")
+            .permission_mode("acceptEdits")
+            .allowed_tools(["Bash(make *)", "Edit"])
+            .model("opus")
+            .args(["--setting-sources", "project"]);
+        let config = builder.execution_config();
+        assert_eq!(config.working_dir, Some(PathBuf::from("/tmp")));
+        assert_eq!(config.options.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(config.options.allowed_tools, vec!["Bash(make *)", "Edit"]);
+        assert_eq!(config.options.model.as_deref(), Some("opus"));
+        assert_eq!(config.options.extra_args, vec!["--setting-sources", "project"]);
     }
 
     #[test]

@@ -60,6 +60,8 @@
 pub mod agents;
 pub mod config;
 pub mod discovery;
+#[cfg(feature = "yaml")]
+pub mod execute;
 pub mod fluent;
 pub mod output;
 pub mod parser;
@@ -103,4 +105,15 @@ pub use streaming::{StreamEvent, StreamHandle};
 
 // YAML (feature-gated)
 #[cfg(feature = "yaml")]
-pub use yaml::{load_test, run_yaml_test, Assertion, Test as YamlTest};
+pub use yaml::{
+    load_test, load_test_with_options, run_yaml_test, Assertion, ContextEntry, GitMode,
+    Test as YamlTest, TestOptions,
+};
+
+// Test execution (feature-gated)
+#[cfg(feature = "yaml")]
+pub use execute::{execute_test, execute_test_with_options, RunEvent, RunOptions};
+
+// Run configuration and workspaces
+pub use config::{Config, RunDefaults, RunSettings};
+pub use workspace::{PrepareOptions, Snapshot, Transform, Workspace};

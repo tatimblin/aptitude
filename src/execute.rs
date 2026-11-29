@@ -1,0 +1,391 @@
+//! Library entry point for running one YAML test end to end.
+//!
+//! [`execute_test`] resolves run options (CLI > test file > config defaults),
+//! prepares an isolated workspace from the test's fixture, runs the agent,
+//! snapshots the workspace before and after, evaluates the assertions, and
+//! returns a [`TestReport`]. It never prints; live progress is delivered via
+//! the optional [`RunOptions::on_event`] callback.
+
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+use crate::agents::{Agent, AgentHarness, AgentType, ExecutionConfig, RawExecutionResult};
+use crate::config::{Config, RunSettings};
+use crate::parser::ToolCall;
+use crate::report::{AssertionReport, TestReport};
+use crate::streaming::StreamEvent;
+use crate::workspace::{self, PrepareOptions, Workspace};
+use crate::yaml::{run_yaml_test, GitMode, Test, TestOptions, TestResult};
+
+/// Warning added when the agent's workdir contains the test file.
+pub const TEST_FILE_IN_WORKDIR_WARNING: &str =
+    "test file is inside the agent's workdir; the agent can read it — use `fixture:`";
+
+/// Progress events delivered to [`RunOptions::on_event`].
+#[derive(Debug)]
+pub enum RunEvent<'e> {
+    /// The workspace is ready and the agent is about to start.
+    Started {
+        /// Resolved agent name.
+        agent: &'e str,
+        /// The directory the agent runs in.
+        workdir: &'e Path,
+        /// True when `workdir` is a fresh temp copy of a fixture.
+        isolated: bool,
+        /// True when tool calls arrive live (otherwise all at once after exit).
+        streaming: bool,
+    },
+    /// A live event from the agent. Tool-call names are canonical.
+    Stream(&'e StreamEvent),
+    /// The agent exited; assertions are about to be evaluated.
+    Finished {
+        session_log_path: Option<&'e Path>,
+    },
+}
+
+/// Callback for [`RunEvent`]s.
+pub type EventCallback<'a> = Box<dyn Fn(&RunEvent<'_>) + 'a>;
+
+/// Options for [`execute_test`] coming from the caller (CLI or library user).
+#[derive(Default)]
+pub struct RunOptions<'a> {
+    /// Agent override (highest precedence over the test's `agent:`).
+    pub agent: Option<AgentType>,
+    /// Workdir to use when the test has no fixture (default: current dir).
+    pub workdir: Option<PathBuf>,
+    /// The CLI layer of agent options (highest precedence).
+    pub cli: RunSettings,
+    /// Loaded config: `defaults:` (lowest precedence), `test_pattern`, `exclude`.
+    pub config: Config,
+    /// Fixture override (used instead of the test's `fixture:`), relative to the cwd.
+    pub fixture: Option<PathBuf>,
+    /// Strip the test's `context:` from the workspace before running.
+    pub without_context: bool,
+    /// Keep the temp workspace after the run.
+    pub keep_workdir: bool,
+    /// Snapshot the workdir even without a fixture (set when an assertion
+    /// needs the change set). Runs with a fixture are always snapshotted.
+    pub needs_snapshot: bool,
+    /// Live progress callback.
+    pub on_event: Option<EventCallback<'a>>,
+}
+
+impl<'a> RunOptions<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn emit(&self, event: RunEvent<'_>) {
+        if let Some(cb) = &self.on_event {
+            cb(&event);
+        }
+    }
+}
+
+/// Run a YAML test end to end. Reads the test's run options from `test_path`.
+pub fn execute_test(test: &Test, test_path: &Path, opts: &RunOptions) -> Result<TestReport> {
+    let test_opts = TestOptions::load(test_path)?;
+    execute_test_with_options(test, &test_opts, test_path, opts)
+}
+
+/// Like [`execute_test`], with the test's run options already loaded.
+pub fn execute_test_with_options(
+    test: &Test,
+    test_opts: &TestOptions,
+    test_path: &Path,
+    opts: &RunOptions,
+) -> Result<TestReport> {
+    let mut warnings = Vec::new();
+    let test_path_abs = test_path
+        .canonicalize()
+        .with_context(|| format!("Test file not found: {}", test_path.display()))?;
+    let test_dir = test_path_abs.parent().unwrap_or(Path::new("/")).to_path_buf();
+
+    // Agent: CLI > test file > default (claude).
+    let agent_type = match (opts.agent, &test.agent) {
+        (Some(a), _) => a,
+        (None, Some(name)) => AgentType::from_str(name)
+            .with_context(|| format!("Unknown agent in test file: '{}'", name))?,
+        (None, None) => AgentType::Claude,
+    };
+
+    let options = RunSettings::resolve(&opts.config.defaults, &test_opts.run_settings(), &opts.cli);
+
+    // Fixture: CLI override (relative to cwd) > test file (relative to the test).
+    let fixture = opts
+        .fixture
+        .clone()
+        .or_else(|| test_opts.fixture.as_ref().map(|f| test_dir.join(f)));
+
+    let transforms = if opts.without_context {
+        if fixture.is_none() {
+            bail!("--without-context requires a fixture (`fixture:` in the test or --fixture)");
+        }
+        if test_opts.context.is_empty() {
+            warnings.push("--without-context: the test declares no `context:`; nothing was removed".to_string());
+        }
+        test_opts.context_transforms(&test_dir)?
+    } else {
+        Vec::new()
+    };
+
+    let workspace: Option<Workspace> = match &fixture {
+        Some(fx) => {
+            if opts.workdir.is_some() {
+                warnings.push("--workdir is ignored because the test uses a fixture".to_string());
+            }
+            Some(workspace::prepare(
+                fx,
+                &transforms,
+                &PrepareOptions {
+                    test_pattern: Some(opts.config.test_pattern.clone()),
+                    git_init: test_opts.git == Some(GitMode::Init),
+                    keep: opts.keep_workdir,
+                },
+            )?)
+        }
+        None => {
+            if test_opts.git.is_some() {
+                warnings.push("`git: init` is ignored without a fixture".to_string());
+            }
+            None
+        }
+    };
+
+    let workdir = match (&workspace, &opts.workdir) {
+        (Some(ws), _) => ws.path().to_path_buf(),
+        (None, Some(dir)) => dir
+            .canonicalize()
+            .with_context(|| format!("Working directory not found: {}", dir.display()))?,
+        (None, None) => std::env::current_dir()
+            .and_then(|d| d.canonicalize())
+            .context("Failed to get current directory")?,
+    };
+
+    if workspace.is_none() && test_path_abs.starts_with(&workdir) {
+        warnings.push(TEST_FILE_IN_WORKDIR_WARNING.to_string());
+    }
+
+    let snapshot_excludes = &opts.config.exclude;
+    let take_snapshot = workspace.is_some() || opts.needs_snapshot;
+    let before = if take_snapshot {
+        Some(workspace::snapshot(&workdir, snapshot_excludes)?)
+    } else {
+        None
+    };
+
+    let harness = AgentHarness::new();
+    let config = ExecutionConfig::new()
+        .with_working_dir(workdir.clone())
+        .with_options(options);
+
+    let run = run_agent(&harness, agent_type, &test.prompt, config, &workdir, workspace.is_some(), opts)?;
+
+    let change_set = match &before {
+        Some(before) => {
+            let after = workspace::snapshot(&workdir, snapshot_excludes)?;
+            Some(workspace::diff(before, &after))
+        }
+        None => None,
+    };
+
+    opts.emit(RunEvent::Finished {
+        session_log_path: run.session_log_path.as_deref(),
+    });
+
+    let grader = harness.get_agent(agent_type);
+    let results = run_yaml_test(test, &run.tool_calls, &run.stdout, grader);
+
+    let session_id = run
+        .session_log_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned());
+
+    // Dropping the workspace deletes it unless --keep-workdir was set.
+    drop(workspace);
+
+    Ok(TestReport {
+        name: test.name.clone(),
+        assertions: assertion_reports(results),
+        session_id,
+        session_log_path: run.session_log_path,
+        workdir: Some(workdir),
+        change_set,
+        stdout: run.stdout,
+        warnings,
+    })
+}
+
+/// Convert runner results into report entries. The id is the description.
+pub fn assertion_reports(results: Vec<(String, TestResult)>) -> Vec<AssertionReport> {
+    results
+        .into_iter()
+        .map(|(description, result)| {
+            let (passed, message) = match result {
+                TestResult::Pass => (true, None),
+                TestResult::Fail { reason } => (false, Some(reason)),
+            };
+            AssertionReport {
+                id: description.clone(),
+                description,
+                passed,
+                message,
+            }
+        })
+        .collect()
+}
+
+/// What one agent run produced.
+struct AgentRun {
+    tool_calls: Vec<ToolCall>,
+    stdout: Option<String>,
+    session_log_path: Option<PathBuf>,
+}
+
+fn run_agent(
+    harness: &AgentHarness,
+    agent_type: AgentType,
+    prompt: &str,
+    config: ExecutionConfig,
+    workdir: &Path,
+    isolated: bool,
+    opts: &RunOptions,
+) -> Result<AgentRun> {
+    let agent = harness
+        .get_agent(agent_type)
+        .ok_or_else(|| anyhow::anyhow!("Agent not found: {:?}", agent_type))?;
+    let streaming = agent.supports_streaming();
+
+    opts.emit(RunEvent::Started {
+        agent: agent_type.as_str(),
+        workdir,
+        isolated,
+        streaming,
+    });
+
+    if streaming {
+        let handle = harness.execute_streaming(Some(agent_type), prompt, config)?;
+        let mapping = agent.tool_mapping();
+        let mut streamed = Vec::new();
+        for event in &handle.receiver {
+            let event = match event {
+                StreamEvent::ToolCall(tc) => {
+                    let normalized = ToolCall {
+                        name: mapping.to_canonical(&tc.name),
+                        ..tc
+                    };
+                    streamed.push(normalized.clone());
+                    StreamEvent::ToolCall(normalized)
+                }
+                other => other,
+            };
+            opts.emit(RunEvent::Stream(&event));
+        }
+        let raw = handle.wait()?;
+        let tool_calls = collect_tool_calls(agent.as_ref(), &raw, streamed)?;
+        Ok(AgentRun {
+            tool_calls,
+            stdout: raw.stdout,
+            session_log_path: raw.session_log_path,
+        })
+    } else {
+        // `execute` already parses the session and normalizes names.
+        let output = harness.execute(Some(agent_type), prompt, config)?;
+        for tc in &output.result.tool_calls {
+            opts.emit(RunEvent::Stream(&StreamEvent::ToolCall(tc.clone())));
+        }
+        Ok(AgentRun {
+            tool_calls: output.result.tool_calls,
+            stdout: output.stdout,
+            session_log_path: output.session_log_path,
+        })
+    }
+}
+
+/// The tool calls assertions are evaluated against, for a streaming run.
+///
+/// B: replace with parse_session — i.e. return
+/// `agent.parse_session(raw)` (normalized via `agent.tool_mapping()`) so
+/// assertions see outcomes and subagent calls; the live tail in `streamed`
+/// then becomes display-only.
+fn collect_tool_calls(
+    _agent: &dyn Agent,
+    _raw: &RawExecutionResult,
+    streamed: Vec<ToolCall>,
+) -> Result<Vec<ToolCall>> {
+    Ok(streamed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assertion_reports_map_results() {
+        let reports = assertion_reports(vec![
+            ("Read called".to_string(), TestResult::Pass),
+            (
+                "Bash not called".to_string(),
+                TestResult::Fail { reason: "called 1 time".to_string() },
+            ),
+        ]);
+        assert_eq!(reports[0].id, "Read called");
+        assert!(reports[0].passed && reports[0].message.is_none());
+        assert_eq!(reports[1].id, "Bash not called");
+        assert!(!reports[1].passed);
+        assert_eq!(reports[1].message.as_deref(), Some("called 1 time"));
+    }
+
+    fn write_test(dir: &Path, extra: &str) -> PathBuf {
+        let p = dir.join("t.aptitude.yaml");
+        std::fs::write(&p, format!("name: t\nprompt: p\n{extra}assertions: []\n")).unwrap();
+        p
+    }
+
+    #[test]
+    fn without_context_requires_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_test(dir.path(), "");
+        let (test, topts) = crate::yaml::load_test_with_options(&path).unwrap();
+        let opts = RunOptions { without_context: true, ..RunOptions::new() };
+        let err = execute_test_with_options(&test, &topts, &path, &opts).unwrap_err();
+        assert!(err.to_string().contains("requires a fixture"), "{err}");
+    }
+
+    #[test]
+    fn missing_fixture_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_test(dir.path(), "fixture: nope\n");
+        let (test, topts) = crate::yaml::load_test_with_options(&path).unwrap();
+        let err = execute_test_with_options(&test, &topts, &path, &RunOptions::new()).unwrap_err();
+        assert!(err.to_string().contains("Fixture directory not found"), "{err}");
+    }
+
+    #[test]
+    fn unknown_test_agent_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_test(dir.path(), "agent: nope\n");
+        let (test, topts) = crate::yaml::load_test_with_options(&path).unwrap();
+        let err = execute_test_with_options(&test, &topts, &path, &RunOptions::new()).unwrap_err();
+        assert!(err.to_string().contains("Unknown agent"), "{err}");
+    }
+
+    #[test]
+    fn json_report_round_trip() {
+        let report = TestReport {
+            name: "t".into(),
+            assertions: assertion_reports(vec![("Read called".into(), TestResult::Pass)]),
+            session_id: Some("id".into()),
+            session_log_path: Some("/x/id.jsonl".into()),
+            workdir: Some("/private/var/aptitude-x".into()),
+            change_set: Some(Default::default()),
+            stdout: None,
+            warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
+        };
+        let reports = vec![report.clone(), report];
+        let json = serde_json::to_string_pretty(&reports).unwrap();
+        let back: Vec<TestReport> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, reports);
+    }
+}

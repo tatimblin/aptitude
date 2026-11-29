@@ -1,21 +1,549 @@
 //! Isolated per-test working directories.
 //!
-//! Placeholder: the fixture copy, transforms, and cleanup-on-drop behavior
-//! are not implemented yet.
+//! [`prepare`] copies a fixture into a fresh, uniquely named directory under
+//! the system temp dir, applies [`Transform`]s (e.g. removing the steering
+//! under test), and optionally runs `git init` plus one commit. The directory
+//! is deleted when the [`Workspace`] is dropped unless it is kept.
+//!
+//! [`snapshot`] and [`diff`] record which files the agent added, modified, or
+//! deleted.
+//!
+//! # Symlinks
+//!
+//! - Relative symlinks whose target resolves inside the fixture are kept as
+//!   symlinks (they point into the copy, not the source).
+//! - Absolute symlinks, and relative ones that escape the fixture, are
+//!   replaced by real copies of their target, so the agent can never edit the
+//!   source fixture (or anything else) through them.
+//! - Dangling symlinks are skipped.
 
-use std::path::PathBuf;
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
+use std::fs;
+use std::hash::Hasher;
+use std::io::{BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use walkdir::WalkDir;
+
+use crate::report::ChangeSet;
 
 /// A prepared, isolated working directory for one test run.
-///
-/// Placeholder; carries no state yet.
 #[derive(Debug)]
-pub struct Workspace;
+pub struct Workspace {
+    dir: Option<tempfile::TempDir>,
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Workspace {
+    /// The workspace root (canonical, e.g. `/private/var/...` on macOS).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the directory will be kept on drop.
+    pub fn is_kept(&self) -> bool {
+        self.keep
+    }
+
+    /// Keep (or stop keeping) the directory after drop.
+    pub fn set_keep(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+
+    /// Keep the directory permanently and return its path.
+    pub fn keep(mut self) -> PathBuf {
+        self.keep = true;
+        self.path.clone()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            if self.keep {
+                let _ = dir.keep();
+            }
+            // Otherwise TempDir's own drop removes the directory.
+        }
+    }
+}
 
 /// A change applied to a fixture copy before the agent runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transform {
-    /// Remove the file at this path (relative to the workspace root).
+    /// Remove the file or directory at this path (relative to the workspace root).
     Remove(PathBuf),
-    /// Replace the file at this path with the given contents.
+    /// Replace (or create) the file at this path with the given contents.
     Replace(PathBuf, String),
+}
+
+/// Options for [`prepare`].
+#[derive(Debug, Clone, Default)]
+pub struct PrepareOptions {
+    /// Test-file glob (`Config.test_pattern`, brace expansion supported).
+    /// Files whose name matches are not copied, so the agent can't read the test.
+    pub test_pattern: Option<String>,
+    /// Run `git init` and commit the prepared tree.
+    pub git_init: bool,
+    /// Keep the directory when the [`Workspace`] is dropped.
+    pub keep: bool,
+}
+
+/// Copy `fixture` into a fresh temp directory and apply `transforms`.
+pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) -> Result<Workspace> {
+    let fixture = fixture
+        .canonicalize()
+        .with_context(|| format!("Fixture directory not found: {}", fixture.display()))?;
+    if !fixture.is_dir() {
+        bail!("Fixture is not a directory: {}", fixture.display());
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("aptitude-")
+        .tempdir()
+        .context("Failed to create temp workspace")?;
+    let path = dir
+        .path()
+        .canonicalize()
+        .context("Failed to canonicalize temp workspace")?;
+    let workspace = Workspace {
+        dir: Some(dir),
+        path,
+        keep: opts.keep,
+    };
+
+    copy_fixture(&fixture, workspace.path(), opts.test_pattern.as_deref())?;
+    for t in transforms {
+        apply_transform(workspace.path(), t)?;
+    }
+    if opts.git_init {
+        git_init(workspace.path())?;
+    }
+    Ok(workspace)
+}
+
+fn is_git_dir(name: &std::ffi::OsStr) -> bool {
+    name == ".git"
+}
+
+fn copy_fixture(src: &Path, dst: &Path, test_pattern: Option<&str>) -> Result<()> {
+    let walker = WalkDir::new(src)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| !is_git_dir(e.file_name()));
+
+    for entry in walker {
+        let entry = entry.context("Failed to walk fixture")?;
+        let rel = entry.path().strip_prefix(src).expect("walk stays under root");
+        let target = dst.join(rel);
+        let ft = entry.file_type();
+
+        if ft.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if ft.is_symlink() {
+            copy_symlink(src, entry.path(), &target, test_pattern)?;
+        } else if ft.is_file() {
+            if is_test_file(entry.path(), test_pattern) {
+                continue;
+            }
+            fs::copy(entry.path(), &target)
+                .with_context(|| format!("Failed to copy {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn is_test_file(path: &Path, test_pattern: Option<&str>) -> bool {
+    test_pattern.is_some_and(|p| crate::discovery::matches_pattern(path, p))
+}
+
+fn copy_symlink(root: &Path, link: &Path, target: &Path, test_pattern: Option<&str>) -> Result<()> {
+    let link_target = fs::read_link(link)?;
+    let Ok(resolved) = link.canonicalize() else {
+        return Ok(()); // dangling: skip
+    };
+
+    if link_target.is_relative() && resolved.starts_with(root) {
+        // In-tree relative link: keep it as a link into the copy.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&link_target, target)?;
+            return Ok(());
+        }
+    }
+
+    // Absolute or out-of-tree: materialize a real copy of the target.
+    if resolved.is_dir() {
+        for entry in WalkDir::new(&resolved).follow_links(true) {
+            let entry = entry.with_context(|| format!("Failed to copy symlinked dir {}", link.display()))?;
+            if is_git_dir(entry.file_name()) {
+                continue;
+            }
+            let rel = entry.path().strip_prefix(&resolved).expect("walk stays under root");
+            if rel.components().any(|c| c.as_os_str() == ".git") {
+                continue;
+            }
+            let out = target.join(rel);
+            if entry.file_type().is_dir() {
+                fs::create_dir_all(&out)?;
+            } else if !is_test_file(entry.path(), test_pattern) {
+                fs::copy(entry.path(), &out)?;
+            }
+        }
+    } else if !is_test_file(link, test_pattern) {
+        fs::copy(&resolved, target)?;
+    }
+    Ok(())
+}
+
+/// Reject absolute paths and `..` so transforms stay inside the workspace.
+fn checked_rel(rel: &Path) -> Result<&Path> {
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        bail!("Transform path must be relative and inside the workspace: {}", rel.display());
+    }
+    Ok(rel)
+}
+
+fn apply_transform(root: &Path, transform: &Transform) -> Result<()> {
+    match transform {
+        Transform::Remove(rel) => {
+            let p = root.join(checked_rel(rel)?);
+            let meta = fs::symlink_metadata(&p)
+                .with_context(|| format!("Context path not found in fixture: {}", rel.display()))?;
+            if meta.is_dir() {
+                fs::remove_dir_all(&p)?;
+            } else {
+                fs::remove_file(&p)?;
+            }
+        }
+        Transform::Replace(rel, contents) => {
+            let p = root.join(checked_rel(rel)?);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            // Don't write through a symlink.
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                fs::remove_file(&p)?;
+            }
+            fs::write(&p, contents)
+                .with_context(|| format!("Failed to replace {}", rel.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn git_init(root: &Path) -> Result<()> {
+    let run = |args: &[&str]| -> Result<()> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=aptitude",
+                "-c",
+                "user.email=aptitude@localhost",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .context("Failed to run git (is it installed?)")?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    };
+    run(&["init", "-q"])?;
+    run(&["add", "-A"])?;
+    run(&["commit", "-q", "--no-verify", "--allow-empty", "-m", "fixture"])
+}
+
+// =========================================================================
+// Snapshots
+// =========================================================================
+
+/// Content hashes of every file under a root, keyed by relative path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    files: BTreeMap<PathBuf, u64>,
+}
+
+impl Snapshot {
+    /// Number of files recorded.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// True when no files were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The recorded relative paths, sorted.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
+    }
+}
+
+/// Hash every file under `root`, skipping `.git` and any path component equal
+/// to an entry of `excludes`. Symlinks are not followed (their target path is
+/// hashed instead).
+pub fn snapshot(root: &Path, excludes: &[String]) -> Result<Snapshot> {
+    let mut files = BTreeMap::new();
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name();
+            !is_git_dir(name) && !excludes.iter().any(|x| name == x.as_str())
+        });
+    for entry in walker {
+        let entry = entry.context("Failed to walk workspace")?;
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(root).expect("walk stays under root").to_path_buf();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        if ft.is_symlink() {
+            hasher.write_u8(1);
+            hasher.write(fs::read_link(entry.path())?.as_os_str().as_encoded_bytes());
+        } else {
+            hasher.write_u8(0);
+            let mut reader = BufReader::new(fs::File::open(entry.path())?);
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.write(&buf[..n]);
+            }
+        }
+        files.insert(rel, hasher.finish());
+    }
+    Ok(Snapshot { files })
+}
+
+/// Compare two snapshots. Paths in each list are sorted.
+pub fn diff(before: &Snapshot, after: &Snapshot) -> ChangeSet {
+    let mut cs = ChangeSet::default();
+    for (path, hash) in &after.files {
+        match before.files.get(path) {
+            None => cs.added.push(path.clone()),
+            Some(h) if h != hash => cs.modified.push(path.clone()),
+            _ => {}
+        }
+    }
+    for path in before.files.keys() {
+        if !after.files.contains_key(path) {
+            cs.deleted.push(path.clone());
+        }
+    }
+    cs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATTERN: &str = "*.aptitude.{yaml,yml}";
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fs::write(p.join("CLAUDE.md"), "steer").unwrap();
+        fs::create_dir_all(p.join(".claude/skills/x")).unwrap();
+        fs::write(p.join(".claude/skills/x/SKILL.md"), "skill").unwrap();
+        fs::write(p.join(".env"), "SECRET=1").unwrap();
+        fs::create_dir_all(p.join(".git/objects")).unwrap();
+        fs::write(p.join(".git/HEAD"), "ref").unwrap();
+        fs::create_dir_all(p.join("src")).unwrap();
+        fs::write(p.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(p.join("test.aptitude.yaml"), "name: t").unwrap();
+        fs::write(p.join("src/other.aptitude.yml"), "name: t").unwrap();
+        dir
+    }
+
+    fn opts() -> PrepareOptions {
+        PrepareOptions {
+            test_pattern: Some(PATTERN.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn copies_dotfiles_and_excludes_git_and_tests() {
+        let fx = fixture();
+        let ws = prepare(fx.path(), &[], &opts()).unwrap();
+        let p = ws.path();
+        assert_eq!(fs::read_to_string(p.join("CLAUDE.md")).unwrap(), "steer");
+        assert!(p.join(".claude/skills/x/SKILL.md").is_file());
+        assert!(p.join(".env").is_file());
+        assert!(p.join("src/main.rs").is_file());
+        assert!(!p.join(".git").exists());
+        assert!(!p.join("test.aptitude.yaml").exists());
+        assert!(!p.join("src/other.aptitude.yml").exists());
+        assert!(p.file_name().unwrap().to_string_lossy().starts_with("aptitude-"));
+        assert_eq!(p, p.canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_and_escaping_symlinks_become_copies() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("shared.md"), "outside").unwrap();
+        fs::create_dir_all(outside.path().join("dir")).unwrap();
+        fs::write(outside.path().join("dir/f.txt"), "in dir").unwrap();
+
+        let fx = fixture();
+        let p = fx.path();
+        std::os::unix::fs::symlink(outside.path().join("shared.md"), p.join("abs.md")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("dir"), p.join("absdir")).unwrap();
+        std::os::unix::fs::symlink("src/main.rs", p.join("rel.rs")).unwrap();
+        std::os::unix::fs::symlink("does-not-exist", p.join("dangling")).unwrap();
+
+        let ws = prepare(p, &[], &opts()).unwrap();
+        let w = ws.path();
+        let abs = fs::symlink_metadata(w.join("abs.md")).unwrap();
+        assert!(abs.is_file(), "absolute symlink should be a real file");
+        assert_eq!(fs::read_to_string(w.join("abs.md")).unwrap(), "outside");
+        assert!(fs::symlink_metadata(w.join("absdir")).unwrap().is_dir());
+        assert_eq!(fs::read_to_string(w.join("absdir/f.txt")).unwrap(), "in dir");
+
+        // Editing the copy must not touch the source.
+        fs::write(w.join("abs.md"), "edited").unwrap();
+        assert_eq!(fs::read_to_string(outside.path().join("shared.md")).unwrap(), "outside");
+
+        // Relative in-tree links stay links, resolving inside the workspace.
+        let rel = fs::symlink_metadata(w.join("rel.rs")).unwrap();
+        assert!(rel.file_type().is_symlink());
+        assert!(w.join("rel.rs").canonicalize().unwrap().starts_with(w));
+        assert!(fs::symlink_metadata(w.join("dangling")).is_err());
+    }
+
+    #[test]
+    fn transforms_remove_and_replace() {
+        let fx = fixture();
+        let ws = prepare(
+            fx.path(),
+            &[
+                Transform::Remove("CLAUDE.md".into()),
+                Transform::Remove(".claude/skills/x".into()),
+                Transform::Replace("src/main.rs".into(), "replaced".into()),
+                Transform::Replace("new/dir/file.md".into(), "created".into()),
+            ],
+            &opts(),
+        )
+        .unwrap();
+        let w = ws.path();
+        assert!(!w.join("CLAUDE.md").exists());
+        assert!(!w.join(".claude/skills/x").exists());
+        assert!(w.join(".claude/skills").is_dir());
+        assert_eq!(fs::read_to_string(w.join("src/main.rs")).unwrap(), "replaced");
+        assert_eq!(fs::read_to_string(w.join("new/dir/file.md")).unwrap(), "created");
+        // Source untouched.
+        assert!(fx.path().join("CLAUDE.md").exists());
+    }
+
+    #[test]
+    fn transform_errors() {
+        let fx = fixture();
+        assert!(prepare(fx.path(), &[Transform::Remove("missing.md".into())], &opts()).is_err());
+        assert!(prepare(fx.path(), &[Transform::Remove("../x".into())], &opts()).is_err());
+        assert!(prepare(fx.path(), &[Transform::Replace("/etc/x".into(), String::new())], &opts()).is_err());
+    }
+
+    #[test]
+    fn unique_paths_and_drop_semantics() {
+        let fx = fixture();
+        let a = prepare(fx.path(), &[], &opts()).unwrap();
+        let b = prepare(fx.path(), &[], &opts()).unwrap();
+        assert_ne!(a.path(), b.path());
+
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists(), "dropped workspace should be deleted");
+
+        let kept = b.keep();
+        assert!(kept.exists(), "kept workspace should remain");
+        fs::remove_dir_all(&kept).unwrap();
+
+        let mut c = prepare(fx.path(), &[], &PrepareOptions { keep: true, ..opts() }).unwrap();
+        assert!(c.is_kept());
+        let c_path = c.path().to_path_buf();
+        c.set_keep(true);
+        drop(c);
+        assert!(c_path.exists());
+        fs::remove_dir_all(&c_path).unwrap();
+    }
+
+    #[test]
+    fn git_init_creates_a_commit() {
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("git not installed; skipping");
+            return;
+        }
+        let fx = fixture();
+        let ws = prepare(fx.path(), &[], &PrepareOptions { git_init: true, ..opts() }).unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(ws.path())
+            .args(["log", "--format=%s %an"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "fixture aptitude");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(ws.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(status.stdout.is_empty(), "tree should be clean after commit");
+    }
+
+    #[test]
+    fn snapshot_diff_added_modified_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fs::write(p.join("keep.txt"), "same").unwrap();
+        fs::write(p.join("mod.txt"), "before").unwrap();
+        fs::write(p.join("gone.txt"), "x").unwrap();
+        fs::create_dir_all(p.join("node_modules")).unwrap();
+        fs::write(p.join("node_modules/ignored.js"), "1").unwrap();
+        fs::create_dir_all(p.join(".git")).unwrap();
+        fs::write(p.join(".git/HEAD"), "1").unwrap();
+        let excludes = vec!["node_modules".to_string()];
+
+        let before = snapshot(p, &excludes).unwrap();
+        assert_eq!(before.len(), 3);
+
+        fs::write(p.join("mod.txt"), "after").unwrap();
+        fs::remove_file(p.join("gone.txt")).unwrap();
+        fs::create_dir_all(p.join("sub")).unwrap();
+        fs::write(p.join("sub/b.txt"), "new").unwrap();
+        fs::write(p.join("a.txt"), "new").unwrap();
+        fs::write(p.join("node_modules/ignored.js"), "2").unwrap();
+        fs::write(p.join(".git/HEAD"), "2").unwrap();
+
+        let after = snapshot(p, &excludes).unwrap();
+        let cs = diff(&before, &after);
+        assert_eq!(cs.added, vec![PathBuf::from("a.txt"), PathBuf::from("sub/b.txt")]);
+        assert_eq!(cs.modified, vec![PathBuf::from("mod.txt")]);
+        assert_eq!(cs.deleted, vec![PathBuf::from("gone.txt")]);
+        assert_eq!(diff(&after, &after), ChangeSet::default());
+    }
 }

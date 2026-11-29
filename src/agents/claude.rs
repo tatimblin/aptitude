@@ -187,7 +187,8 @@ pub(crate) fn build_claude_command(
     prompt: &str,
     config: &ExecutionConfig,
 ) -> Result<(Command, SessionLocator)> {
-    let (session_id, session_args) = resolve_session_id(&config.extra_args)?;
+    let extra_args = config.all_extra_args();
+    let (session_id, session_args) = resolve_session_id(&extra_args)?;
     let locator = SessionLocator {
         projects_dir: get_claude_projects_dir()?,
         workdir: resolve_workdir(&config.working_dir)?,
@@ -199,9 +200,36 @@ pub(crate) fn build_claude_command(
     if let Some(dir) = &config.working_dir {
         cmd.current_dir(dir);
     }
-    cmd.args(&config.extra_args).args(&session_args);
+    cmd.args(claude_option_args(&config.options))
+        .args(&extra_args)
+        .args(&session_args);
 
     Ok((cmd, locator))
+}
+
+/// Map [`AgentOptions`](super::AgentOptions) (minus `extra_args`) onto Claude CLI flags.
+///
+/// Tool lists are passed as one comma-joined value after a single flag, which
+/// `claude` accepts for its variadic `--allowedTools` / `--disallowedTools`.
+pub(crate) fn claude_option_args(options: &super::AgentOptions) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(mode) = &options.permission_mode {
+        args.push("--permission-mode".to_string());
+        args.push(mode.clone());
+    }
+    if !options.allowed_tools.is_empty() {
+        args.push("--allowedTools".to_string());
+        args.push(options.allowed_tools.join(","));
+    }
+    if !options.disallowed_tools.is_empty() {
+        args.push("--disallowedTools".to_string());
+        args.push(options.disallowed_tools.join(","));
+    }
+    if let Some(model) = &options.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+    args
 }
 
 /// Locates the session log for one specific Claude session ID.
@@ -290,6 +318,67 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn command_args(config: &ExecutionConfig) -> Vec<String> {
+        let (cmd, _) = build_claude_command("hi", config).unwrap();
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn options_map_to_permission_mode_flag() {
+        let config = ExecutionConfig::new().with_permission_mode("acceptEdits");
+        let a = command_args(&config);
+        assert_eq!(&a[..4], &args(&["--print", "hi", "--permission-mode", "acceptEdits"]));
+    }
+
+    #[test]
+    fn options_map_to_allowed_tools_flag() {
+        let config = ExecutionConfig::new().with_allowed_tools(["Bash(make *)", "Edit"]);
+        let a = command_args(&config);
+        assert_eq!(&a[2..4], &args(&["--allowedTools", "Bash(make *),Edit"]));
+    }
+
+    #[test]
+    fn options_map_to_disallowed_tools_flag() {
+        let config = ExecutionConfig::new().with_disallowed_tools(["WebFetch"]);
+        let a = command_args(&config);
+        assert_eq!(&a[2..4], &args(&["--disallowedTools", "WebFetch"]));
+    }
+
+    #[test]
+    fn options_map_to_model_flag() {
+        let config = ExecutionConfig::new().with_model("opus");
+        let a = command_args(&config);
+        assert_eq!(&a[2..4], &args(&["--model", "opus"]));
+    }
+
+    #[test]
+    fn empty_options_add_no_flags() {
+        let a = command_args(&ExecutionConfig::new());
+        assert_eq!(a.len(), 4);
+        assert_eq!(&a[..3], &args(&["--print", "hi", "--session-id"]));
+    }
+
+    #[test]
+    fn options_extra_args_appended_and_session_id_respected() {
+        let mut config = ExecutionConfig::new()
+            .with_model("opus")
+            .with_args(["--setting-sources", "project", "--session-id", ID]);
+        config.extra_args = args(&["--verbose"]);
+        let a = command_args(&config);
+        assert_eq!(
+            a,
+            args(&[
+                "--print", "hi", "--model", "opus", "--verbose", "--setting-sources",
+                "project", "--session-id", ID,
+            ])
+        );
+        // A --resume in options.extra_args is still rejected.
+        let bad = ExecutionConfig::new().with_args(["--resume"]);
+        assert!(build_claude_command("hi", &bad).is_err());
     }
 
     #[test]

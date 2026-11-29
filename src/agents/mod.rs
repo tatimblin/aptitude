@@ -55,7 +55,8 @@ pub struct ExecutionConfig {
     pub extra_args: Vec<String>,
     /// Agent run options (permissions, tool lists, model).
     ///
-    /// Not yet translated into agent CLI flags.
+    /// Each adapter maps these onto its own CLI flags; `options.extra_args`
+    /// are appended after `extra_args`.
     pub options: AgentOptions,
 }
 
@@ -85,6 +86,63 @@ impl ExecutionConfig {
     pub fn with_working_dir(mut self, dir: PathBuf) -> Self {
         self.working_dir = Some(dir);
         self
+    }
+
+    /// Set all agent run options at once.
+    pub fn with_options(mut self, options: AgentOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Set the permission mode.
+    pub fn with_permission_mode(mut self, mode: impl Into<String>) -> Self {
+        self.options.permission_mode = Some(mode.into());
+        self
+    }
+
+    /// Set the tools the agent may use without prompting.
+    pub fn with_allowed_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.options.allowed_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the tools the agent may not use.
+    pub fn with_disallowed_tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.options.disallowed_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the model override.
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.options.model = Some(model.into());
+        self
+    }
+
+    /// Append raw arguments for the agent CLI.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.options.extra_args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// All raw extra arguments: `extra_args` followed by `options.extra_args`.
+    pub fn all_extra_args(&self) -> Vec<String> {
+        self.extra_args
+            .iter()
+            .chain(self.options.extra_args.iter())
+            .cloned()
+            .collect()
     }
 }
 

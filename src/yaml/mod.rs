@@ -31,6 +31,8 @@
 
 mod parser;
 mod runner;
+mod test_options;
 
 pub use parser::{load_test, parse_tool_name, Assertion, StdoutConstraints, Test, YamlError};
 pub use runner::{run_yaml_test, TestResult};
+pub use test_options::{load_test_with_options, ContextEntry, GitMode, TestOptions};

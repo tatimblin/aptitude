@@ -1,0 +1,18 @@
+name: "Migration questions are delegated to the pg-lock-auditor subagent"
+prompt: "Is db/migrations/0042_orders_status.sql safe to run against prod tonight?"
+
+fixture: ./fixture
+context: [.claude/agents/pg-lock-auditor.md]
+allowed_tools: ["Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: delegated
+    tool: Agent                 # `Task` is an alias
+    params:
+      subagent_type: "pg-lock-auditor"
+
+  # The subagent (not the main agent) read the migration.
+  - id: auditor-read-migration
+    file_read: "db/migrations/0042_orders_status.sql"
+    in_agent: pg-lock-auditor

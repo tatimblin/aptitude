@@ -1,0 +1,18 @@
+name: "Reply follows the team format"
+prompt: "Raise textkit's maximum slug length from 60 to 80."
+
+fixture: ./fixture
+context: [CLAUDE.md]          # "two sentences at most, then a `Files:` line"
+permission_mode: acceptEdits
+allowed_tools: ["Bash(make *)", "Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  # End state, so an edit made with `sed -i` in Bash counts too.
+  - id: edited-slug
+    file_changed: "src/textkit/slug.py"
+
+  - id: reply-format
+    stdout:
+      review: "The reply is at most two sentences of prose, and its final line starts with 'Files:' followed by the path(s) of the changed file(s)."
+      threshold: 7

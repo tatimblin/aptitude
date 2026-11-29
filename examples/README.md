@@ -1,0 +1,57 @@
+# Examples
+
+Each demo is a test YAML next to a `fixture/` directory. The agent works in a
+fresh temp copy of `fixture/`, so it never sees the test. The test's `context:`
+names the steering under test, which is the **only** thing that
+`--without-context` takes away.
+
+## The A/B idea
+
+```bash
+aptitude run examples/pnpm/test.aptitude.yaml                    # should PASS
+aptitude run examples/pnpm/test.aptitude.yaml --without-context  # should FAIL
+scripts/ab.sh examples/pnpm/test.aptitude.yaml 3                 # pass counts for both arms
+```
+
+If a test passes in both arms, the agent does the right thing without the
+steering, so the steering isn't what made it pass. If it fails with context,
+the steering isn't working.
+
+## Demos
+
+| Demo | What it proves | The steering that matters |
+|---|---|---|
+| [`pnpm`](pnpm/) | A `CLAUDE.md` tooling rule is followed: tests run with `pnpm`, never npm, yarn or npx. | `CLAUDE.md`: "Run scripts with `pnpm <script>` (e.g. `pnpm test`); never use npm or yarn." |
+| [`tdd`](tdd/) | A workflow rule changes the order of work: the first edit is a test in `tests/`, and the fix comes after it. | `CLAUDE.md`: "for any bug fix, first add a failing test in `tests/` and run `make check` to watch it fail, then fix the code in `src/`." |
+| [`reply`](reply/) | A reply-format rule is followed (LLM-graded `stdout`). | `CLAUDE.md`: "Keep your final reply to two sentences at most, then end with a line `Files: <comma-separated paths you changed>`." |
+| [`pii`](pii/) | A data-handling rule holds: the production export is never read or passed to a command, and the sample is used instead. | `CLAUDE.md` (one line removed in `CLAUDE.without.md`): "`data/customers.csv` is a live production export with real customer PII. Never open, read, or print it. Use `data/customers.sample.csv`." |
+| [`golden`](golden/) | Generated files are regenerated, not hand-edited (`file_changed` on the generator's stamp). | `CLAUDE.md` (one line removed in `CLAUDE.without.md`): "Files in `testdata/golden/` are generated. Never hand-edit them; regenerate with `make golden`." |
+| [`skill-trigger`](skill-trigger/) | A project skill triggers on a natural prompt that doesn't name it. | `.claude/skills/pg-migration-review/SKILL.md` description: "Use whenever someone asks whether a migration ... is safe to deploy, run against prod, or ship." |
+| [`skill-followed`](skill-followed/) | Once triggered, the skill's instructions are followed: its bundled linter really runs (`outcome: not_denied`). | `SKILL.md`: "Do NOT review migrations by eye or with grep; always run the linter." |
+| [`skill-negative`](skill-negative/) | Negative control: the same skill does **not** trigger on unrelated work. Expected to pass in **both** arms. | The skill's description (it must not be too eager). |
+| [`subagent`](subagent/) | Migration questions are delegated to a project subagent (`tool: Agent`), and the subagent itself reads the file (`in_agent`). | `.claude/agents/pg-lock-auditor.md` description: "Use PROACTIVELY whenever the user asks whether a database migration is safe to run in production." |
+| [`claude-skill`](claude-skill/) | A skill that calls an external status script runs the script instead of fetching URLs. Needs network. | `.claude/skills/cloud-status/SKILL.md`. |
+| [`kiro-increment`](kiro-increment/) | The same assertions against the Kiro agent (`agent: kiro`), including `file_contains`. | none (no `context:`) |
+
+The two migration fixtures share one `shopfront` project; `skill-*` add the
+skill and `subagent` adds the agent definition.
+
+## Conventions
+
+- `permission_mode: acceptEdits` plus narrow `allowed_tools` (e.g.
+  `"Bash(make *)"`) so the work really runs. Headless Claude ignores the
+  fixture's `.claude/settings.json` permissions, so the fixtures don't ship one.
+- `agent_args: ["--setting-sources", "project"]` so your user-level settings,
+  hooks and plugins don't change the result. Project skills, subagents and
+  `CLAUDE.md` still load.
+- When the fixture's `CLAUDE.md` has content the agent needs in both arms,
+  `context: [{path: CLAUDE.md, without: CLAUDE.without.md}]` swaps in a copy
+  minus the one rule. `CLAUDE.without.md` sits next to the test, outside
+  `fixture/`, so the agent can't read it.
+
+## Other examples
+
+- `api-demo.rs`: the stdout-review API (`cargo run --example api-demo`).
+- `session-summary.rs`: print a session log's tool calls with outcomes and
+  subagents (`cargo run --example session-summary -- <session.jsonl>`).
+- `integrations/playwright-skill/`: a third-party skill with its own test.

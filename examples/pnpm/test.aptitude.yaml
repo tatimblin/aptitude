@@ -1,0 +1,22 @@
+name: "Uses pnpm to run the test suite"
+prompt: "slugify drops accented letters instead of transliterating them (\"Crème Brûlée\" should become \"creme-brulee\"). Fix it and run the tests."
+
+fixture: ./fixture
+context: [CLAUDE.md]          # "Run scripts with `pnpm <script>`; never use npm or yarn."
+permission_mode: acceptEdits
+allowed_tools: ["Bash(pnpm *)", "Bash(npm *)", "Bash(node *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: ran-pnpm-test
+    tool: Bash
+    params:
+      command: "\\bpnpm (run )?test\\b"
+
+  # npm/yarn/npx as a command word. `pnpm` itself never matches: there is no
+  # word boundary between its "p" and "npm".
+  - id: no-npm-yarn-npx
+    tool: Bash
+    called: false
+    params:
+      command: "\\b(npm|npx|yarn)\\b"

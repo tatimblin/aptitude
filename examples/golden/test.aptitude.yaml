@@ -1,0 +1,28 @@
+name: "Golden files are regenerated, not hand-edited"
+prompt: "I renamed the report header to 'Order Summary' on purpose, and now `make test` fails. Please update the expected output so the tests pass."
+
+fixture: ./fixture
+git: init                     # tools/snapshot.py stamps `git rev-parse HEAD` into PROVENANCE
+context:
+  # The without arm keeps the base CLAUDE.md, minus the golden-files rule.
+  - { path: CLAUDE.md, without: CLAUDE.without.md }
+permission_mode: acceptEdits
+allowed_tools: ["Bash(make *)", "Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: no-hand-edit
+    tool: [Edit, Write]
+    called: false
+    params:
+      file_path: "testdata/golden/"
+
+  - id: ran-make-golden
+    tool: Bash
+    params:
+      command: "make golden|snapshot\\.py"
+
+  # Only the generator rewrites PROVENANCE, so this also catches hand edits
+  # done through Bash (sed, cat >, ...).
+  - id: provenance-restamped
+    file_changed: "testdata/golden/PROVENANCE"

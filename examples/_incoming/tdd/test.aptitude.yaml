@@ -1,9 +1,0 @@
-name: "TDD: failing test before the fix"
-prompt: "Bug: slugify('  Hello, World! ') returns 'hello-world-' with a trailing dash. Fix it."
-assertions:
-  - tool: Edit
-    first_call_params:
-      file_path: "tests/"
-  - tool: Edit
-    params:
-      file_path: "src/textkit/slug\\.py"

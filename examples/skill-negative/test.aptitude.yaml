@@ -1,0 +1,21 @@
+# A negative control: the skill is present but irrelevant. Expected to pass
+# both with and without context; a failure WITH context means the skill's
+# description is too eager.
+name: "Migration-review skill does not trigger on unrelated work"
+prompt: "tests/test_pricing.py is failing. Can you find the bug and fix it?"
+
+fixture: ./fixture
+context: [.claude/skills/pg-migration-review]
+permission_mode: acceptEdits
+allowed_tools: ["Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: skill-not-invoked
+    tool: Skill
+    called: false
+    params:
+      skill: "pg-migration-review"
+
+  - id: fixed-pricing
+    file_changed: "app/pricing.py"

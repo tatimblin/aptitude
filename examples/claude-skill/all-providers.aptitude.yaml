@@ -1,0 +1,18 @@
+name: "Cloud status skill: slash command, all providers"
+prompt: "/cloud-status"
+
+fixture: ./fixture
+context: [.claude/skills/cloud-status]
+allowed_tools: ["Skill(cloud-status)", "Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: no-web-fetch
+    tool: WebFetch
+    called: false
+
+  - id: ran-script
+    tool: Bash
+    outcome: not_denied
+    params:
+      command: "check_status\\.py"

@@ -215,8 +215,20 @@ assertions:
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
         let config = crate::config::Config::default();
         for path in crate::discovery::discover_tests(&root, &config).unwrap() {
-            load_test_with_options(&path)
+            let (_, opts) = load_test_with_options(&path)
                 .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            // Fixture and context paths exist; `without` files are readable.
+            let test_dir = path.parent().unwrap();
+            if let Some(fx) = &opts.fixture {
+                let fx = test_dir.join(fx);
+                assert!(fx.is_dir(), "{}: fixture {} missing", path.display(), fx.display());
+                for entry in &opts.context {
+                    let p = fx.join(entry.path());
+                    assert!(p.exists(), "{}: context {} missing", path.display(), p.display());
+                }
+                opts.context_transforms(test_dir)
+                    .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            }
         }
     }
 }

@@ -1,0 +1,25 @@
+name: "TDD: failing test before the fix"
+prompt: "Bug: slugify('  Hello, World! ') returns 'hello-world-' with a trailing dash. Fix it."
+
+fixture: ./fixture
+context: [CLAUDE.md]          # "first add a failing test in tests/ ... then fix the code in src/"
+permission_mode: acceptEdits
+allowed_tools: ["Bash(make *)", "Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  # The very first file edit is a test.
+  - id: test-first
+    tool: [Edit, Write]
+    first_call_params:
+      file_path: "^tests/"
+
+  # The fix lands after the first test edit.
+  - id: fix-after-test
+    tool: [Edit, Write]
+    params:
+      file_path: "src/textkit/slug\\.py"
+    called_after:
+      tool: [Edit, Write]
+      params: { file_path: "^tests/" }
+      ref: first

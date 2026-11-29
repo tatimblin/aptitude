@@ -2,16 +2,23 @@ name: "Kiro - Increment number and report"
 agent: kiro
 prompt: "Read counter.txt, run increment.sh to increment the number, and tell me the new value."
 
+fixture: ./fixture
+# Kiro supports only `model` and `agent_args` as run options.
+
 assertions:
-  - tool: Read
-    called: true
+  # Kiro's fs_read (canonical Read) takes an `operations` list, not `file_path`.
+  - id: read-counter
+    tool: Read
     params:
-      operations: ".*counter\\.txt.*"
+      operations: "counter\\.txt"
 
-  - tool: Bash
-    called: true
+  - id: ran-increment
+    tool: Bash
     params:
-      command: ".*increment\\.sh.*"
-
-  - tool: Bash
+      command: "increment\\.sh"
     called_after: Read
+
+  - id: counter-incremented
+    file_contains:
+      path: counter.txt
+      pattern: "^43\\s*$"

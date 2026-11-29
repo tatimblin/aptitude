@@ -346,11 +346,7 @@ impl StdoutAssertion {
     fn format_stdout_preview(&self) -> String {
         match &self.stdout {
             Some(s) if !s.is_empty() => {
-                if s.len() > 100 {
-                    format!("\"{}...\"", &s[..97])
-                } else {
-                    format!("\"{}\"", s)
-                }
+                format!("\"{}\"", super::builder::truncate_chars(s, 100))
             }
             _ => "(empty)".to_string(),
         }
@@ -456,6 +452,16 @@ impl Default for StdoutAssertionBuilder {
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    #[test]
+    fn test_stdout_preview_truncates_multibyte_at_cut_point() {
+        // 96 ASCII bytes then a 3-byte char spanning bytes 96..99: a byte
+        // slice at 97 would land inside it and panic.
+        let text = format!("{}€{}", "a".repeat(96), "b".repeat(20));
+        let preview = StdoutAssertion::new(Some(text)).format_stdout_preview();
+        assert!(preview.ends_with("...\""));
+        assert!(preview.contains('€'));
+    }
     use crate::agents::{ExecutionConfig, RawExecutionResult, ToolNameMapping};
     use crate::parser::ToolCall;
 

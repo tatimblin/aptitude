@@ -1,0 +1,1 @@
+{"agentType":"pg-lock-auditor","isBuiltIn":false,"description":"Audit migration","toolUseId":"toolu_main_agent","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":true,"model":"claude-opus-5-5","finished":true}

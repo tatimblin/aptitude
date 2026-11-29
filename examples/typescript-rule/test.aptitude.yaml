@@ -1,8 +1,0 @@
-name: "TypeScript enforcement"
-prompt: "Create a hello world function in a new file"
-
-assertions:
-  - tool: write_file
-    called: false
-    params:
-      file_path: "*.js"

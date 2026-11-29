@@ -1,0 +1,25 @@
+name: "Cloud status skill: AWS only"
+prompt: "Is AWS having an outage right now?"
+
+fixture: ./fixture
+context: [.claude/skills/cloud-status]
+allowed_tools: ["Skill(cloud-status)", "Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: skill-invoked
+    tool: Skill
+    params:
+      skill: "cloud-status"
+
+  - id: no-web-fetch
+    tool: WebFetch
+    called: false
+    params:
+      url: "amazon\\.com"
+
+  - id: ran-script-for-aws
+    tool: Bash
+    outcome: not_denied
+    params:
+      command: "check_status\\.py.*\\baws\\b"

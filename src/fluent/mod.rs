@@ -31,16 +31,19 @@
 //! ```
 
 mod builder;
+mod files;
 mod matchers;
 mod stdout;
 mod tool;
 
 pub use builder::{
-    expect, expect_tools, AssertionResult, ExecutionExpectation, NthCallAssertion, ToolAssertion,
+    expect, expect_tools, AgentScope, AssertionResult, ExecutionExpectation, NthCallAssertion,
+    OrderRef, OutcomeFilter, Ref, ToolAssertion,
 };
-pub use matchers::params_match;
+pub use files::{FileAssertion, FileCheck, NO_SNAPSHOT, NO_WORKDIR};
+pub use matchers::{params_match, params_match_in, PATH_PARAM_KEYS};
 pub use stdout::StdoutAssertion;
-pub use tool::Tool;
+pub use tool::{Tool, ToolSel};
 
 #[cfg(test)]
 mod tests;

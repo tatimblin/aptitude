@@ -1,4 +1,4 @@
-# Default configuration for aptitude test discovery.
+# Default configuration for aptitude (test discovery and run defaults).
 # This file is embedded at compile time and used when no .aptitude.yaml is found.
 
 # Glob pattern for matching test files
@@ -12,3 +12,14 @@ exclude:
   - target
   - node_modules
   - .git
+
+# Default agent options for every test. Precedence: CLI flags > test file >
+# these defaults. Scalars and lists are replaced by a higher layer;
+# agent_args are appended.
+#
+# defaults:
+#   permission_mode: acceptEdits
+#   allowed_tools: ["Bash(make *)"]
+#   disallowed_tools: [WebFetch]
+#   model: sonnet
+#   agent_args: ["--setting-sources", "project"]

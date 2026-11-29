@@ -60,27 +60,38 @@
 pub mod agents;
 pub mod config;
 pub mod discovery;
+#[cfg(feature = "yaml")]
+pub mod execute;
 pub mod fluent;
 pub mod output;
 pub mod parser;
+pub mod paths;
 pub mod prompt;
+pub mod report;
 pub mod review;
 pub mod streaming;
+pub mod workspace;
 
 #[cfg(feature = "yaml")]
 pub mod yaml;
 
 // Core types
 pub use fluent::{
-    expect, expect_tools, params_match, ExecutionExpectation, StdoutAssertion, ToolAssertion,
+    expect, expect_tools, params_match, params_match_in, AgentScope, ExecutionExpectation,
+    FileAssertion, FileCheck, OrderRef, OutcomeFilter, Ref, StdoutAssertion, ToolAssertion,
 };
-pub use parser::{parse_jsonl_file as parse_session, ToolCall};
+pub use parser::{parse_jsonl_file as parse_session, AgentRef, ToolCall, ToolOutcome};
 
 // Tool enum
-pub use fluent::Tool;
+pub use fluent::{Tool, ToolSel};
 
 // Agent execution
-pub use agents::{AgentHarness, AgentType, ExecutionConfig, ExecutionOutput, NormalizedResult};
+pub use agents::{
+    AgentHarness, AgentOptions, AgentType, ExecutionConfig, ExecutionOutput, NormalizedResult,
+};
+
+// Test reports
+pub use report::{AssertionReport, ChangeSet, TestReport};
 
 // Prompt builder
 pub use prompt::{prompt, PromptBuilder};
@@ -96,4 +107,15 @@ pub use streaming::{StreamEvent, StreamHandle};
 
 // YAML (feature-gated)
 #[cfg(feature = "yaml")]
-pub use yaml::{load_test, run_yaml_test, Assertion, Test as YamlTest};
+pub use yaml::{
+    load_test, load_test_with_options, run_yaml_test, Assertion, ContextEntry, GitMode,
+    Test as YamlTest, TestOptions,
+};
+
+// Test execution (feature-gated)
+#[cfg(feature = "yaml")]
+pub use execute::{execute_test, execute_test_with_options, RunEvent, RunOptions};
+
+// Run configuration and workspaces
+pub use config::{Config, RunDefaults, RunSettings};
+pub use workspace::{PrepareOptions, Snapshot, Transform, Workspace};

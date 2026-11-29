@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::parser::ToolCall;
@@ -12,7 +13,7 @@ use crate::streaming::{self, StreamHandle};
 use super::claude::ClaudeAdapter;
 #[cfg(feature = "kiro")]
 use super::kiro::KiroAdapter;
-use super::{Agent, ExecutionConfig, ToolNameMapping};
+use super::{Agent, ExecutionConfig, RawExecutionResult, ToolNameMapping};
 
 /// Supported agent types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -124,11 +125,8 @@ impl AgentHarness {
         // Execute the agent
         let raw_result = agent.execute(prompt, &config)?;
 
-        // Parse tool calls
-        let raw_tool_calls = agent.parse_session(&raw_result)?;
-
-        // Normalize tool names to canonical form
-        let normalized_calls = self.normalize_tool_calls(&raw_tool_calls, agent.tool_mapping());
+        // Parse and normalize tool calls
+        let normalized_calls = Self::parse_and_normalize(agent.as_ref(), &raw_result)?;
 
         Ok(ExecutionOutput {
             result: NormalizedResult {
@@ -140,20 +138,51 @@ impl AgentHarness {
         })
     }
 
-    /// Normalize tool calls from agent-specific to canonical names.
-    fn normalize_tool_calls(
+    /// The authoritative tool calls for a finished run.
+    ///
+    /// Re-parses the agent's session (for Claude: the main log plus every
+    /// subagent transcript, with outcomes joined) and normalizes names to
+    /// canonical form, keeping `id`, `outcome` and `agent`. Call this after
+    /// the process has exited, e.g. after [`StreamHandle::wait`]; the live
+    /// stream is for display only.
+    ///
+    /// This does not check `is_available()`, so it also works for `analyze`.
+    pub fn collect_tool_calls(
         &self,
-        calls: &[ToolCall],
-        mapping: &ToolNameMapping,
-    ) -> Vec<ToolCall> {
-        calls
-            .iter()
-            .map(|call| ToolCall {
-                name: mapping.to_canonical(&call.name),
-                params: call.params.clone(),
-                timestamp: call.timestamp.clone(),
-            })
-            .collect()
+        agent_type: Option<AgentType>,
+        raw: &RawExecutionResult,
+    ) -> Result<Vec<ToolCall>> {
+        let agent = self.resolve(agent_type)?;
+        Self::parse_and_normalize(agent.as_ref(), raw)
+    }
+
+    /// Parse an existing session log for `analyze`: like
+    /// [`collect_tool_calls`](Self::collect_tool_calls) with only a log path.
+    ///
+    /// For Claude this includes subagent transcripts next to the log.
+    pub fn parse_session_file(
+        &self,
+        agent_type: Option<AgentType>,
+        session_log: &Path,
+    ) -> Result<Vec<ToolCall>> {
+        let raw = RawExecutionResult {
+            session_log_path: Some(session_log.to_path_buf()),
+            stdout: None,
+            agent_context: None,
+        };
+        self.collect_tool_calls(agent_type, &raw)
+    }
+
+    fn resolve(&self, agent_type: Option<AgentType>) -> Result<&Arc<dyn Agent>> {
+        let agent_type = agent_type.unwrap_or(self.default_agent);
+        self.agents
+            .get(&agent_type)
+            .ok_or_else(|| anyhow::anyhow!("Agent not registered: {:?}", agent_type))
+    }
+
+    fn parse_and_normalize(agent: &dyn Agent, raw: &RawExecutionResult) -> Result<Vec<ToolCall>> {
+        let calls = agent.parse_session(raw)?;
+        Ok(normalize_tool_calls(&calls, agent.tool_mapping()))
     }
 
     /// Execute an agent in streaming mode, returning a handle for live events.
@@ -254,6 +283,20 @@ impl Default for AgentHarness {
     }
 }
 
+/// Map agent-native tool names to canonical names.
+///
+/// Only `name` changes; `id`, `outcome`, `agent`, params and timestamp are
+/// kept. Unmapped names pass through unchanged.
+pub(crate) fn normalize_tool_calls(calls: &[ToolCall], mapping: &ToolNameMapping) -> Vec<ToolCall> {
+    calls
+        .iter()
+        .map(|call| ToolCall {
+            name: mapping.to_canonical(&call.name),
+            ..call.clone()
+        })
+        .collect()
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -271,6 +314,38 @@ mod tests {
         let claude = harness.get_agent(AgentType::Claude).expect("claude should be registered");
         assert_eq!(claude.name(), "claude");
         assert!(harness.registered_agents().contains(&"claude"));
+    }
+
+    #[test]
+    fn test_normalize_keeps_id_outcome_agent() {
+        use crate::parser::{AgentRef, ToolOutcome};
+        let mut mapping = ToolNameMapping::new();
+        mapping.add("fs_read", "Read");
+        let call = ToolCall {
+            id: Some("x".into()),
+            outcome: Some(ToolOutcome::Denied),
+            agent: Some(AgentRef { agent_type: "t".into(), id: "a".into(), depth: 2 }),
+            ..ToolCall::new("fs_read", serde_json::json!({"p": 1}), "ts")
+        };
+        let out = normalize_tool_calls(&[call], &mapping);
+        assert_eq!(out[0].name, "Read");
+        assert_eq!(out[0].id.as_deref(), Some("x"));
+        assert_eq!(out[0].outcome, Some(ToolOutcome::Denied));
+        assert_eq!(out[0].agent.as_ref().unwrap().depth, 2);
+        assert_eq!(out[0].timestamp, "ts");
+    }
+
+    #[test]
+    fn test_parse_session_file_includes_subagents_and_outcomes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/fixtures/claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl",
+        );
+        let calls = AgentHarness::new()
+            .parse_session_file(Some(AgentType::Claude), &path)
+            .unwrap();
+        assert_eq!(calls.len(), 7);
+        assert!(calls.iter().any(|c| c.agent.as_ref().is_some_and(|a| a.depth == 2)));
+        assert!(calls.iter().all(|c| c.agent.is_some() || c.outcome.is_some()));
     }
 
     #[cfg(feature = "kiro")]

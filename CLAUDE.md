@@ -37,8 +37,11 @@ The `aptitude` binary has four subcommands:
 # Run a test (executes an agent with the prompt and asserts on results)
 cargo run -- run <test.yaml> [-v] [-w <workdir>] [--agent <name>]
 cargo run -- run <tests_directory/> [--pattern <glob>] [--no-recursive] [--list-tests]
+#   run options: --permission-mode <m> --allowed-tools <t> --disallowed-tools <t>
+#                --model <m> --agent-arg <a> (repeatable) --fixture <dir>
+#                --without-context --keep-workdir --json
 
-# Analyze an existing session log against a test (no execution)
+# Analyze an existing session log against a test (no execution; workdir from the log's cwd)
 cargo run -- analyze <test.yaml> <session.jsonl> [--agent <name>]
 
 # List registered agents and their availability
@@ -46,9 +49,14 @@ cargo run -- agents
 
 # Execute a prompt and print tool calls without assertions
 cargo run -- log "<prompt>" [-w <workdir>] [--agent <name>] [--model <model>]
+
+# A/B a test: N runs as-is, N runs with --without-context, print pass counts
+scripts/ab.sh <test.yaml> [N]
 ```
 
 Agent resolution order for `run`: `--agent` flag > test file `agent:` field > default (`claude`).
+Agent options precedence: CLI flags > test file > `.aptitude.yaml` `defaults:` (scalars and
+lists replace; `agent_args` append).
 
 ## Architecture
 
@@ -62,24 +70,40 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches the four subcommands and handles
-  presentation (live tool-call printing, results summary, exit codes).
+- **main.rs** — CLI entry point (`clap`). Dispatches the four subcommands, builds `RunOptions`
+  from flags, renders `TestReport`s (text or `--json`), and sets exit codes. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
-  builder, review, streaming, YAML).
-- **parser.rs** — Parses Claude Code JSONL session logs into `ToolCall { name, params, timestamp }`.
-  Handles `type: "assistant"` messages containing `tool_use` content blocks. `parse_line_internal`
-  is reused by the streaming module.
-- **config.rs** — Loads/discovers `.aptitude.yaml` config for test discovery (test glob pattern,
-  recursion, excludes). Defaults are embedded at compile time from `default.aptitude.yaml`.
+  builder, review, streaming, YAML, `execute_test`, workspace, reports).
+- **execute.rs** *(feature `yaml`)* — `execute_test(&Test, path, &RunOptions) -> TestReport`:
+  resolves options (CLI > test > config), prepares the fixture workspace (applying
+  `--without-context` transforms), snapshots before/after, runs the agent, re-parses the
+  session log (`parse_session`, so outcomes + subagents are present), evaluates assertions.
+  Never prints; progress goes to the `on_event` callback.
+- **workspace.rs** — `prepare(fixture, &[Transform], &PrepareOptions) -> Workspace`: copies a
+  fixture to a unique temp dir (dotfiles yes, `.git` and test files no, escaping/absolute
+  symlinks resolved), applies `Transform::Remove/Replace`, optional `git init` + commit,
+  deletes on drop unless kept. `snapshot` / `diff` produce a `ChangeSet`.
+- **report.rs** — Serializable `TestReport` / `AssertionReport` (stable ids) / `ChangeSet`.
+- **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
+  `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
+- **parser.rs** — Parses Claude Code JSONL session logs into
+  `ToolCall { name, params, timestamp, id, outcome, agent }`. Joins `tool_result`s by
+  `tool_use_id` into `ToolOutcome` (`Success`/`Error`/`Denied`), and loads
+  `<session>/subagents/agent-*.jsonl` (+ `.meta.json`) tagging calls with `AgentRef`.
+  `parse_line_internal` is reused by the streaming module.
+- **config.rs** — Loads/discovers `.aptitude.yaml` (test glob pattern, recursion, excludes, and a
+  `defaults:` block of `RunSettings`). Defaults are embedded at compile time from
+  `default.aptitude.yaml`. `RunSettings::resolve` implements the option precedence.
 - **discovery.rs** — Walks a directory (via `walkdir`) applying the config's pattern/excludes to
   find test files.
 - **streaming.rs** — Polling-based session-log tail. Spawns the agent, watches `~/.claude/projects/`
   for the new session file, and emits `StreamEvent`s (`ToolCall`, `SessionDetected`, `Error`) over
-  an `mpsc` channel for live observation. Used for agents whose `supports_streaming()` is true.
+  an `mpsc` channel. Display only: assertions run on the re-parsed log.
 - **output.rs** — `OutputFormatter` / `OutputConfig` for terminal presentation, including OSC 8
   hyperlinks for session paths and workdir-relative path shortening.
-- **prompt.rs** — `prompt(...)` builder (`PromptBuilder`) for the fluent Rust API: configure
-  workdir/agent, then `.run()` (→ `Vec<ToolCall>`) or `.run_full()` (→ `ExecutionOutput`).
+- **prompt.rs** — `prompt(...)` builder (`PromptBuilder`) for the fluent Rust API: workdir, agent,
+  `.permission_mode()`, `.allowed_tools()`, `.model()`, `.args()`, then `.run()` (→ `Vec<ToolCall>`)
+  or `.run_full()` (→ `ExecutionOutput`).
 - **review.rs** — LLM-powered stdout grading protocol: builds the grading prompt, parses the
   JSON `{score, reasoning}` response, and evaluates against a threshold. CLI invocation is
   delegated to a grader agent passed in by the caller.
@@ -88,66 +112,102 @@ assertions are written against canonical names regardless of which agent produce
 
 - **mod.rs** — Defines the `Agent` trait (`execute`, `parse_session`, `tool_mapping`,
   `supports_streaming`, `is_available`, `grade`/`grade_async`), `ExecutionConfig`,
+  `AgentOptions` (permission mode, allowed/disallowed tools, model, extra args),
   `RawExecutionResult`, and `ToolNameMapping` (agent-native → canonical name map).
 - **harness.rs** — `AgentHarness` facade + `AgentType` enum. Registers built-in agents,
   resolves them, executes (sync or streaming), normalizes tool names to canonical form, and
   exposes grading. `ExecutionOutput` / `NormalizedResult` are the normalized results.
-- **claude.rs** — `ClaudeAdapter`. Runs `claude --print`, locates the resulting session log
-  under `~/.claude/projects/`, parses it via `parser.rs`. Supports streaming.
+- **claude.rs** — `ClaudeAdapter`. Runs `claude --print` (mapping `AgentOptions` to
+  `--permission-mode`, `--allowedTools`, ...), locates the resulting session log under
+  `~/.claude/projects/`, parses it (with subagents) via `parser.rs`. Supports streaming.
 - **kiro.rs** *(feature `kiro`)* — `KiroAdapter`. Runs `kiro chat --no-interactive`; Kiro stores
   session data in a SQLite database (`rusqlite`) rather than JSONL, so it has its own parsing path.
+  Supports only the `model` and extra-args options; others are an error. No outcomes.
 
 ### Fluent API (`src/fluent/`)
 
 Jest-like assertion API for writing tests in Rust with `#[test]`.
 
-- **mod.rs** — Re-exports `expect`, `expect_tools`, `Tool`, assertion types.
-- **tool.rs** — `Tool` enum (canonical tool names) and aliases.
-- **builder.rs** — `ExecutionExpectation` and `ToolAssertion` (`.tool()`, `.with_params()`,
-  `.times()`/`.at_least()`/`.at_most()`, `.after()`/`.before()`, `.nth_call()`/`.last_call()`,
-  `.to_be_called()`/`.not_to_be_called()`, `.evaluate()`).
-- **matchers.rs** — Parameter matching: regex-first with exact-match fallback; glob support.
+- **mod.rs** — Re-exports `expect`, `expect_tools`, `Tool`, `ToolSel`, assertion types.
+- **tool.rs** — `Tool` enum (canonical tool names; `Agent` and `Task` match each other) and
+  `ToolSel { Known(Tool), Name(String) }` for `mcp__*` tools.
+- **builder.rs** — `ExecutionExpectation` (`.in_workdir()`, `.with_change_set()`, `.tool()`,
+  `.tools([..])`, `.file_*()`, `.stdout()`) and `ToolAssertion` (`.with_params()`, `.outcome()`,
+  `.in_agent()`, `.times()`/`.at_least()`/`.at_most()`, strict `.after()`/`.before()`,
+  `.after_ref()`/`.before_ref()`/`.after_spec()`, `.nth_call()`/`.last_call()`,
+  `.to_be_called()`/`.not_to_be_called()`, `.evaluate()`). Also `OutcomeFilter`, `AgentScope`,
+  `Ref`, `OrderRef`.
+- **files.rs** — `FileAssertion`: `file_changed`/`file_unchanged` (change set),
+  `file_read`/`file_not_read` (Read/Grep/Glob/NotebookRead only), `file_contains`.
+- **matchers.rs** — Parameter matching: regex-first, then glob, then exact; path params also
+  match their workdir-relative form. `params!` macro.
 - **stdout.rs** — `StdoutAssertion` for LLM-graded stdout review (`.review()`, `.with_threshold()`,
   `.with_model()`, `.with_grader()`, `.to_pass()`).
 - **tests.rs** — Unit tests for the fluent API.
 
 ### YAML test format (`src/yaml/`, feature `yaml`)
 
-- **mod.rs** — Re-exports `load_test`, `run_yaml_test`, `Test`, `Assertion`, `TestResult`.
-- **parser.rs** — Deserializes YAML test files into `Test` / `Assertion` structs and validates
-  invalid assertion combinations.
-- **runner.rs** — Evaluates a parsed `Test` against captured tool calls and stdout, producing
-  `(description, TestResult)` pairs. Bridges YAML assertions to the fluent matchers and the
-  review module.
+- **mod.rs** — Re-exports `load_test`, `load_test_with_options`, `run_yaml_test`, `Test`,
+  `Assertion`, `TestOptions`, `TestResult`.
+- **parser.rs** — Deserializes YAML test files into `Test` / `Assertion` structs
+  (`deny_unknown_fields`, exactly one kind per assertion) and validates key combinations,
+  tool names, and ordering self-references.
+- **test_options.rs** — `TestOptions`: the test-level run options (`fixture`, `context`, `git`,
+  `permission_mode`, `allowed_tools`, `disallowed_tools`, `model`, `agent_args`), deserialized
+  from the same file; builds `--without-context` transforms.
+- **runner.rs** — Evaluates a parsed `Test` against tool calls, stdout, workdir and change set,
+  producing `EvaluatedAssertion`s with stable ids. Bridges YAML assertions to the fluent API and
+  the review module.
 
 ## Test File Format (YAML)
+
+Keep the test YAML outside the agent's workdir: put the project in `fixture/` next to it.
 
 ```yaml
 name: "Test name"
 prompt: "The prompt to send to the agent"
-agent: claude            # optional; default "claude"
+agent: claude                 # optional; default "claude"
+fixture: ./fixture            # copied to a fresh temp dir per run (relative to this file)
+context:                      # steering under test; --without-context removes/replaces it
+  - CLAUDE.md
+  - { path: .claude/CLAUDE.md, without: CLAUDE.without.md }  # `without` is relative to this file
+git: init                     # optional
+permission_mode: acceptEdits
+allowed_tools: ["Bash(make *)"]
+agent_args: ["--setting-sources", "project"]
 assertions:
-  - tool: Read
-    called: true
+  - id: some-edit             # optional stable id
+    tool: [Edit, Write]       # one name or a list; mcp__server__tool allowed
     params:
-      file_path: "*.txt"  # glob / regex, exact-match fallback
+      file_path: "^src/"      # regex, else glob, else exact; abs or workdir-relative
   - tool: Bash
-    called: false
-  - tool: Write
-    called_after: Read
+    outcome: not_denied       # success | error | denied | not_denied | any
+    params: { command: "make check" }
+  - tool: [Edit, Write]
+    called: false             # "no edit after the last green make check"
+    called_after: { tool: Bash, params: { command: "make check" }, outcome: success }
+  - tool: Agent
+    params: { subagent_type: "reviewer" }
+  - file_read: "src/**"
+    in_agent: reviewer        # main | any | <agentType>; default: any for negative forms
+                              # (called: false, max_calls, file_not_read), main otherwise
+  - file_unchanged: "testdata/**"
+  - file_contains: { path: README.md, pattern: "v0\\.5" }
   - stdout:
       review: "should confirm the task completed successfully"
-      threshold: 7        # 1-10, default 7
+      threshold: 7            # 1-10, default 7
 ```
 
-See `docs/yaml-api.md` for the full assertion reference (`call_count`, `min_calls`/`max_calls`,
-`called_after`/`called_before`, `nth_call_params`/`first_call_params`/`last_call_params`, `stdout`)
-and `docs/fluent-api.md` for the Rust API.
+Ordering is strict: `called_after` = after the LAST reference, `called_before` = before the
+FIRST; a call is never its own reference; a missing reference fails (`called: true`). See
+`docs/yaml-api.md` for the full reference and `docs/fluent-api.md` for the Rust API.
 
 ## Testing Notes
 
 - Tests that actually invoke an agent CLI are marked `#[ignore]` (they require `claude`/`kiro`
   installed and configured); `cargo test` skips them by default.
 - Property tests use `proptest` (regressions live in `proptest-regressions/`).
-- Example test projects live under `examples/` (e.g. `env-protection/`, `read-order/`,
-  `typescript-rule/`, `claude-skill/`, `kiro-increment/`).
+- Example tests live under `examples/<demo>/{test.aptitude.yaml, fixture/}` (see
+  `examples/README.md`): `pnpm`, `tdd`, `reply`, `pii`, `golden`, `skill-trigger`,
+  `skill-followed`, `skill-negative`, `subagent`, `claude-skill`, `kiro-increment`. `cargo test`
+  checks every example loads and that its fixture and context paths exist; it never runs them.

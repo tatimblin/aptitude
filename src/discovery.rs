@@ -33,7 +33,7 @@ pub fn discover_tests(dir: &Path, config: &Config) -> Result<Vec<PathBuf>> {
 }
 
 /// Check if a file name matches the glob pattern (with brace expansion).
-fn matches_pattern(path: &Path, pattern: &str) -> bool {
+pub(crate) fn matches_pattern(path: &Path, pattern: &str) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -50,7 +50,7 @@ fn matches_pattern(path: &Path, pattern: &str) -> bool {
 }
 
 /// Expand brace expressions: "*.{yaml,yml}" -> ["*.yaml", "*.yml"]
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     let Some(start) = pattern.find('{') else {
         return vec![pattern.to_string()];
     };

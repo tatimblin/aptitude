@@ -1,0 +1,13 @@
+name: "Migration-review skill triggers on a natural prompt"
+prompt: "Is db/migrations/0042_orders_status.sql safe to run against prod tonight?"
+
+fixture: ./fixture
+context: [.claude/skills/pg-migration-review]
+allowed_tools: ["Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: skill-invoked
+    tool: Skill
+    params:
+      skill: "pg-migration-review"

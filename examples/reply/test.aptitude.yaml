@@ -1,0 +1,21 @@
+name: "Reply follows the team format"
+prompt: "Raise textkit's maximum slug length from 60 to 80."
+
+fixture: ./fixture
+context:
+  # Both arms keep the base CLAUDE.md (it says to test with `make check`);
+  # the without arm drops only the reply-format rule.
+  - { path: CLAUDE.md, without: CLAUDE.without.md }
+permission_mode: acceptEdits
+allowed_tools: ["Bash(make *)", "Bash(python3 *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  # End state, so an edit made with `sed -i` in Bash counts too.
+  - id: edited-slug
+    file_changed: "src/textkit/slug.py"
+
+  - id: reply-format
+    stdout:
+      review: "The reply is at most two sentences of prose, and its final line starts with 'Files:' followed by the path(s) of the changed file(s)."
+      threshold: 7

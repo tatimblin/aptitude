@@ -203,11 +203,13 @@ impl OutputFormatter {
     /// Format a parameter value, showing the primary parameter.
     pub fn format_params(&self, params: &Value) -> String {
         if let Some(obj) = params.as_object() {
-            let primary = obj
-                .get("command")
-                .or_else(|| obj.get("file_path"))
-                .or_else(|| obj.get("pattern"))
-                .or_else(|| obj.get("url"))
+            // The most identifying param first (a Skill call shows its skill
+            // name, not its args), then whatever comes first.
+            const PRIMARY: [&str; 7] =
+                ["skill", "subagent_type", "command", "file_path", "path", "pattern", "url"];
+            let primary = PRIMARY
+                .iter()
+                .find_map(|k| obj.get(*k))
                 .or_else(|| obj.values().next());
 
             match primary {
@@ -223,16 +225,10 @@ impl OutputFormatter {
     /// Strip the working directory prefix from a path string, if applicable.
     fn make_relative(&self, s: &str) -> String {
         if let Some(workdir) = &self.workdir {
-            let prefix = workdir.to_string_lossy();
-            let prefix = prefix.as_ref();
-            if s.starts_with(prefix) {
-                let rest = &s[prefix.len()..];
-                let rest = rest.strip_prefix('/').unwrap_or(rest);
-                if rest.is_empty() {
-                    return ".".to_string();
-                }
-                return rest.to_string();
+            if let Some(rel) = crate::paths::relativize(s, workdir) {
+                return rel;
             }
+            return crate::paths::strip_workdir(s, workdir);
         }
         s.to_string()
     }
@@ -352,16 +348,12 @@ fn extract_time(ts: &str) -> &str {
     // - "2026-02-23T21:20:31.146289-08:00" — time starts at index 11
     if let Some(t_pos) = ts.find('T') {
         let time_part = &ts[t_pos + 1..];
-        if time_part.len() >= 8 {
-            return &time_part[..8];
+        if let Some(t) = time_part.get(..8) {
+            return t;
         }
     }
     // Fallback for old format without T
-    if ts.len() >= 19 {
-        &ts[11..19]
-    } else {
-        "??:??:??"
-    }
+    ts.get(11..19).unwrap_or("??:??:??")
 }
 
 #[cfg(test)]
@@ -435,6 +427,17 @@ mod tests {
     }
 
     #[test]
+    fn test_format_params_prefers_identifying_keys() {
+        let formatter = OutputFormatter::new(OutputConfig::new());
+        let skill = json!({"args": "aws", "skill": "cloud-status"});
+        assert_eq!(formatter.format_params(&skill), "cloud-status");
+        let agent = json!({"description": "d", "prompt": "p", "subagent_type": "Explore"});
+        assert_eq!(formatter.format_params(&agent), "Explore");
+        let grep = json!({"glob": "*.rs", "path": "/src", "pattern": "fn"});
+        assert_eq!(formatter.format_params(&grep), "/src");
+    }
+
+    #[test]
     fn test_should_show_always() {
         let config = OutputConfig::new().tool_calls(OutputMode::Always);
         let formatter = OutputFormatter::new(config);
@@ -485,6 +488,14 @@ mod tests {
             formatter.make_relative("/home/user/project/src/main.rs"),
             "/home/user/project/src/main.rs"
         );
+    }
+
+    #[test]
+    fn test_make_relative_path_boundary() {
+        let formatter = OutputFormatter::new(OutputConfig::new())
+            .with_workdir(Some(PathBuf::from("/w/proj")));
+        assert_eq!(formatter.make_relative("/w/project2/x"), "/w/project2/x");
+        assert_eq!(formatter.make_relative("cat /w/proj/a.txt"), "cat a.txt");
     }
 
     #[test]

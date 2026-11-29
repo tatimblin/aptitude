@@ -1,6 +1,6 @@
 [package]
 name = "aptitude"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 description = "A test harness for validating AI agent behavior against steering guides"
 license = "MIT"
@@ -37,7 +37,7 @@ futures = "0.3"
 async-trait = "0.1"
 rusqlite = { version = "0.31", features = ["bundled"], optional = true }
 uuid = { version = "1.29.3", features = ["v4"] }
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 proptest = "1"

@@ -7,7 +7,7 @@ use aptitude::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig};
 use aptitude::config::{Config, RunSettings};
 use aptitude::discovery::discover_tests;
 use aptitude::output::{OutputConfig, OutputFormatter};
-use aptitude::parser::{parse_jsonl_file, ToolCall};
+use aptitude::parser::ToolCall;
 use aptitude::agents::ToolNameMapping;
 use aptitude::report::{AssertionReport, TestReport};
 use aptitude::streaming::{StreamEvent, StreamHandle};
@@ -580,20 +580,8 @@ fn analyze_session(
     println!("Agent: {}", agent_type.as_str());
     println!();
 
-    // Parse the session log
-    let raw_tool_calls = parse_jsonl_file(session_path)?;
-
-    // Normalize tool names using the agent's mapping
-    let agent = harness.get_agent(agent_type)
-        .ok_or_else(|| anyhow::anyhow!("Agent not found: {:?}", agent_type))?;
-    let mapping = agent.tool_mapping();
-    let tool_calls: Vec<_> = raw_tool_calls
-        .iter()
-        .map(|call| ToolCall {
-            name: mapping.to_canonical(&call.name),
-            ..call.clone()
-        })
-        .collect();
+    // Parse the session log (outcomes + subagent transcripts), normalized
+    let tool_calls = harness.parse_session_file(Some(agent_type), session_path)?;
 
     println!("Found {} tool calls", tool_calls.len());
     println!();
@@ -679,6 +667,10 @@ fn log_command(
         println!("{}", "─".repeat(60));
 
         let raw_result = handle.wait()?;
+        // Live tail is display-only; report the authoritative re-parse.
+        let tool_calls = harness
+            .collect_tool_calls(cli_agent, &raw_result)
+            .unwrap_or(tool_calls);
         (tool_calls, raw_result.stdout, raw_result.session_log_path)
     } else {
         println!("Tool calls:");

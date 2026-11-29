@@ -9,7 +9,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-use crate::agents::{Agent, AgentHarness, AgentType, ExecutionConfig, RawExecutionResult};
+use crate::agents::{AgentHarness, AgentType, ExecutionConfig};
 use crate::config::{Config, RunSettings};
 use crate::parser::ToolCall;
 use crate::report::{AssertionReport, TestReport};
@@ -283,7 +283,14 @@ fn run_agent(
             opts.emit(RunEvent::Stream(&event));
         }
         let raw = handle.wait()?;
-        let tool_calls = collect_tool_calls(agent.as_ref(), &raw, streamed)?;
+        // The live tail was display-only; assertions use the full re-parse
+        // (outcomes + subagent calls). Fall back to the tail only if the
+        // session log could not be parsed at all.
+        let tool_calls = match harness.collect_tool_calls(Some(agent_type), &raw) {
+            Ok(calls) => calls,
+            Err(_) if raw.session_log_path.is_none() => streamed,
+            Err(e) => return Err(e),
+        };
         Ok(AgentRun {
             tool_calls,
             stdout: raw.stdout,
@@ -301,20 +308,6 @@ fn run_agent(
             session_log_path: output.session_log_path,
         })
     }
-}
-
-/// The tool calls assertions are evaluated against, for a streaming run.
-///
-/// B: replace with parse_session — i.e. return
-/// `agent.parse_session(raw)` (normalized via `agent.tool_mapping()`) so
-/// assertions see outcomes and subagent calls; the live tail in `streamed`
-/// then becomes display-only.
-fn collect_tool_calls(
-    _agent: &dyn Agent,
-    _raw: &RawExecutionResult,
-    streamed: Vec<ToolCall>,
-) -> Result<Vec<ToolCall>> {
-    Ok(streamed)
 }
 
 #[cfg(test)]

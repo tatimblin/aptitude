@@ -124,6 +124,7 @@ impl TestOptions {
 pub fn load_test_with_options(path: &Path) -> Result<(Test, TestOptions)> {
     let content = std::fs::read_to_string(path).context("Failed to read test file")?;
     let test: Test = serde_yaml::from_str(&content).context("Failed to parse YAML")?;
+    test.validate()?;
     let options = TestOptions::from_yaml(&content)?;
     Ok((test, options))
 }

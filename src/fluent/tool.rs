@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn test_tool_clone() {
         let tool = Tool::Read;
-        let cloned = tool.clone();
+        let cloned = tool;
         assert_eq!(tool, cloned);
     }
 }

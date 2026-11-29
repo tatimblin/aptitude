@@ -15,7 +15,7 @@ use crate::parser::ToolCall;
 use crate::report::{AssertionReport, TestReport};
 use crate::streaming::StreamEvent;
 use crate::workspace::{self, PrepareOptions, Workspace};
-use crate::yaml::{run_yaml_test, GitMode, Test, TestOptions, TestResult};
+use crate::yaml::{run_yaml_test, EvaluatedAssertion, GitMode, Test, TestOptions, TestResult};
 
 /// Warning added when the agent's workdir contains the test file.
 pub const TEST_FILE_IN_WORKDIR_WARNING: &str =
@@ -167,7 +167,8 @@ pub fn execute_test_with_options(
     }
 
     let snapshot_excludes = &opts.config.exclude;
-    let take_snapshot = workspace.is_some() || opts.needs_snapshot;
+    // `file_changed` / `file_unchanged` need the change set.
+    let take_snapshot = workspace.is_some() || opts.needs_snapshot || test.needs_snapshot();
     let before = if take_snapshot {
         Some(workspace::snapshot(&workdir, snapshot_excludes)?)
     } else {
@@ -194,7 +195,14 @@ pub fn execute_test_with_options(
     });
 
     let grader = harness.get_agent(agent_type);
-    let results = run_yaml_test(test, &run.tool_calls, &run.stdout, grader);
+    let results = run_yaml_test(
+        test,
+        &run.tool_calls,
+        &run.stdout,
+        grader,
+        Some(&workdir),
+        change_set.as_ref(),
+    );
 
     let session_id = run
         .session_log_path
@@ -217,18 +225,19 @@ pub fn execute_test_with_options(
     })
 }
 
-/// Convert runner results into report entries. The id is the description.
-pub fn assertion_reports(results: Vec<(String, TestResult)>) -> Vec<AssertionReport> {
+/// Convert runner results into report entries. The id is the assertion's
+/// `id:` when given, else its description.
+pub fn assertion_reports(results: Vec<EvaluatedAssertion>) -> Vec<AssertionReport> {
     results
         .into_iter()
-        .map(|(description, result)| {
-            let (passed, message) = match result {
+        .map(|r| {
+            let (passed, message) = match r.result {
                 TestResult::Pass => (true, None),
                 TestResult::Fail { reason } => (false, Some(reason)),
             };
             AssertionReport {
-                id: description.clone(),
-                description,
+                id: r.id,
+                description: r.description,
                 passed,
                 message,
             }
@@ -314,15 +323,27 @@ fn run_agent(
 mod tests {
     use super::*;
 
+    fn ev(description: &str, result: TestResult) -> EvaluatedAssertion {
+        EvaluatedAssertion {
+            id: description.to_string(),
+            description: description.to_string(),
+            result,
+        }
+    }
+
     #[test]
     fn assertion_reports_map_results() {
         let reports = assertion_reports(vec![
-            ("Read called".to_string(), TestResult::Pass),
-            (
-                "Bash not called".to_string(),
-                TestResult::Fail { reason: "called 1 time".to_string() },
-            ),
+            ev("Read called", TestResult::Pass),
+            ev("Bash not called", TestResult::Fail { reason: "called 1 time".to_string() }),
+            EvaluatedAssertion {
+                id: "no-edits".to_string(),
+                description: "Edit not called".to_string(),
+                result: TestResult::Pass,
+            },
         ]);
+        assert_eq!(reports[2].id, "no-edits");
+        assert_eq!(reports[2].description, "Edit not called");
         assert_eq!(reports[0].id, "Read called");
         assert!(reports[0].passed && reports[0].message.is_none());
         assert_eq!(reports[1].id, "Bash not called");
@@ -368,7 +389,7 @@ mod tests {
     fn json_report_round_trip() {
         let report = TestReport {
             name: "t".into(),
-            assertions: assertion_reports(vec![("Read called".into(), TestResult::Pass)]),
+            assertions: assertion_reports(vec![ev("Read called", TestResult::Pass)]),
             session_id: Some("id".into()),
             session_log_path: Some("/x/id.jsonl".into()),
             workdir: Some("/private/var/aptitude-x".into()),

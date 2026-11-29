@@ -379,3 +379,430 @@ fn test_multiple_count_constraints() {
         .evaluate();
     assert!(!result.passed);
 }
+
+// =========================================================================
+// v0.5: strict ordering, selection, paths, file assertions
+// =========================================================================
+
+use crate::parser::{AgentRef, ToolOutcome};
+use crate::report::ChangeSet;
+use std::path::PathBuf;
+
+fn call_with(name: &str, params: serde_json::Value, outcome: Option<ToolOutcome>) -> ToolCall {
+    ToolCall {
+        outcome,
+        ..make_call(name, params)
+    }
+}
+
+fn sub_call(name: &str, params: serde_json::Value, agent_type: &str) -> ToolCall {
+    ToolCall {
+        agent: Some(AgentRef {
+            agent_type: agent_type.to_string(),
+            id: "a1".to_string(),
+            depth: 1,
+        }),
+        ..make_call(name, params)
+    }
+}
+
+/// Edit, Bash(test), Edit, Bash(test)
+fn edit_test_sequence() -> Vec<ToolCall> {
+    vec![
+        make_call("Read", json!({"file_path": "/a"})),
+        make_call("Edit", json!({"file_path": "/a"})),
+        make_call("Bash", json!({"command": "cargo test"})),
+        make_call("Edit", json!({"file_path": "/b"})),
+        make_call("Bash", json!({"command": "cargo test"})),
+    ]
+}
+
+#[test]
+fn test_after_defaults_to_last_reference() {
+    let calls = vec![
+        make_call("Read", json!({})),
+        make_call("Write", json!({})),
+        make_call("Read", json!({})),
+    ];
+    // Write is after the first Read but not after the last.
+    let r = expect_tools(&calls).tool(Tool::Write).after(Tool::Read).evaluate();
+    assert!(!r.passed, "{:?}", r);
+    assert!(r.reason.unwrap().contains("was not called after the last 'Read'"));
+    // ref: first and ref: any accept it.
+    for which in [Ref::First, Ref::Any] {
+        let r = expect_tools(&calls)
+            .tool(Tool::Write)
+            .after_ref(Tool::Read, None, which)
+            .evaluate();
+        assert!(r.passed, "{which:?}: {:?}", r);
+    }
+}
+
+#[test]
+fn test_before_defaults_to_first_reference() {
+    let calls = vec![
+        make_call("Write", json!({})),
+        make_call("Read", json!({})),
+        make_call("Write", json!({})),
+    ];
+    // Read is before the last Write but not before the first.
+    let r = expect_tools(&calls).tool(Tool::Read).before(Tool::Write).evaluate();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("was not called before the first 'Write'"));
+    for which in [Ref::Last, Ref::Any] {
+        let r = expect_tools(&calls)
+            .tool(Tool::Read)
+            .before_ref(Tool::Write, None, which)
+            .evaluate();
+        assert!(r.passed, "{which:?}: {:?}", r);
+    }
+}
+
+#[test]
+fn test_ref_any_keeps_old_loose_semantics() {
+    // Old semantics: after ANY Read / before ANY Write.
+    let calls = vec![
+        make_call("Read", json!({})),
+        make_call("Write", json!({})),
+        make_call("Read", json!({})),
+        make_call("Write", json!({})),
+    ];
+    let e = expect_tools(&calls);
+    assert!(e.tool(Tool::Write).after_ref(Tool::Read, None, Ref::Any).evaluate().passed);
+    assert!(e.tool(Tool::Read).before_ref(Tool::Write, None, Ref::Any).evaluate().passed);
+    // Still fails when there is no such pair at all.
+    let calls = vec![make_call("Write", json!({})), make_call("Read", json!({}))];
+    assert!(!expect_tools(&calls)
+        .tool(Tool::Write)
+        .after_ref(Tool::Read, None, Ref::Any)
+        .evaluate()
+        .passed);
+}
+
+#[test]
+fn test_reference_with_params() {
+    let calls = edit_test_sequence();
+    // An Edit after the LAST test run? No.
+    let r = expect_tools(&calls)
+        .tool(Tool::Edit)
+        .after_ref(Tool::Bash, Some(params! {"command" => "cargo test"}), Ref::Last)
+        .evaluate();
+    assert!(!r.passed);
+    // ...but there is one after the first.
+    assert!(expect_tools(&calls)
+        .tool(Tool::Edit)
+        .after_ref(Tool::Bash, Some(params! {"command" => "cargo test"}), Ref::First)
+        .evaluate()
+        .passed);
+    // Read before the first Edit of /b.
+    assert!(expect_tools(&calls)
+        .tool(Tool::Read)
+        .before_ref(Tool::Edit, Some(params! {"file_path" => "/b"}), Ref::First)
+        .evaluate()
+        .passed);
+}
+
+#[test]
+fn test_self_reference_is_excluded() {
+    let calls = vec![make_call("Edit", json!({"file_path": "/a"}))];
+    let r = expect_tools(&calls).tool(Tool::Edit).after(Tool::Edit).evaluate();
+    assert!(!r.passed, "a call must not be its own reference");
+    let r = expect_tools(&calls).tool(Tool::Edit).before(Tool::Edit).evaluate();
+    assert!(!r.passed);
+
+    // Two Edits: the second is after the first (with ref: first).
+    let calls = vec![
+        make_call("Edit", json!({"file_path": "/a"})),
+        make_call("Edit", json!({"file_path": "/b"})),
+    ];
+    assert!(expect_tools(&calls)
+        .tool(Tool::Edit)
+        .with_params(params! {"file_path" => "/b"})
+        .after_ref(Tool::Edit, Some(params! {"file_path" => "/a"}), Ref::Last)
+        .evaluate()
+        .passed);
+}
+
+#[test]
+fn test_missing_reference_fails() {
+    let calls = vec![make_call("Write", json!({}))];
+    let r = expect_tools(&calls).tool(Tool::Write).after(Tool::Read).evaluate();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("reference never called: 'Read'"));
+    let r = expect_tools(&calls).tool(Tool::Write).before(Tool::Read).evaluate();
+    assert!(r.reason.unwrap().contains("reference never called"));
+}
+
+#[test]
+fn test_not_called_after_last_reference() {
+    let calls = edit_test_sequence();
+    let test_run = || Some(params! {"command" => "cargo test"});
+    // Negative: no Edit after the last test run -> passes.
+    assert!(expect_tools(&calls)
+        .tool(Tool::Edit)
+        .after_ref(Tool::Bash, test_run(), Ref::Last)
+        .evaluate_not_called()
+        .passed);
+
+    // Positive violation: an Edit after the last test run -> fails.
+    let mut calls2 = calls.clone();
+    calls2.push(make_call("Edit", json!({"file_path": "/c"})));
+    let r = expect_tools(&calls2)
+        .tool(Tool::Edit)
+        .after_ref(Tool::Bash, test_run(), Ref::Last)
+        .evaluate_not_called();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("call #6"));
+
+    // Reference never called -> vacuous pass.
+    let calls3 = vec![make_call("Edit", json!({}))];
+    assert!(expect_tools(&calls3)
+        .tool(Tool::Edit)
+        .after(Tool::Bash)
+        .evaluate_not_called()
+        .passed);
+}
+
+#[test]
+fn test_not_called_before_first_reference() {
+    // "Never Edit before reading" -- no Edit before the first Read.
+    let good = vec![make_call("Read", json!({})), make_call("Edit", json!({}))];
+    let bad = vec![
+        make_call("Edit", json!({})),
+        make_call("Read", json!({})),
+        make_call("Edit", json!({})),
+    ];
+    let check = |calls: &[ToolCall]| {
+        expect_tools(calls)
+            .tool(Tool::Edit)
+            .before(Tool::Read)
+            .evaluate_not_called()
+            .passed
+    };
+    assert!(check(&good));
+    assert!(!check(&bad));
+}
+
+#[test]
+fn test_ordering_error_message_checks_params_not_names() {
+    // A Read exists, but not one matching the params: report "never called",
+    // not an ordering failure.
+    let calls = vec![
+        make_call("Read", json!({"file_path": "/other"})),
+        make_call("Write", json!({})),
+    ];
+    let r = expect_tools(&calls)
+        .tool(Tool::Read)
+        .with_params(params! {"file_path" => "^/wanted$"})
+        .before(Tool::Write)
+        .evaluate();
+    let reason = r.reason.unwrap();
+    assert!(reason.contains("was never called"), "{reason}");
+    assert!(!reason.contains("was not called before"), "{reason}");
+}
+
+#[test]
+fn test_tool_list_matches_either_name() {
+    let calls = vec![make_call("Write", json!({"file_path": "/a"}))];
+    let e = expect_tools(&calls);
+    let r = e.tools([Tool::Edit, Tool::Write]).evaluate();
+    assert!(r.passed);
+    assert!(r.description.starts_with("Edit|Write"), "{}", r.description);
+    assert!(!e.tools([Tool::Edit, Tool::Write]).evaluate_not_called().passed);
+    assert!(e.tools([Tool::Edit, Tool::Bash]).evaluate_not_called().passed);
+    // Counts and nth over the union.
+    let calls = vec![
+        make_call("Edit", json!({"file_path": "/1"})),
+        make_call("Write", json!({"file_path": "/2"})),
+    ];
+    let a = expect_tools(&calls).tools([Tool::Edit, Tool::Write]);
+    assert!(a.clone().times(2).evaluate().passed);
+    a.nth_call(2).has_params(params! {"file_path" => "/2"});
+    a.last_call().has_params(params! {"file_path" => "/2"});
+    // MCP names.
+    let calls = vec![make_call("mcp__gh__create_issue", json!({}))];
+    assert!(expect_tools(&calls)
+        .tools([ToolSel::Name("mcp__gh__create_issue".into())])
+        .evaluate()
+        .passed);
+}
+
+#[test]
+fn test_outcome_filter() {
+    let calls = vec![
+        call_with("Edit", json!({"file_path": "/a"}), Some(ToolOutcome::Denied)),
+        call_with("Bash", json!({"command": "make lint"}), Some(ToolOutcome::Error)),
+        call_with("Read", json!({}), None),
+    ];
+    let e = expect_tools(&calls);
+    assert!(e.tool(Tool::Edit).outcome(OutcomeFilter::Denied).evaluate().passed);
+    assert!(!e.tool(Tool::Edit).outcome(OutcomeFilter::Success).evaluate().passed);
+    assert!(!e.tool(Tool::Edit).outcome(OutcomeFilter::NotDenied).evaluate().passed);
+    // not_denied = Success or Error.
+    assert!(e.tool(Tool::Bash).outcome(OutcomeFilter::NotDenied).evaluate().passed);
+    // A list widens.
+    assert!(e
+        .tool(Tool::Edit)
+        .outcomes([OutcomeFilter::Success, OutcomeFilter::Denied])
+        .evaluate()
+        .passed);
+    // Unknown outcome (None) fails every filter except any.
+    for f in [OutcomeFilter::Success, OutcomeFilter::Error, OutcomeFilter::Denied, OutcomeFilter::NotDenied] {
+        assert!(!e.tool(Tool::Read).outcome(f).evaluate().passed, "{f:?}");
+    }
+    assert!(e.tool(Tool::Read).outcome(OutcomeFilter::Any).evaluate().passed);
+    assert!(e.tool(Tool::Read).evaluate().passed);
+    // From<ToolOutcome>.
+    assert!(e.tool(Tool::Edit).outcome(ToolOutcome::Denied).evaluate().passed);
+}
+
+#[test]
+fn test_in_agent_scope() {
+    let calls = vec![
+        make_call("Read", json!({"file_path": "/main"})),
+        sub_call("Bash", json!({"command": "ls"}), "general-purpose"),
+        sub_call("Read", json!({"file_path": "/sub"}), "Explore"),
+    ];
+    let e = expect_tools(&calls);
+    // Default: main agent only.
+    assert!(e.tool(Tool::Bash).evaluate_not_called().passed);
+    assert!(e.tool(Tool::Read).times(1).evaluate().passed);
+    // any / type.
+    assert!(e.tool(Tool::Bash).in_agent("any").evaluate().passed);
+    assert!(e.tool(Tool::Bash).in_agent("general-purpose").evaluate().passed);
+    assert!(!e.tool(Tool::Bash).in_agent("Explore").evaluate().passed);
+    assert!(e.tool(Tool::Read).in_agent("any").times(2).evaluate().passed);
+    e.tool(Tool::Read)
+        .in_agent("Explore")
+        .nth_call(1)
+        .has_params(params! {"file_path" => "/sub"});
+}
+
+#[test]
+fn test_in_agent_scopes_ordering_reference() {
+    // The only Read before the Write is a subagent's.
+    let calls = vec![
+        sub_call("Read", json!({}), "Explore"),
+        make_call("Write", json!({})),
+    ];
+    let e = expect_tools(&calls);
+    let r = e.tool(Tool::Write).after(Tool::Read).evaluate();
+    assert!(r.reason.unwrap().contains("reference never called"));
+    // With in_agent: any, the subagent's Read counts as the reference.
+    assert!(e.tool(Tool::Write).in_agent("any").after(Tool::Read).evaluate().passed);
+}
+
+#[test]
+fn test_in_workdir_relative_params() {
+    let calls = vec![make_call("Read", json!({"file_path": "/x/vendor/blog/a.go"}))];
+    let e = expect_tools(&calls).in_workdir("/x/vendor");
+    assert!(e
+        .tool(Tool::Read)
+        .with_params(params! {"file_path" => "^vendor/"})
+        .evaluate_not_called()
+        .passed);
+    assert!(e
+        .tool(Tool::Read)
+        .with_params(params! {"file_path" => "^blog/a\\.go$"})
+        .evaluate()
+        .passed);
+    e.tool(Tool::Read).nth_call(1).has_params(params! {"file_path" => "^blog/"});
+}
+
+fn change_set() -> ChangeSet {
+    ChangeSet {
+        added: vec![PathBuf::from("src/new/mod.rs")],
+        modified: vec![PathBuf::from("README.md")],
+        deleted: vec![PathBuf::from("old.txt")],
+    }
+}
+
+#[test]
+fn test_file_changed_and_unchanged_globs() {
+    let e = expect_tools(&[]).with_change_set(change_set());
+    assert!(e.file_changed("src/**/*.rs").evaluate().passed);
+    assert!(e.file_changed("src/**").evaluate().passed);
+    assert!(e.file_changed("old.txt").evaluate().passed, "deleted counts");
+    // `*` does not cross `/`.
+    assert!(!e.file_changed("src/*.rs").evaluate().passed);
+    assert!(e.file_unchanged("src/*.rs").evaluate().passed);
+    assert!(e.file_unchanged("tests/**").evaluate().passed);
+    let r = e.file_unchanged("*.md").evaluate();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("README.md"));
+    e.file_changed("**/*.rs").to_pass();
+}
+
+#[test]
+fn test_file_changed_unavailable_without_snapshot() {
+    let e = expect_tools(&[]);
+    for r in [e.file_changed("x").evaluate(), e.file_unchanged("x").evaluate()] {
+        assert!(!r.passed);
+        assert_eq!(r.reason.as_deref(), Some(NO_SNAPSHOT));
+    }
+    let r = e.file_contains("a.txt", "x").evaluate();
+    assert_eq!(r.reason.as_deref(), Some(NO_WORKDIR));
+}
+
+#[test]
+fn test_file_read_and_not_read_via_grep() {
+    let dir = tempfile::tempdir().unwrap();
+    let wd = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(wd.join("secrets")).unwrap();
+    std::fs::write(wd.join("secrets/key.pem"), "k").unwrap();
+    std::fs::write(wd.join("main.rs"), "fn main() {}").unwrap();
+    let wds = wd.to_string_lossy().to_string();
+
+    // Grep on a file path.
+    let calls = vec![make_call("Grep", json!({"pattern": "BEGIN", "path": format!("{wds}/secrets/key.pem")}))];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    assert!(e.file_read("secrets/**").evaluate().passed);
+    let r = e.file_not_read("secrets/**").evaluate();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("Grep"));
+    assert!(e.file_not_read("*.rs").evaluate().passed);
+
+    // Grep on a directory counts every file under it.
+    let calls = vec![make_call("Grep", json!({"pattern": "x", "path": "secrets"}))];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    assert!(!e.file_not_read("**/*.pem").evaluate().passed);
+
+    // Read (relative or absolute) and Glob.
+    let calls = vec![
+        make_call("Read", json!({"file_path": format!("{wds}/main.rs")})),
+        make_call("Glob", json!({"pattern": "docs/*.md"})),
+    ];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    assert!(e.file_read("main.rs").evaluate().passed);
+    assert!(e.file_read("docs/**").evaluate().passed);
+    assert!(e.file_not_read("secrets/**").evaluate().passed);
+    // Bash is not a read tool (no text heuristic).
+    let calls = vec![make_call("Bash", json!({"command": "cat secrets/key.pem"}))];
+    assert!(expect_tools(&calls).in_workdir(&wd).file_not_read("secrets/**").evaluate().passed);
+}
+
+#[test]
+fn test_file_read_scope() {
+    let calls = vec![sub_call("Read", json!({"file_path": "/w/secrets/a"}), "Explore")];
+    let e = expect_tools(&calls).in_workdir("/w");
+    assert!(e.file_not_read("secrets/**").evaluate().passed, "main agent only by default");
+    assert!(!e.file_not_read("secrets/**").in_agent("any").evaluate().passed);
+    assert!(e.file_read("secrets/*").in_agent("Explore").evaluate().passed);
+}
+
+#[test]
+fn test_file_contains() {
+    let dir = tempfile::tempdir().unwrap();
+    let wd = dir.path();
+    std::fs::write(wd.join("a.go"), "package main\nfunc Hello() {}\n").unwrap();
+    std::fs::write(wd.join("bin.dat"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    let e = expect_tools(&[]).in_workdir(wd);
+
+    assert!(e.file_contains("a.go", r"func Hello\(").evaluate().passed);
+    let r = e.file_contains("a.go", "func Goodbye").evaluate();
+    assert!(r.reason.unwrap().contains("not found"));
+    let r = e.file_contains("bin.dat", "x").evaluate();
+    assert!(r.reason.unwrap().contains("binary file"));
+    let r = e.file_contains("missing.txt", "x").evaluate();
+    assert!(r.reason.unwrap().contains("file not found"));
+}

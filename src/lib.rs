@@ -65,6 +65,7 @@ pub mod execute;
 pub mod fluent;
 pub mod output;
 pub mod parser;
+pub mod paths;
 pub mod prompt;
 pub mod report;
 pub mod review;
@@ -76,7 +77,8 @@ pub mod yaml;
 
 // Core types
 pub use fluent::{
-    expect, expect_tools, params_match, ExecutionExpectation, StdoutAssertion, ToolAssertion,
+    expect, expect_tools, params_match, params_match_in, AgentScope, ExecutionExpectation,
+    FileAssertion, FileCheck, OrderRef, OutcomeFilter, Ref, StdoutAssertion, ToolAssertion,
 };
 pub use parser::{parse_jsonl_file as parse_session, AgentRef, ToolCall, ToolOutcome};
 

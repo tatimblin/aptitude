@@ -610,9 +610,11 @@ fn analyze_session(
     println!("Evaluating assertions...");
     println!();
 
-    // Evaluate assertions (stdout not available in analyze mode)
+    // Evaluate assertions (stdout and the change set are not available in
+    // analyze mode; the workdir comes from the session's `cwd`).
+    let workdir = session_cwd(session_path);
     let grading_agent = harness.get_agent(agent_type);
-    let results = run_yaml_test(&test, &tool_calls, &None, grading_agent);
+    let results = run_yaml_test(&test, &tool_calls, &None, grading_agent, workdir.as_deref(), None);
     let all_passed = print_results(&assertion_reports(results));
 
     if !all_passed {
@@ -620,6 +622,20 @@ fn analyze_session(
     }
 
     Ok(())
+}
+
+/// The `cwd` of the first JSONL line in a session log that has one.
+fn session_cwd(session_path: &Path) -> Option<PathBuf> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(session_path).ok()?;
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|line| line.contains("\"cwd\""))
+        .find_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+            value.get("cwd")?.as_str().map(PathBuf::from)
+        })
 }
 
 fn log_command(

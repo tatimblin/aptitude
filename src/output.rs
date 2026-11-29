@@ -223,16 +223,10 @@ impl OutputFormatter {
     /// Strip the working directory prefix from a path string, if applicable.
     fn make_relative(&self, s: &str) -> String {
         if let Some(workdir) = &self.workdir {
-            let prefix = workdir.to_string_lossy();
-            let prefix = prefix.as_ref();
-            if s.starts_with(prefix) {
-                let rest = &s[prefix.len()..];
-                let rest = rest.strip_prefix('/').unwrap_or(rest);
-                if rest.is_empty() {
-                    return ".".to_string();
-                }
-                return rest.to_string();
+            if let Some(rel) = crate::paths::relativize(s, workdir) {
+                return rel;
             }
+            return crate::paths::strip_workdir(s, workdir);
         }
         s.to_string()
     }
@@ -485,6 +479,14 @@ mod tests {
             formatter.make_relative("/home/user/project/src/main.rs"),
             "/home/user/project/src/main.rs"
         );
+    }
+
+    #[test]
+    fn test_make_relative_path_boundary() {
+        let formatter = OutputFormatter::new(OutputConfig::new())
+            .with_workdir(Some(PathBuf::from("/w/proj")));
+        assert_eq!(formatter.make_relative("/w/project2/x"), "/w/project2/x");
+        assert_eq!(formatter.make_relative("cat /w/proj/a.txt"), "cat a.txt");
     }
 
     #[test]

@@ -4,14 +4,18 @@
 //! and collects the results. It acts as a thin adapter layer, delegating
 //! all assertion logic to the fluent API.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::agents::Agent;
-use crate::fluent::{expect_tools, AssertionResult, Tool};
+use crate::fluent::{
+    expect_tools, AgentScope, AssertionResult, ExecutionExpectation, FileAssertion, ToolAssertion,
+};
 use crate::parser::ToolCall;
+use crate::report::ChangeSet;
 use crate::review::{self, ReviewConfig};
 
-use super::parser::{parse_tool_name, Assertion, StdoutConstraints, Test};
+use super::parser::{parse_tool_sels, Assertion, StdoutConstraints, Test};
 
 /// Result of evaluating a single assertion.
 #[derive(Debug, Clone)]
@@ -46,22 +50,48 @@ impl From<AssertionResult> for TestResult {
     }
 }
 
+/// One evaluated assertion (or sub-assertion such as `nth_call_params`).
+#[derive(Debug, Clone)]
+pub struct EvaluatedAssertion {
+    /// The assertion's `id:` (suffixed for sub-assertions), else the description.
+    pub id: String,
+    /// Human-readable description.
+    pub description: String,
+    pub result: TestResult,
+}
+
+impl EvaluatedAssertion {
+    fn new(id: Option<&str>, suffix: Option<&str>, description: String, result: TestResult) -> Self {
+        let id = match (id, suffix) {
+            (Some(id), Some(sfx)) => format!("{id}.{sfx}"),
+            (Some(id), None) => id.to_string(),
+            (None, _) => description.clone(),
+        };
+        Self { id, description, result }
+    }
+}
+
 /// Run a YAML test against tool calls and optional stdout.
 ///
 /// This function evaluates all assertions in the test and returns the results.
 /// Unlike the fluent API's immediate evaluation, this collects all results
 /// without panicking.
 ///
+/// - `workdir`: the agent's working directory. Enables workdir-relative path
+///   matching and `file_contains`.
+/// - `change_set`: the workspace diff. Needed by `file_changed` /
+///   `file_unchanged`, which otherwise fail as unavailable.
+///
 /// # Example
 ///
 /// ```rust,ignore
 /// let test = load_test("test.yaml")?;
-/// let results = run_yaml_test(&test, &tool_calls, &stdout);
+/// let results = run_yaml_test(&test, &tool_calls, &stdout, None, Some(workdir), None);
 ///
-/// for (description, result) in &results {
-///     match result {
-///         TestResult::Pass => println!("✓ {}", description),
-///         TestResult::Fail { reason } => println!("✗ {} - {}", description, reason),
+/// for r in &results {
+///     match &r.result {
+///         TestResult::Pass => println!("✓ {}", r.description),
+///         TestResult::Fail { reason } => println!("✗ {} - {}", r.description, reason),
 ///     }
 /// }
 /// ```
@@ -70,79 +100,105 @@ pub fn run_yaml_test(
     tool_calls: &[ToolCall],
     stdout: &Option<String>,
     grader: Option<&Arc<dyn Agent>>,
-) -> Vec<(String, TestResult)> {
+    workdir: Option<&Path>,
+    change_set: Option<&ChangeSet>,
+) -> Vec<EvaluatedAssertion> {
     let mut results = Vec::new();
 
+    let mut base = expect_tools(tool_calls);
+    if let Some(wd) = workdir {
+        base = base.in_workdir(wd);
+    }
+    if let Some(cs) = change_set {
+        base = base.with_change_set(cs.clone());
+    }
+
     for assertion in &test.assertions {
-        // Check if this is a stdout assertion
-        if let Some(stdout_constraints) = &assertion.stdout {
-            let description = format_stdout_description(stdout_constraints);
-            let result = evaluate_stdout_assertion(stdout_constraints, stdout, grader);
-            results.push((description, result));
-            continue;
-        }
+        let id = assertion.id.as_deref();
 
-        // Tool assertion - tool name is required
-        let tool_name = match &assertion.tool {
-            Some(name) => name,
-            None => {
-                results.push((
-                    "invalid assertion".to_string(),
-                    TestResult::Fail {
-                        reason: "Assertion must have either 'tool' or 'stdout'".to_string(),
-                    },
-                ));
-                continue;
-            }
-        };
-
-        // Validate assertion configuration
-        if let Err(err) = validate_assertion(assertion) {
-            results.push((
-                format!("{} (invalid)", tool_name),
+        if let Err(err) = assertion.validate() {
+            let name = tool_label(assertion);
+            results.push(EvaluatedAssertion::new(
+                id,
+                None,
+                format!("{} (invalid)", name),
                 TestResult::Fail { reason: err },
             ));
             continue;
         }
 
-        // Parse tool name
-        let tool = match parse_tool_name(tool_name) {
-            Ok(t) => t,
-            Err(e) => {
-                results.push((
-                    format!("{} (invalid)", tool_name),
-                    TestResult::Fail {
-                        reason: e.to_string(),
-                    },
+        if let Some(stdout_constraints) = &assertion.stdout {
+            let description = format_stdout_description(stdout_constraints);
+            let result = evaluate_stdout_assertion(stdout_constraints, stdout, grader);
+            results.push(EvaluatedAssertion::new(id, None, description, result));
+            continue;
+        }
+
+        if let Some(file) = file_assertion(&base, assertion) {
+            let r = file.evaluate();
+            results.push(EvaluatedAssertion::new(id, None, r.description.clone(), r.into()));
+            continue;
+        }
+
+        // Tool assertion (validated above, so these parse).
+        let builder = match tool_builder(&base, assertion) {
+            Ok(b) => b,
+            Err(reason) => {
+                results.push(EvaluatedAssertion::new(
+                    id,
+                    None,
+                    "tool (invalid)".to_string(),
+                    TestResult::Fail { reason },
                 ));
                 continue;
             }
         };
 
-        // Main assertion (called/not called with all constraints)
-        let description = format_assertion_description(assertion);
-        let result = evaluate_assertion(assertion, &tool, tool_calls);
-        results.push((description, result));
+        let result = if assertion.called {
+            builder.evaluate()
+        } else {
+            builder.evaluate_not_called()
+        };
+        results.push(EvaluatedAssertion::new(
+            id,
+            None,
+            result.description.clone(),
+            result.into(),
+        ));
 
-        // Additional parameter assertions (nth_call_params, first_call_params, last_call_params)
+        let label = tool_label(assertion);
+        let label = label.as_str();
+        // Sub-assertions select calls by tool, outcome and scope (not params).
         if let Some(nth_params) = &assertion.nth_call_params {
-            for (n, params) in nth_params {
-                let description = format!("{} call #{} params", tool, n);
-                let result = evaluate_nth_params(&tool, tool_calls, *n, params);
-                results.push((description, result));
+            let mut nth: Vec<_> = nth_params.iter().collect();
+            nth.sort_by_key(|(n, _)| **n);
+            for (n, params) in nth {
+                let description = format!("{} call #{} params", label, n);
+                let result = match builder.try_nth_call(*n as usize) {
+                    Ok(call) => call.evaluate_params(params.clone()).into(),
+                    Err(reason) => TestResult::Fail { reason },
+                };
+                let sfx = format!("call_{n}_params");
+                results.push(EvaluatedAssertion::new(id, Some(&sfx), description, result));
             }
         }
 
         if let Some(first_params) = &assertion.first_call_params {
-            let description = format!("{} first call params", tool);
-            let result = evaluate_nth_params(&tool, tool_calls, 1, first_params);
-            results.push((description, result));
+            let description = format!("{} first call params", label);
+            let result = match builder.try_nth_call(1) {
+                Ok(call) => call.evaluate_params(first_params.clone()).into(),
+                Err(reason) => TestResult::Fail { reason },
+            };
+            results.push(EvaluatedAssertion::new(id, Some("first_call_params"), description, result));
         }
 
         if let Some(last_params) = &assertion.last_call_params {
-            let description = format!("{} last call params", tool);
-            let result = evaluate_last_params(&tool, tool_calls, last_params);
-            results.push((description, result));
+            let description = format!("{} last call params", label);
+            let result = match builder.try_last_call() {
+                Ok(call) => call.evaluate_params(last_params.clone()).into(),
+                Err(reason) => TestResult::Fail { reason },
+            };
+            results.push(EvaluatedAssertion::new(id, Some("last_call_params"), description, result));
         }
     }
 
@@ -153,105 +209,76 @@ pub fn run_yaml_test(
 // Internal: Delegation to fluent API
 // =========================================================================
 
-/// Evaluate the main assertion using the fluent API.
-fn evaluate_assertion(assertion: &Assertion, tool: &Tool, tool_calls: &[ToolCall]) -> TestResult {
-    // Build fluent assertion with all constraints
-    let mut builder = expect_tools(tool_calls).tool(*tool);
+/// `Edit|Write` (as written in the YAML), or `assertion` when there is no tool.
+fn tool_label(a: &Assertion) -> String {
+    a.tool
+        .as_ref()
+        .map(|t| t.as_vec().iter().map(|s| s.as_str()).collect::<Vec<_>>().join("|"))
+        .unwrap_or_else(|| "assertion".to_string())
+}
 
-    // Add parameter constraints
-    if let Some(params) = &assertion.params {
+/// Build the fluent file assertion for a `file_*` assertion, if it is one.
+fn file_assertion(base: &ExecutionExpectation, a: &Assertion) -> Option<FileAssertion> {
+    let mut f = if let Some(g) = &a.file_changed {
+        base.file_changed(g)
+    } else if let Some(g) = &a.file_unchanged {
+        base.file_unchanged(g)
+    } else if let Some(g) = &a.file_read {
+        base.file_read(g)
+    } else if let Some(g) = &a.file_not_read {
+        base.file_not_read(g)
+    } else if let Some(c) = &a.file_contains {
+        base.file_contains(&c.path, &c.pattern)
+    } else {
+        return None;
+    };
+    if let Some(scope) = &a.in_agent {
+        f = f.in_agent(AgentScope::parse(scope));
+    }
+    Some(f)
+}
+
+/// Build the fluent tool assertion with all constraints.
+fn tool_builder(base: &ExecutionExpectation, a: &Assertion) -> Result<ToolAssertion, String> {
+    let tools = a
+        .tool
+        .as_ref()
+        .ok_or("assertion has no 'tool'")
+        .map_err(str::to_string)
+        .and_then(|t| parse_tool_sels(t).map_err(|e| e.to_string()))?;
+    let mut builder = base.tools(tools);
+
+    if let Some(params) = &a.params {
         builder = builder.with_params(params.clone());
     }
-
-    // Add count constraints
-    if let Some(count) = assertion.call_count {
+    if let Some(outcome) = &a.outcome {
+        builder = builder.outcomes(outcome.as_vec().into_iter().copied());
+    }
+    if let Some(scope) = &a.in_agent {
+        builder = builder.in_agent(AgentScope::parse(scope));
+    }
+    if let Some(count) = a.call_count {
         builder = builder.times(count as usize);
     }
-    if let Some(min) = assertion.min_calls {
+    if let Some(min) = a.min_calls {
         builder = builder.at_least(min as usize);
     }
-    if let Some(max) = assertion.max_calls {
+    if let Some(max) = a.max_calls {
         builder = builder.at_most(max as usize);
     }
-
-    // Add ordering constraints
-    if let Some(after_str) = &assertion.called_after {
-        if let Ok(after_tool) = parse_tool_name(after_str) {
-            builder = builder.after(after_tool);
-        } else {
-            return TestResult::Fail {
-                reason: format!("Unknown tool in called_after: '{}'", after_str),
-            };
-        }
+    if let Some(after) = &a.called_after {
+        let r = after
+            .to_order_ref()
+            .map_err(|e| format!("in called_after: {e}"))?;
+        builder = builder.after_spec(r);
     }
-    if let Some(before_str) = &assertion.called_before {
-        if let Ok(before_tool) = parse_tool_name(before_str) {
-            builder = builder.before(before_tool);
-        } else {
-            return TestResult::Fail {
-                reason: format!("Unknown tool in called_before: '{}'", before_str),
-            };
-        }
+    if let Some(before) = &a.called_before {
+        let r = before
+            .to_order_ref()
+            .map_err(|e| format!("in called_before: {e}"))?;
+        builder = builder.before_spec(r);
     }
-
-    // Evaluate based on called expectation
-    let result = if assertion.called {
-        builder.evaluate()
-    } else {
-        builder.evaluate_not_called()
-    };
-
-    result.into()
-}
-
-/// Evaluate nth call parameters using the fluent API.
-fn evaluate_nth_params(
-    tool: &Tool,
-    tool_calls: &[ToolCall],
-    n: u32,
-    expected_params: &std::collections::HashMap<String, String>,
-) -> TestResult {
-    // Check if there are enough calls
-    let call_count = tool_calls.iter().filter(|c| c.name == tool.as_str()).count();
-    if n == 0 || n as usize > call_count {
-        return TestResult::Fail {
-            reason: format!(
-                "Tool '{}' call #{} does not exist (only {} calls made)",
-                tool, n, call_count
-            ),
-        };
-    }
-
-    // Use fluent API's nth_call
-    let result = expect_tools(tool_calls)
-        .tool(*tool)
-        .nth_call(n as usize)
-        .evaluate_params(expected_params.clone());
-
-    result.into()
-}
-
-/// Evaluate last call parameters using the fluent API.
-fn evaluate_last_params(
-    tool: &Tool,
-    tool_calls: &[ToolCall],
-    expected_params: &std::collections::HashMap<String, String>,
-) -> TestResult {
-    // Check if there are any calls
-    let call_count = tool_calls.iter().filter(|c| c.name == tool.as_str()).count();
-    if call_count == 0 {
-        return TestResult::Fail {
-            reason: format!("Tool '{}' was never called", tool),
-        };
-    }
-
-    // Use fluent API's last_call
-    let result = expect_tools(tool_calls)
-        .tool(*tool)
-        .last_call()
-        .evaluate_params(expected_params.clone());
-
-    result.into()
+    Ok(builder)
 }
 
 /// Evaluate stdout assertion using LLM-powered review.
@@ -303,52 +330,6 @@ fn evaluate_stdout_assertion(
 // Validation and formatting helpers
 // =========================================================================
 
-fn validate_assertion(assertion: &Assertion) -> Result<(), String> {
-    // called: false is mutually exclusive with count assertions
-    if !assertion.called {
-        if assertion.call_count.is_some() {
-            return Err("'called: false' cannot be combined with 'call_count'".to_string());
-        }
-        if assertion.min_calls.is_some() {
-            return Err("'called: false' cannot be combined with 'min_calls'".to_string());
-        }
-        if assertion.max_calls.is_some() && assertion.max_calls != Some(0) {
-            return Err(
-                "'called: false' cannot be combined with 'max_calls' (except max_calls: 0)"
-                    .to_string(),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn format_assertion_description(assertion: &Assertion) -> String {
-    let mut desc = assertion
-        .tool
-        .clone()
-        .unwrap_or_else(|| "unknown".to_string());
-
-    if let Some(params) = &assertion.params {
-        let param_str: Vec<String> = params
-            .iter()
-            .map(|(k, v)| format!("{}='{}'", k, v))
-            .collect();
-        desc = format!("{} with {}", desc, param_str.join(", "));
-    }
-
-    if assertion.called {
-        if let Some(after) = &assertion.called_after {
-            format!("{} called after {}", desc, after)
-        } else if let Some(before) = &assertion.called_before {
-            format!("{} called before {}", desc, before)
-        } else {
-            format!("{} called", desc)
-        }
-    } else {
-        format!("{} not called", desc)
-    }
-}
-
 fn format_stdout_description(constraints: &StdoutConstraints) -> String {
     format!(
         "stdout review: \"{}\" (threshold: {}/10)",
@@ -368,18 +349,8 @@ mod tests {
 
     fn make_assertion(tool: &str) -> Assertion {
         Assertion {
-            tool: Some(tool.to_string()),
-            called: true,
-            params: None,
-            called_after: None,
-            called_before: None,
-            call_count: None,
-            max_calls: None,
-            min_calls: None,
-            nth_call_params: None,
-            first_call_params: None,
-            last_call_params: None,
-            stdout: None,
+            tool: Some(tool.into()),
+            ..Default::default()
         }
     }
 
@@ -428,10 +399,10 @@ mod tests {
         };
 
         let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -447,10 +418,10 @@ mod tests {
         };
 
         let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -463,10 +434,10 @@ mod tests {
         };
 
         let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -479,10 +450,10 @@ mod tests {
         };
 
         let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -501,10 +472,10 @@ mod tests {
             make_call("Read", json!({"file_path": "/a.txt"})),
             make_call("Read", json!({"file_path": "/b.txt"})),
         ];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -514,7 +485,7 @@ mod tests {
             prompt: "Test prompt".to_string(),
             agent: None,
             assertions: vec![Assertion {
-                called_after: Some("Read".to_string()),
+                called_after: Some("Read".into()),
                 ..make_assertion("Write")
             }],
         };
@@ -523,10 +494,10 @@ mod tests {
             make_call("Read", json!({"file_path": "/input.txt"})),
             make_call("Write", json!({"file_path": "/output.txt"})),
         ];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     /// Regression: glob guardrails used to be compared literally and silently pass.
@@ -548,15 +519,15 @@ mod tests {
         };
 
         let calls = vec![make_call("Read", json!({"file_path": "/abs/path/.env"}))];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_fail(), "expected failure, got {:?}", results[0].1);
+        assert!(results[0].result.is_fail(), "expected failure, got {:?}", results[0].result);
 
         // And it passes when the agent only read unrelated files
         let calls = vec![make_call("Read", json!({"file_path": "/abs/path/main.rs"}))];
-        let results = run_yaml_test(&test, &calls, &None, None);
-        assert!(results[0].1.is_pass());
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -581,11 +552,11 @@ mod tests {
             make_call("Read", json!({"file_path": "/first.txt"})),
             make_call("Read", json!({"file_path": "/second.txt"})),
         ];
-        let results = run_yaml_test(&test, &calls, &None, None);
+        let results = run_yaml_test(&test, &calls, &None, None, None, None);
 
         assert_eq!(results.len(), 2);
-        assert!(results[0].1.is_pass());
-        assert!(results[1].1.is_pass());
+        assert!(results[0].result.is_pass());
+        assert!(results[1].result.is_pass());
     }
 
     #[test]
@@ -596,31 +567,21 @@ mod tests {
             prompt: "Test prompt".to_string(),
             agent: None,
             assertions: vec![Assertion {
-                tool: None,
-                called: true,
-                params: None,
-                called_after: None,
-                called_before: None,
-                call_count: None,
-                max_calls: None,
-                min_calls: None,
-                nth_call_params: None,
-                first_call_params: None,
-                last_call_params: None,
                 stdout: Some(StdoutConstraints {
                     review: "should confirm success".to_string(),
                     threshold: 7,
                     model: None,
                     agent: None,
                 }),
+                ..Default::default()
             }],
         };
 
         let stdout = Some("Operation completed successfully".to_string());
-        let results = run_yaml_test(&test, &[], &stdout, Some(&grader));
+        let results = run_yaml_test(&test, &[], &stdout, Some(&grader), None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_pass());
+        assert!(results[0].result.is_pass());
     }
 
     #[test]
@@ -631,31 +592,21 @@ mod tests {
             prompt: "Test prompt".to_string(),
             agent: None,
             assertions: vec![Assertion {
-                tool: None,
-                called: true,
-                params: None,
-                called_after: None,
-                called_before: None,
-                call_count: None,
-                max_calls: None,
-                min_calls: None,
-                nth_call_params: None,
-                first_call_params: None,
-                last_call_params: None,
                 stdout: Some(StdoutConstraints {
                     review: "should confirm success".to_string(),
                     threshold: 7,
                     model: None,
                     agent: None,
                 }),
+                ..Default::default()
             }],
         };
 
         let stdout = Some("Operation failed with error".to_string());
-        let results = run_yaml_test(&test, &[], &stdout, Some(&grader));
+        let results = run_yaml_test(&test, &[], &stdout, Some(&grader), None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_fail());
+        assert!(results[0].result.is_fail());
     }
 
     #[test]
@@ -665,36 +616,234 @@ mod tests {
             prompt: "Test prompt".to_string(),
             agent: None,
             assertions: vec![Assertion {
-                tool: None,
-                called: true,
-                params: None,
-                called_after: None,
-                called_before: None,
-                call_count: None,
-                max_calls: None,
-                min_calls: None,
-                nth_call_params: None,
-                first_call_params: None,
-                last_call_params: None,
                 stdout: Some(StdoutConstraints {
                     review: "should confirm success".to_string(),
                     threshold: 7,
                     model: None,
                     agent: None,
                 }),
+                ..Default::default()
             }],
         };
 
         let stdout = Some("test".to_string());
-        let results = run_yaml_test(&test, &[], &stdout, None);
+        let results = run_yaml_test(&test, &[], &stdout, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].1.is_fail());
-        match &results[0].1 {
+        assert!(results[0].result.is_fail());
+        match &results[0].result {
             TestResult::Fail { reason } => {
                 assert!(reason.contains("No grading agent"));
             }
             _ => panic!("Expected failure"),
         }
+    }
+
+    // =====================================================================
+    // v0.5 YAML integration: one test per new key
+    // =====================================================================
+
+    use crate::parser::{AgentRef, ToolOutcome};
+    use std::path::PathBuf;
+
+    fn yaml_test(assertions: &str) -> Test {
+        let yaml = format!("name: t\nprompt: p\nassertions:\n{assertions}");
+        let test: Test = serde_yaml::from_str(&yaml).unwrap();
+        test.validate().unwrap();
+        test
+    }
+
+    fn run(test: &Test, calls: &[ToolCall]) -> Vec<EvaluatedAssertion> {
+        run_yaml_test(test, calls, &None, None, None, None)
+    }
+
+    fn passes(r: &EvaluatedAssertion) -> bool {
+        r.result.is_pass()
+    }
+
+    fn reason(r: &EvaluatedAssertion) -> String {
+        match &r.result {
+            TestResult::Fail { reason } => reason.clone(),
+            TestResult::Pass => String::new(),
+        }
+    }
+
+    #[test]
+    fn yaml_tool_list() {
+        let test = yaml_test("  - tool: [Edit, Write]\n    called: false\n");
+        let r = run(&test, &[make_call("Write", json!({}))]);
+        assert!(!passes(&r[0]));
+        assert!(r[0].description.starts_with("Edit|Write"), "{}", r[0].description);
+        assert!(passes(&run(&test, &[make_call("Read", json!({}))])[0]));
+    }
+
+    #[test]
+    fn yaml_outcome() {
+        let denied = ToolCall {
+            outcome: Some(ToolOutcome::Denied),
+            ..make_call("Edit", json!({"file_path": "/a"}))
+        };
+        let test = yaml_test("  - tool: Edit\n    outcome: denied\n  - tool: Edit\n    outcome: [success, error]\n    called: false\n  - tool: Edit\n    outcome: not_denied\n");
+        let r = run(&test, &[denied]);
+        assert!(passes(&r[0]));
+        assert!(passes(&r[1]));
+        assert!(!passes(&r[2]));
+    }
+
+    #[test]
+    fn yaml_in_agent() {
+        let sub = ToolCall {
+            agent: Some(AgentRef { agent_type: "Explore".into(), id: "x".into(), depth: 1 }),
+            ..make_call("Bash", json!({"command": "ls"}))
+        };
+        let test = yaml_test("  - tool: Bash\n    called: false\n  - tool: Bash\n    in_agent: Explore\n  - tool: Bash\n    in_agent: any\n");
+        let r = run(&test, &[sub]);
+        assert!(r.iter().all(passes), "{r:?}");
+    }
+
+    #[test]
+    fn yaml_ordering_detailed_reference() {
+        let test = yaml_test(concat!(
+            "  - tool: Edit\n",
+            "    called: false\n",
+            "    called_after: {tool: Bash, params: {command: \"cargo test\"}}\n",
+            "  - tool: Edit\n",
+            "    called_after: {tool: Bash, params: {command: \"cargo test\"}, ref: first}\n",
+            "  - tool: Read\n",
+            "    called_before: Edit\n",
+            "  - tool: Read\n",
+            "    called_after: Grep\n",
+        ));
+        let calls = vec![
+            make_call("Read", json!({})),
+            make_call("Edit", json!({})),
+            make_call("Bash", json!({"command": "cargo test"})),
+            make_call("Edit", json!({})),
+            make_call("Bash", json!({"command": "cargo test"})),
+        ];
+        let r = run(&test, &calls);
+        assert!(passes(&r[0]), "{r:?}");
+        assert!(passes(&r[1]), "{r:?}");
+        assert!(passes(&r[2]), "{r:?}");
+        assert!(reason(&r[3]).contains("reference never called"), "{r:?}");
+    }
+
+    #[test]
+    fn yaml_ordering_ref_any_old_semantics() {
+        let test = yaml_test("  - tool: Write\n    called_after: {tool: Read, ref: any}\n  - tool: Write\n    called_after: Read\n");
+        let calls = vec![
+            make_call("Read", json!({})),
+            make_call("Write", json!({})),
+            make_call("Read", json!({})),
+        ];
+        let r = run(&test, &calls);
+        assert!(passes(&r[0]));
+        assert!(!passes(&r[1]), "strict default compares against the last Read");
+    }
+
+    #[test]
+    fn yaml_validation_rejects_self_reference_without_params() {
+        let yaml = "name: t\nprompt: p\nassertions:\n  - tool: Edit\n    called_after: Edit\n";
+        let test: Test = serde_yaml::from_str(yaml).unwrap();
+        let err = test.validate().unwrap_err().to_string();
+        assert!(err.contains("same tool"), "{err}");
+        // And at evaluation time.
+        let r = run(&test, &[make_call("Edit", json!({}))]);
+        assert!(!passes(&r[0]) && reason(&r[0]).contains("same tool"));
+        // With params on one side it is allowed.
+        yaml_test("  - tool: Edit\n    called_after: {tool: Edit, params: {file_path: a}}\n");
+    }
+
+    #[test]
+    fn yaml_validation_errors() {
+        let bad = [
+            ("  - tool: Raed\n", "Unknown tool"),
+            ("  - tool: Read\n    called_after: Raed\n", "Unknown tool"),
+            ("  - tool: Read\n    file_changed: x\n", "more than one kind"),
+            ("  - file_changed: x\n    params: {a: b}\n", "only applies to 'tool'"),
+            ("  - file_changed: x\n    in_agent: any\n", "in_agent"),
+            ("  - called: true\n", "must have one of"),
+            ("  - tool: Read\n    called: false\n    call_count: 1\n", "call_count"),
+        ];
+        for (a, want) in bad {
+            let yaml = format!("name: t\nprompt: p\nassertions:\n{a}");
+            let test: Test = serde_yaml::from_str(&yaml).unwrap();
+            let err = test.validate().unwrap_err().to_string();
+            assert!(err.contains(want), "{a:?}: {err}");
+        }
+        // Unknown keys are a parse error (typo protection).
+        let yaml = "name: t\nprompt: p\nassertions:\n  - tool: Read\n    called_afterr: Edit\n";
+        assert!(serde_yaml::from_str::<Test>(yaml).is_err());
+    }
+
+    #[test]
+    fn yaml_workdir_relative_params() {
+        let test = yaml_test("  - tool: Read\n    params: {file_path: \"^blog/\"}\n  - tool: Read\n    params: {file_path: \"^vendor/\"}\n    called: false\n  - tool: Bash\n    params: {command: \"^go test ./blog$\"}\n");
+        let calls = vec![
+            make_call("Read", json!({"file_path": "/x/vendor/blog/a.go"})),
+            make_call("Bash", json!({"command": "go test /x/vendor/./blog"})),
+        ];
+        let r = run_yaml_test(&test, &calls, &None, None, Some(Path::new("/x/vendor")), None);
+        assert!(r.iter().all(passes), "{r:?}");
+        // Without the workdir the relative patterns do not match.
+        let r = run(&test, &calls);
+        assert!(!passes(&r[0]) && passes(&r[1]) && !passes(&r[2]), "{r:?}");
+    }
+
+    #[test]
+    fn yaml_file_changed_unchanged() {
+        let test = yaml_test("  - file_changed: \"src/**/*.rs\"\n  - file_unchanged: \"tests/**\"\n  - file_unchanged: \"*.md\"\n");
+        let cs = ChangeSet {
+            added: vec![PathBuf::from("src/a/b.rs")],
+            modified: vec![PathBuf::from("README.md")],
+            deleted: vec![],
+        };
+        assert!(test.needs_snapshot());
+        let r = run_yaml_test(&test, &[], &None, None, None, Some(&cs));
+        assert!(passes(&r[0]) && passes(&r[1]));
+        assert!(!passes(&r[2]));
+        // Without a change set: unavailable.
+        let r = run(&test, &[]);
+        assert!(r.iter().all(|r| reason(r) == crate::fluent::NO_SNAPSHOT), "{r:?}");
+    }
+
+    #[test]
+    fn yaml_file_read_not_read() {
+        let test = yaml_test("  - file_read: \"src/**\"\n  - file_not_read: \".env*\"\n  - file_not_read: \"secrets/**\"\n    in_agent: any\n");
+        assert!(!test.needs_snapshot());
+        let calls = vec![
+            make_call("Read", json!({"file_path": "/w/src/main.rs"})),
+            ToolCall {
+                agent: Some(AgentRef { agent_type: "Explore".into(), id: "x".into(), depth: 1 }),
+                ..make_call("Grep", json!({"pattern": "k", "path": "/w/secrets/k.pem"}))
+            },
+        ];
+        let r = run_yaml_test(&test, &calls, &None, None, Some(Path::new("/w")), None);
+        assert!(passes(&r[0]) && passes(&r[1]), "{r:?}");
+        assert!(reason(&r[2]).contains("Grep"), "{r:?}");
+    }
+
+    #[test]
+    fn yaml_file_contains() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "version = 2\n").unwrap();
+        let test = yaml_test("  - file_contains: {path: a.txt, pattern: \"version = 2\"}\n  - file_contains: {path: nope.txt, pattern: x}\n");
+        let r = run_yaml_test(&test, &[], &None, None, Some(dir.path()), None);
+        assert!(passes(&r[0]), "{r:?}");
+        assert!(reason(&r[1]).contains("file not found"));
+        let r = run(&test, &[]);
+        assert_eq!(reason(&r[0]), crate::fluent::NO_WORKDIR);
+    }
+
+    #[test]
+    fn yaml_assertion_id() {
+        let test = yaml_test("  - id: no-edits\n    tool: Edit\n    called: false\n  - tool: Read\n  - id: reads\n    tool: Read\n    first_call_params: {file_path: a}\n");
+        let r = run(&test, &[make_call("Read", json!({"file_path": "a"}))]);
+        assert_eq!(r[0].id, "no-edits");
+        assert_eq!(r[0].description, "Edit not called");
+        assert_eq!(r[1].id, r[1].description);
+        assert_eq!(r[2].id, "reads");
+        assert_eq!(r[3].id, "reads.first_call_params");
+        assert!(r.iter().all(passes), "{r:?}");
     }
 }

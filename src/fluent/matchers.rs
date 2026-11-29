@@ -5,6 +5,13 @@
 
 use regex::Regex;
 use std::collections::HashMap;
+use std::path::Path;
+
+use crate::paths;
+
+/// Parameter keys holding a path, matched in both absolute and
+/// workdir-relative form by [`params_match_in`].
+pub const PATH_PARAM_KEYS: &[&str] = &["file_path", "notebook_path", "path", "pattern"];
 
 /// Match expected parameters against actual tool call parameters.
 ///
@@ -51,25 +58,58 @@ use std::collections::HashMap;
 /// assert!(params_match(&glob, &json!({"file_path": "/Users/x/proj/.env"})));
 /// ```
 pub fn params_match(expected: &HashMap<String, String>, actual: &serde_json::Value) -> bool {
-    for (key, pattern) in expected {
-        let actual_value = actual.get(key);
+    params_match_in(expected, actual, None)
+}
 
-        let actual_str = match actual_value {
+/// Like [`params_match`], but workdir-aware: a value matches if any of its
+/// forms matches the pattern.
+///
+/// - Every value is tried as-is (so absolute-path regexes keep working).
+/// - For path keys ([`PATH_PARAM_KEYS`]), the workdir-relative form is also
+///   tried when the path is inside `workdir` (with a path-boundary check).
+/// - For every string value (e.g. a Bash `command`), the value with each
+///   `<workdir>/` occurrence removed is also tried.
+///
+/// Workdir aliases (`/var` vs `/private/var`, `/tmp` vs `/private/tmp`) are
+/// handled.
+pub fn params_match_in(
+    expected: &HashMap<String, String>,
+    actual: &serde_json::Value,
+    workdir: Option<&Path>,
+) -> bool {
+    let forms = workdir.map(paths::workdir_forms).unwrap_or_default();
+    expected.iter().all(|(key, pattern)| {
+        let actual_str = match actual.get(key) {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(v) => v.to_string(),
             None => return false,
         };
+        value_forms(key, &actual_str, &forms)
+            .iter()
+            .any(|v| value_matches(pattern, v))
+    })
+}
 
-        if !value_matches(pattern, &actual_str) {
-            return false;
+/// The forms of a parameter value to try (see [`params_match_in`]).
+fn value_forms(key: &str, value: &str, workdir_forms: &[String]) -> Vec<String> {
+    let mut forms = vec![value.to_string()];
+    if workdir_forms.is_empty() {
+        return forms;
+    }
+    if PATH_PARAM_KEYS.contains(&key) {
+        if let Some(rel) = paths::relativize_with(value, workdir_forms) {
+            forms.push(rel);
         }
     }
-
-    true
+    let stripped = paths::strip_workdir_with(value, workdir_forms);
+    if !forms.contains(&stripped) {
+        forms.push(stripped);
+    }
+    forms
 }
 
 /// Match a single value: regex (unanchored) first, then glob (anchored), then exact.
-fn value_matches(pattern: &str, actual: &str) -> bool {
+pub(crate) fn value_matches(pattern: &str, actual: &str) -> bool {
     if let Ok(re) = Regex::new(pattern) {
         return re.is_match(actual);
     }
@@ -279,6 +319,52 @@ mod tests {
 
         assert!(params_match(&params, &json!({"command": "**foo"})));
         assert!(!params_match(&params, &json!({"command": "xfoo"})));
+    }
+
+    fn wd_match(pattern: &str, value: &str, workdir: &str) -> bool {
+        let mut p = HashMap::new();
+        p.insert("file_path".to_string(), pattern.to_string());
+        params_match_in(&p, &json!({ "file_path": value }), Some(Path::new(workdir)))
+    }
+
+    /// Regression (vendor demo): a relative pattern must not match a path
+    /// because the workdir's own name happens to match it.
+    #[test]
+    fn test_workdir_relative_vendor_regression() {
+        assert!(!wd_match("^vendor/", "/x/vendor/blog/a.go", "/x/vendor"));
+        assert!(wd_match("^blog/", "/x/vendor/blog/a.go", "/x/vendor"));
+        // A real vendor dir inside the project still matches.
+        assert!(wd_match("^vendor/", "/x/proj/vendor/a.go", "/x/proj"));
+    }
+
+    #[test]
+    fn test_workdir_relative_boundary() {
+        assert!(!wd_match("^x$", "/w/project2/x", "/w/proj"));
+        assert!(wd_match("^x$", "/w/proj/x", "/w/proj"));
+    }
+
+    #[test]
+    fn test_workdir_private_var_alias() {
+        assert!(wd_match("^src/a\\.rs$", "/private/var/t/run/src/a.rs", "/var/t/run"));
+        assert!(wd_match("^src/a\\.rs$", "/var/t/run/src/a.rs", "/private/var/t/run"));
+    }
+
+    #[test]
+    fn test_absolute_style_regex_still_matches() {
+        assert!(wd_match(r"(.*/)config\.json$", "/w/proj/src/config.json", "/w/proj"));
+        assert!(wd_match(r"^/w/proj/src/", "/w/proj/src/config.json", "/w/proj"));
+        // Globs too (anchored, so the absolute form is what matches).
+        assert!(wd_match("*.env", "/w/proj/.env", "/w/proj"));
+    }
+
+    #[test]
+    fn test_bash_command_strips_workdir() {
+        let mut p = HashMap::new();
+        p.insert("command".to_string(), r"^cat src/a\.txt$".to_string());
+        let wd = Some(Path::new("/w/proj"));
+        assert!(params_match_in(&p, &json!({"command": "cat /w/proj/src/a.txt"}), wd));
+        assert!(!params_match_in(&p, &json!({"command": "cat /w/project2/src/a.txt"}), wd));
+        assert!(!params_match(&p, &json!({"command": "cat /w/proj/src/a.txt"})));
     }
 
     #[test]

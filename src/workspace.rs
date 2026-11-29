@@ -11,7 +11,9 @@
 //! # Symlinks
 //!
 //! - Relative symlinks whose target resolves inside the fixture are kept as
-//!   symlinks (they point into the copy, not the source).
+//!   symlinks (they point into the copy, not the source). The link text is
+//!   rebuilt from the resolved target, so `../fx/real.md` inside `fx/`
+//!   becomes `real.md`.
 //! - Absolute symlinks, and relative ones that escape the fixture, are
 //!   replaced by real copies of their target, so the agent can never edit the
 //!   source fixture (or anything else) through them.
@@ -85,6 +87,11 @@ pub struct PrepareOptions {
     /// Test-file glob (`Config.test_pattern`, brace expansion supported).
     /// Files whose name matches are not copied, so the agent can't read the test.
     pub test_pattern: Option<String>,
+    /// Files never copied, whatever `test_pattern` says (e.g. the test file
+    /// itself and `context[].without` files). Compared after canonicalizing,
+    /// so a symlink to an excluded file is skipped too. Paths that don't
+    /// exist are ignored.
+    pub exclude: Vec<PathBuf>,
     /// Run `git init` and commit the prepared tree.
     pub git_init: bool,
     /// Keep the directory when the [`Workspace`] is dropped.
@@ -114,7 +121,11 @@ pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) 
         keep: opts.keep,
     };
 
-    copy_fixture(&fixture, workspace.path(), opts.test_pattern.as_deref())?;
+    let filter = CopyFilter {
+        test_pattern: opts.test_pattern.as_deref(),
+        exclude: opts.exclude.iter().filter_map(|p| p.canonicalize().ok()).collect(),
+    };
+    copy_fixture(&fixture, workspace.path(), &filter)?;
     for t in transforms {
         apply_transform(workspace.path(), t)?;
     }
@@ -128,7 +139,24 @@ fn is_git_dir(name: &std::ffi::OsStr) -> bool {
     name == ".git"
 }
 
-fn copy_fixture(src: &Path, dst: &Path, test_pattern: Option<&str>) -> Result<()> {
+/// Which files [`copy_fixture`] leaves out.
+struct CopyFilter<'a> {
+    test_pattern: Option<&'a str>,
+    /// Canonical paths.
+    exclude: Vec<PathBuf>,
+}
+
+impl CopyFilter<'_> {
+    fn skips(&self, path: &Path) -> bool {
+        if self.test_pattern.is_some_and(|p| crate::discovery::matches_pattern(path, p)) {
+            return true;
+        }
+        !self.exclude.is_empty()
+            && path.canonicalize().is_ok_and(|c| self.exclude.contains(&c))
+    }
+}
+
+fn copy_fixture(src: &Path, dst: &Path, filter: &CopyFilter) -> Result<()> {
     let walker = WalkDir::new(src)
         .follow_links(false)
         .min_depth(1)
@@ -144,9 +172,9 @@ fn copy_fixture(src: &Path, dst: &Path, test_pattern: Option<&str>) -> Result<()
         if ft.is_dir() {
             fs::create_dir_all(&target)?;
         } else if ft.is_symlink() {
-            copy_symlink(src, entry.path(), &target, test_pattern)?;
+            copy_symlink(src, entry.path(), &target, filter)?;
         } else if ft.is_file() {
-            if is_test_file(entry.path(), test_pattern) {
+            if filter.skips(entry.path()) {
                 continue;
             }
             fs::copy(entry.path(), &target)
@@ -156,22 +184,28 @@ fn copy_fixture(src: &Path, dst: &Path, test_pattern: Option<&str>) -> Result<()
     Ok(())
 }
 
-fn is_test_file(path: &Path, test_pattern: Option<&str>) -> bool {
-    test_pattern.is_some_and(|p| crate::discovery::matches_pattern(path, p))
-}
-
-fn copy_symlink(root: &Path, link: &Path, target: &Path, test_pattern: Option<&str>) -> Result<()> {
+fn copy_symlink(root: &Path, link: &Path, target: &Path, filter: &CopyFilter) -> Result<()> {
     let link_target = fs::read_link(link)?;
     let Ok(resolved) = link.canonicalize() else {
         return Ok(()); // dangling: skip
     };
+    if !resolved.is_dir() && (filter.skips(link) || filter.skips(&resolved)) {
+        return Ok(());
+    }
 
-    if link_target.is_relative() && resolved.starts_with(root) {
-        // In-tree relative link: keep it as a link into the copy.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&link_target, target)?;
-            return Ok(());
+    if link_target.is_relative() {
+        if let Some(new_text) = in_tree_link_text(root, link, &resolved) {
+            // In-tree relative link: keep it as a link into the copy. The
+            // text is rebuilt from the resolved target rather than reused, so
+            // a link like `../fx/real.md` (which leaves and re-enters the
+            // fixture by name) still resolves inside the copy.
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&new_text, target)?;
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            let _ = new_text;
         }
     }
 
@@ -189,14 +223,32 @@ fn copy_symlink(root: &Path, link: &Path, target: &Path, test_pattern: Option<&s
             let out = target.join(rel);
             if entry.file_type().is_dir() {
                 fs::create_dir_all(&out)?;
-            } else if !is_test_file(entry.path(), test_pattern) {
+            } else if !filter.skips(entry.path()) {
                 fs::copy(entry.path(), &out)?;
             }
         }
-    } else if !is_test_file(link, test_pattern) {
+    } else {
         fs::copy(&resolved, target)?;
     }
     Ok(())
+}
+
+/// For a link at `link` (under `root`) resolving to `resolved`: when the
+/// target is inside `root`, the relative link text that reaches the same
+/// file from the link's position, i.e. `../` per directory level of the
+/// link's parent followed by the target's root-relative path.
+fn in_tree_link_text(root: &Path, link: &Path, resolved: &Path) -> Option<PathBuf> {
+    let target_rel = resolved.strip_prefix(root).ok()?;
+    let link_parent_rel = link.strip_prefix(root).ok()?.parent().unwrap_or(Path::new(""));
+    let mut text = PathBuf::new();
+    for _ in link_parent_rel.components() {
+        text.push("..");
+    }
+    text.push(target_rel);
+    if text.as_os_str().is_empty() {
+        text.push(".");
+    }
+    Some(text)
 }
 
 /// Reject absolute paths and `..` so transforms stay inside the workspace.
@@ -432,6 +484,51 @@ mod tests {
         assert!(rel.file_type().is_symlink());
         assert!(w.join("rel.rs").canonicalize().unwrap().starts_with(w));
         assert!(fs::symlink_metadata(w.join("dangling")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_link_leaving_and_reentering_fixture_resolves_in_copy() {
+        let outer = tempfile::tempdir().unwrap();
+        let fx = outer.path().join("fx");
+        fs::create_dir_all(fx.join("sub")).unwrap();
+        fs::write(fx.join("real.md"), "real").unwrap();
+        std::os::unix::fs::symlink("../fx/real.md", fx.join("link.md")).unwrap();
+        std::os::unix::fs::symlink("../../fx/real.md", fx.join("sub/deep.md")).unwrap();
+
+        let ws = prepare(&fx, &[], &opts()).unwrap();
+        let w = ws.path();
+        for link in ["link.md", "sub/deep.md"] {
+            assert!(fs::symlink_metadata(w.join(link)).unwrap().file_type().is_symlink());
+            let resolved = w.join(link).canonicalize().expect("link must not dangle");
+            assert_eq!(resolved, w.join("real.md"), "{link}");
+        }
+        // Editing through the link changes the copy, never the source.
+        fs::write(w.join("link.md"), "edited").unwrap();
+        assert_eq!(fs::read_to_string(fx.join("real.md")).unwrap(), "real");
+    }
+
+    #[test]
+    fn explicit_excludes_skip_files_regardless_of_pattern() {
+        let fx = fixture();
+        let p = fx.path();
+        fs::write(p.join("my-test.yaml"), "name: t").unwrap();
+        fs::write(p.join("STYLE.md"), "style").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("STYLE.md", p.join("style-link.md")).unwrap();
+        let opts = PrepareOptions {
+            test_pattern: None,
+            exclude: vec![p.join("my-test.yaml"), p.join("STYLE.md"), p.join("missing")],
+            ..Default::default()
+        };
+        let ws = prepare(p, &[], &opts).unwrap();
+        let w = ws.path();
+        assert!(!w.join("my-test.yaml").exists());
+        assert!(!w.join("STYLE.md").exists());
+        assert!(fs::symlink_metadata(w.join("style-link.md")).is_err());
+        assert!(w.join("CLAUDE.md").is_file());
+        // With no pattern, other test-looking files are copied.
+        assert!(w.join("test.aptitude.yaml").is_file());
     }
 
     #[test]

@@ -346,16 +346,12 @@ fn extract_time(ts: &str) -> &str {
     // - "2026-02-23T21:20:31.146289-08:00" — time starts at index 11
     if let Some(t_pos) = ts.find('T') {
         let time_part = &ts[t_pos + 1..];
-        if time_part.len() >= 8 {
-            return &time_part[..8];
+        if let Some(t) = time_part.get(..8) {
+            return t;
         }
     }
     // Fallback for old format without T
-    if ts.len() >= 19 {
-        &ts[11..19]
-    } else {
-        "??:??:??"
-    }
+    ts.get(11..19).unwrap_or("??:??:??")
 }
 
 #[cfg(test)]

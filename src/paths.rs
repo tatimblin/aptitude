@@ -75,8 +75,48 @@ pub fn relativize(path: &str, workdir: &Path) -> Option<String> {
     relativize_with(path, &workdir_forms(workdir))
 }
 
-/// [`relativize`] against precomputed [`workdir_forms`].
+/// Lexically resolve `.` and `..` components and collapse repeated `/`,
+/// without touching the filesystem (symlinks are not followed). `..` at the
+/// root of an absolute path stays at the root; leading `..` in a relative
+/// path is kept. An empty result is `"."`.
+///
+/// ```
+/// use aptitude::paths::normalize_lexical;
+///
+/// assert_eq!(normalize_lexical("/w/proj/src/../secrets/./k"), "/w/proj/secrets/k");
+/// assert_eq!(normalize_lexical("../a/../b"), "../b");
+/// assert_eq!(normalize_lexical("/.."), "/");
+/// ```
+pub fn normalize_lexical(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                _ if absolute => {}
+                _ => parts.push(".."),
+            },
+            c => parts.push(c),
+        }
+    }
+    let joined = parts.join("/");
+    match (absolute, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".to_string(),
+        (false, false) => joined,
+    }
+}
+
+/// [`relativize`] against precomputed [`workdir_forms`]. `path` is lexically
+/// normalized first (see [`normalize_lexical`]), so `/w/proj/src/../secrets/k`
+/// relativizes to `secrets/k`, and `/w/proj/../other/x` is outside.
 pub fn relativize_with(path: &str, forms: &[String]) -> Option<String> {
+    let path = normalize_lexical(path);
+    let path = path.as_str();
     forms.iter().find_map(|form| {
         strip_dir_prefix(path, form).map(|rest| {
             let rest = rest.trim_start_matches('/');
@@ -140,6 +180,18 @@ mod tests {
         assert_eq!(relativize("src/a.rs", wd), None);
         // Trailing slash on the workdir is ignored.
         assert_eq!(relativize("/w/proj/a", Path::new("/w/proj/")).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn relativize_normalizes_dot_segments() {
+        let wd = Path::new("/w/proj");
+        assert_eq!(relativize("/w/proj/src/../secrets/k", wd).as_deref(), Some("secrets/k"));
+        assert_eq!(relativize("/w/proj/./a//b", wd).as_deref(), Some("a/b"));
+        assert_eq!(relativize("/w/proj/src/..", wd).as_deref(), Some("."));
+        // Escaping the workdir through `..` is outside it.
+        assert_eq!(relativize("/w/proj/../proj2/x", wd), None);
+        assert_eq!(normalize_lexical("a/./b/../../.."), "..");
+        assert_eq!(normalize_lexical("./"), ".");
     }
 
     #[test]

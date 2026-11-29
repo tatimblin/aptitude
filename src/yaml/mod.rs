@@ -37,5 +37,5 @@ pub use parser::{
     load_test, parse_tool_name, parse_tool_sel, parse_tool_sels, Assertion, AssertionKind,
     FileContains, OneOrMany, OrderSpec, StdoutConstraints, Test, YamlError,
 };
-pub use runner::{run_yaml_test, EvaluatedAssertion, TestResult};
+pub use runner::{run_yaml_test, run_yaml_test_for_agent, EvaluatedAssertion, TestResult};
 pub use test_options::{load_test_with_options, ContextEntry, GitMode, TestOptions};

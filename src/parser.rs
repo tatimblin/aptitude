@@ -68,6 +68,9 @@ struct EntryTypeCheck {
     /// versions interleaved these into the main session file.
     #[serde(rename = "isSidechain", default)]
     is_sidechain: Option<bool>,
+    /// The subagent id on sidechain lines (older interleaved logs).
+    #[serde(rename = "agentId", default)]
+    agent_id: Option<String>,
 }
 
 /// Raw log entry from JSONL (only valid for assistant messages)
@@ -126,17 +129,30 @@ pub struct ParseOptions {
     /// traffic, which is read from the subagent files instead); `true` for a
     /// subagent transcript, where every line is a sidechain line.
     pub include_sidechain: bool,
+    /// Keep `isSidechain: true` lines and tag their calls as subagent calls
+    /// (`AgentRef { agent_type: "unknown", id: <agentId or "">, depth: 1 }`).
+    ///
+    /// For main session files written before Claude Code 2.1.332, which
+    /// interleave subagent traffic into the main file and have no
+    /// `subagents/` directory. Implies `include_sidechain`.
+    pub tag_sidechain: bool,
 }
 
 impl ParseOptions {
     /// Options for a main session file: sidechain lines are skipped.
     pub fn main_session() -> Self {
-        Self { include_sidechain: false }
+        Self { include_sidechain: false, tag_sidechain: false }
     }
 
     /// Options for a subagent transcript: sidechain lines are kept.
     pub fn subagent() -> Self {
-        Self { include_sidechain: true }
+        Self { include_sidechain: true, tag_sidechain: false }
+    }
+
+    /// Options for a legacy main session file with interleaved sidechain
+    /// lines (no `subagents/` directory): see [`ParseOptions::tag_sidechain`].
+    pub fn legacy_main_session() -> Self {
+        Self { include_sidechain: true, tag_sidechain: true }
     }
 }
 
@@ -174,7 +190,7 @@ pub fn parse_jsonl_str(content: &str, opts: ParseOptions) -> Result<Vec<ToolCall
     let last = lines.len().saturating_sub(1);
 
     for (i, line) in lines.iter().enumerate() {
-        let record = match parse_line_record(line, opts.include_sidechain) {
+        let record = match parse_line_record(line, opts) {
             Ok(r) => r,
             Err(_) if i == last && !complete => break,
             Err(e) => return Err(e.context(format!("line {}", i + 1))),
@@ -232,14 +248,14 @@ pub fn merge_by_timestamp(groups: Vec<Vec<ToolCall>>) -> Vec<ToolCall> {
 /// Sidechain lines are skipped. Outcomes are never set; they need the whole
 /// file (see [`parse_jsonl_str`]).
 pub(crate) fn parse_line_internal(line: &str) -> Result<Option<Vec<ToolCall>>> {
-    match parse_line_record(line, false)? {
+    match parse_line_record(line, ParseOptions::main_session())? {
         LineRecord::Calls(calls) => Ok(Some(calls)),
         _ => Ok(None),
     }
 }
 
 /// Classify one line: tool calls, tool results, or nothing.
-pub(crate) fn parse_line_record(line: &str, include_sidechain: bool) -> Result<LineRecord> {
+pub(crate) fn parse_line_record(line: &str, opts: ParseOptions) -> Result<LineRecord> {
     if line.trim().is_empty() {
         return Ok(LineRecord::Skip);
     }
@@ -248,7 +264,8 @@ pub(crate) fn parse_line_record(line: &str, include_sidechain: bool) -> Result<L
     let header: EntryTypeCheck =
         serde_json::from_str(line).context("Failed to parse JSON line")?;
 
-    if !include_sidechain && header.is_sidechain == Some(true) {
+    let sidechain = header.is_sidechain == Some(true);
+    if sidechain && !(opts.include_sidechain || opts.tag_sidechain) {
         return Ok(LineRecord::Skip);
     }
 
@@ -256,7 +273,20 @@ pub(crate) fn parse_line_record(line: &str, include_sidechain: bool) -> Result<L
         Some("assistant") => {
             let entry: LogEntry =
                 serde_json::from_str(line).context("Failed to parse assistant message")?;
-            Ok(extract_tool_calls(&entry).map_or(LineRecord::Skip, LineRecord::Calls))
+            let Some(mut calls) = extract_tool_calls(&entry) else {
+                return Ok(LineRecord::Skip);
+            };
+            if sidechain && opts.tag_sidechain {
+                let agent = AgentRef {
+                    agent_type: "unknown".to_string(),
+                    id: header.agent_id.unwrap_or_default(),
+                    depth: 1,
+                };
+                for call in &mut calls {
+                    call.agent = Some(agent.clone());
+                }
+            }
+            Ok(LineRecord::Calls(calls))
         }
         Some("user") => {
             let entry: Value =
@@ -424,6 +454,27 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_sidechain_lines_tagged_as_subagent_calls() {
+        let content = concat!(
+            r#"{"type":"assistant","timestamp":"t1","message":{"content":[{"type":"tool_use","id":"m","name":"Read","input":{}}]}}"#, "\n",
+            r#"{"type":"assistant","isSidechain":true,"agentId":"a7","timestamp":"t2","message":{"content":[{"type":"tool_use","id":"s1","name":"Read","input":{"file_path":"/w/.env"}}]}}"#, "\n",
+            r#"{"type":"assistant","isSidechain":true,"timestamp":"t3","message":{"content":[{"type":"tool_use","id":"s2","name":"Bash","input":{}}]}}"#, "\n",
+            r#"{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"s1","is_error":true}]}}"#, "\n",
+        );
+        // Main-session parse (2.1.332+ layout) drops them.
+        let calls = parse_jsonl_str(content, ParseOptions::main_session()).unwrap();
+        assert_eq!(calls.len(), 1);
+        // Legacy parse keeps and tags them.
+        let calls = parse_jsonl_str(content, ParseOptions::legacy_main_session()).unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].agent.is_none());
+        let a = calls[1].agent.as_ref().unwrap();
+        assert_eq!((a.agent_type.as_str(), a.id.as_str(), a.depth), ("unknown", "a7", 1));
+        assert_eq!(calls[1].outcome, Some(ToolOutcome::Error));
+        assert_eq!(calls[2].agent.as_ref().unwrap().id, "");
+    }
+
+    #[test]
     fn test_sidechain_kept_for_subagent_files() {
         let line = r#"{"type":"assistant","isSidechain":true,"timestamp":"t","message":{"content":[{"type":"tool_use","id":"s","name":"Grep","input":{}}]}}"#;
         assert!(parse_line_internal(line).unwrap().is_none());
@@ -450,7 +501,10 @@ mod tests {
             r#"{"type":"api-request-blob","message":{"content":[{"type":"tool_use","id":"1","name":"Read","input":{}}]}}"#,
             r#"{"type":"cost-state","totalCostUSD":0.1}"#,
         ] {
-            assert!(matches!(parse_line_record(line, false).unwrap(), LineRecord::Skip), "{line}");
+            assert!(
+                matches!(parse_line_record(line, ParseOptions::main_session()).unwrap(), LineRecord::Skip),
+                "{line}"
+            );
         }
     }
 

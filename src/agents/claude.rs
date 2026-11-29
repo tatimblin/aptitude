@@ -9,7 +9,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::parser::{
-    merge_by_timestamp, parse_jsonl_file, parse_jsonl_file_with, AgentRef, ParseOptions, ToolCall,
+    merge_by_timestamp, parse_jsonl_file_with, AgentRef, ParseOptions, ToolCall,
 };
 use super::{Agent, ExecutionConfig, RawExecutionResult, ToolNameMapping};
 
@@ -59,6 +59,10 @@ impl Agent for ClaudeAdapter {
             stdout,
             agent_context: None,
         })
+    }
+
+    fn reports_outcomes(&self) -> bool {
+        true
     }
 
     fn parse_session(&self, result: &RawExecutionResult) -> Result<Vec<ToolCall>> {
@@ -207,6 +211,11 @@ fn wait_for_subagents(dir: &Path, max: Duration) -> Vec<SubagentFile> {
 ///
 /// - The main file is parsed with sidechain lines skipped; each
 ///   `<session>/subagents/agent-<id>.jsonl` is parsed in full.
+/// - When there is no `subagents/` directory (logs written before 2.1.332,
+///   which interleave subagent traffic into the main file), the main file's
+///   `isSidechain: true` lines are kept as subagent calls tagged
+///   `AgentRef { agent_type: "unknown", id: <agentId or "">, depth: 1 }`.
+///   With the directory present they are skipped, to avoid double counting.
 /// - Outcomes are joined within each file.
 /// - Subagent calls are tagged `AgentRef { agent_type, id, depth }` from the
 ///   meta file (`agentType`, default `"unknown"`; `spawnDepth`, default 1).
@@ -217,9 +226,14 @@ pub(crate) fn parse_session_with_subagents(
     session_log: &Path,
     settle: Duration,
 ) -> Result<Vec<ToolCall>> {
-    let main = parse_jsonl_file(session_log)?;
-
-    let mut subagents = wait_for_subagents(&subagents_dir(session_log), settle);
+    let dir = subagents_dir(session_log);
+    let mut subagents = wait_for_subagents(&dir, settle);
+    let main_opts = if dir.is_dir() {
+        ParseOptions::main_session()
+    } else {
+        ParseOptions::legacy_main_session()
+    };
+    let main = parse_jsonl_file_with(session_log, main_opts)?;
     subagents.sort_by_key(|f| {
         let depth = f.meta.as_ref().and_then(|m| m.spawn_depth).unwrap_or(1);
         (depth, f.id.clone())
@@ -714,13 +728,35 @@ mod tests {
             SUBAGENT_SETTLE_MAX,
         )
         .unwrap();
-        assert_eq!(calls.len(), 6);
+        // 6 main calls plus the interleaved sidechain call, which (with no
+        // subagents/ dir) is kept as an untyped subagent call.
+        assert_eq!(calls.len(), 7);
+        assert_eq!(calls.iter().filter(|c| c.agent.is_some()).count(), 1);
     }
 
     fn tool_line(id: &str, ts: &str) -> String {
         format!(
             r#"{{"type":"assistant","isSidechain":true,"timestamp":"{ts}","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Read","input":{{}}}}]}}}}"#
         ) + "\n"
+    }
+
+    #[test]
+    fn legacy_sidechain_lines_without_subagents_dir_are_subagent_calls() {
+        let dir = TempDir::new().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let main_line = r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":[{"type":"tool_use","id":"m","name":"Read","input":{}}]}}"#;
+        std::fs::write(&session, format!("{main_line}\n{}", tool_line("side", "2026-01-01T00:00:01.000Z"))).unwrap();
+
+        let calls = parse_session_with_subagents(&session, SUBAGENT_SETTLE_MAX).unwrap();
+        assert_eq!(calls.len(), 2, "sidechain call must not be dropped");
+        assert!(calls[0].agent.is_none());
+        let a = calls[1].agent.as_ref().unwrap();
+        assert_eq!((a.agent_type.as_str(), a.id.as_str(), a.depth), ("unknown", "", 1));
+
+        // With a subagents/ dir, interleaved lines are skipped (no double count).
+        std::fs::create_dir_all(dir.path().join("s").join("subagents")).unwrap();
+        let calls = parse_session_with_subagents(&session, SUBAGENT_SETTLE_MAX).unwrap();
+        assert_eq!(calls.len(), 1);
     }
 
     #[test]

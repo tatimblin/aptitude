@@ -282,6 +282,8 @@ pub struct ExecutionExpectation {
     grader: Option<Arc<dyn Agent>>,
     workdir: Option<PathBuf>,
     change_set: Option<ChangeSet>,
+    /// Name of the executing agent when it does not report outcomes.
+    outcomes_unsupported: Option<String>,
 }
 
 impl std::fmt::Debug for ExecutionExpectation {
@@ -305,6 +307,7 @@ impl ExecutionExpectation {
             grader: None,
             workdir: None,
             change_set: None,
+            outcomes_unsupported: None,
         }
     }
 
@@ -316,6 +319,7 @@ impl ExecutionExpectation {
             grader: None,
             workdir: None,
             change_set: None,
+            outcomes_unsupported: None,
         }
     }
 
@@ -355,6 +359,15 @@ impl ExecutionExpectation {
         self
     }
 
+    /// Declare that the calls came from `agent`, which does not report
+    /// outcomes (see [`Agent::reports_outcomes`]). Tool assertions using an
+    /// outcome filter other than `any` (on the tool or on an ordering
+    /// reference) then fail instead of passing on an empty selection.
+    pub fn outcomes_unsupported_by(mut self, agent: impl Into<String>) -> Self {
+        self.outcomes_unsupported = Some(agent.into());
+        self
+    }
+
     /// Create an assertion for a specific tool.
     ///
     /// # Example
@@ -383,6 +396,7 @@ impl ExecutionExpectation {
             tools.into_iter().map(Into::into).collect(),
         );
         a.workdir = self.workdir.clone();
+        a.outcomes_unsupported = self.outcomes_unsupported.clone();
         a
     }
 
@@ -472,6 +486,7 @@ pub struct ToolAssertion {
     max_count: Option<usize>,
     after_ref: Option<OrderRef>,
     before_ref: Option<OrderRef>,
+    outcomes_unsupported: Option<String>,
 }
 
 impl ToolAssertion {
@@ -494,6 +509,7 @@ impl ToolAssertion {
             max_count: None,
             after_ref: None,
             before_ref: None,
+            outcomes_unsupported: None,
         }
     }
 
@@ -703,7 +719,8 @@ impl ToolAssertion {
     ///
     /// With an ordering constraint, asserts no matching call in that window:
     /// `.after(R)` = no call after the last R; `.before(R)` = no call before
-    /// the first R. If R was never called, this passes vacuously.
+    /// the first R. If R was never called, this FAILS with "reference never
+    /// called" (same as the positive form), rather than passing vacuously.
     ///
     /// # Panics
     ///
@@ -755,6 +772,9 @@ impl ToolAssertion {
 
     /// Non-panicking [`nth_call`](Self::nth_call).
     pub fn try_nth_call(&self, n: usize) -> Result<NthCallAssertion, String> {
+        if let Some(reason) = self.unsupported_outcome_reason() {
+            return Err(reason);
+        }
         let selected = self.selected_calls();
         if n == 0 || n > selected.len() {
             return Err(format!(
@@ -769,6 +789,9 @@ impl ToolAssertion {
 
     /// Non-panicking [`last_call`](Self::last_call).
     pub fn try_last_call(&self) -> Result<NthCallAssertion, String> {
+        if let Some(reason) = self.unsupported_outcome_reason() {
+            return Err(reason);
+        }
         let selected = self.selected_calls();
         match selected.last() {
             Some(call) => Ok(self.nth_assertion((*call).clone(), selected.len())),
@@ -850,7 +873,20 @@ impl ToolAssertion {
         v
     }
 
+    /// The failure reason when an outcome filter is used but the executing
+    /// agent does not report outcomes.
+    fn unsupported_outcome_reason(&self) -> Option<String> {
+        let agent = self.outcomes_unsupported.as_ref()?;
+        let filtered = |o: &[OutcomeFilter]| o.iter().any(|f| *f != OutcomeFilter::Any);
+        let used = filtered(&self.outcomes)
+            || self.orderings().iter().any(|(_, r)| filtered(&r.outcomes));
+        used.then(|| format!("outcome filters are not supported by the {agent} agent"))
+    }
+
     fn evaluate_called(&self, should_be_called: bool) -> AssertionResult {
+        if let Some(reason) = self.unsupported_outcome_reason() {
+            return AssertionResult::fail(self.build_description(should_be_called), reason);
+        }
         let matching = self.filter(true).indices(&self.tool_calls);
         let count = matching.len();
         let label = self.label();
@@ -925,17 +961,21 @@ impl ToolAssertion {
                     self.tool_calls[i].params
                 ));
             }
-        } else if missing_refs.is_empty() {
-            // If a reference was never called the window is empty: vacuous pass.
-            if let Some(&i) = window.first() {
-                failures.push(format!(
-                    "'{}' was called {} (call #{}): {}",
-                    label,
-                    self.ordering_desc(),
-                    i + 1,
-                    self.tool_calls[i].params
-                ));
+        } else if !missing_refs.is_empty() {
+            // A missing reference fails, as in the positive form: "no X after
+            // R" says nothing useful when R never happened, and a vacuous pass
+            // would hide that the expected reference step was skipped.
+            for r in &missing_refs {
+                failures.push(format!("reference never called: '{}'", r));
             }
+        } else if let Some(&i) = window.first() {
+            failures.push(format!(
+                "'{}' was called {} (call #{}): {}",
+                label,
+                self.ordering_desc(),
+                i + 1,
+                self.tool_calls[i].params
+            ));
         }
 
         let description = self.build_description(should_be_called);
@@ -1078,6 +1118,16 @@ impl NthCallAssertion {
     }
 }
 
+/// Truncate `s` to at most `max` characters (not bytes), replacing the tail
+/// with `...` when it is cut. Safe on multi-byte UTF-8.
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max.saturating_sub(3)).collect();
+    format!("{kept}...")
+}
+
 /// Format tool calls for inclusion in assertion error messages.
 pub(crate) fn format_tool_calls(calls: &[ToolCall]) -> String {
     if calls.is_empty() {
@@ -1092,13 +1142,7 @@ pub(crate) fn format_tool_calls(calls: &[ToolCall]) -> String {
             .or_else(|| call.params.get("command"))
             .or_else(|| call.params.get("pattern"))
             .and_then(|v| v.as_str())
-            .map(|s| {
-                if s.len() > 50 {
-                    format!("{}...", &s[..47])
-                } else {
-                    s.to_string()
-                }
-            })
+            .map(|s| truncate_chars(s, 50))
             .unwrap_or_else(|| "...".to_string());
         output.push_str(&format!(
             "    {}. {} {{ {} }}\n",

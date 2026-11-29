@@ -103,9 +103,29 @@ pub fn run_yaml_test(
     workdir: Option<&Path>,
     change_set: Option<&ChangeSet>,
 ) -> Vec<EvaluatedAssertion> {
+    run_yaml_test_for_agent(test, tool_calls, stdout, grader, workdir, change_set, None)
+}
+
+/// [`run_yaml_test`] for calls produced by `executor`. When the executor does
+/// not [report outcomes](Agent::reports_outcomes), every assertion with an
+/// `outcome:` filter other than `any` (including on an ordering reference)
+/// fails with "outcome filters are not supported by the <agent> agent".
+/// `executor: None` assumes outcomes are reported.
+pub fn run_yaml_test_for_agent(
+    test: &Test,
+    tool_calls: &[ToolCall],
+    stdout: &Option<String>,
+    grader: Option<&Arc<dyn Agent>>,
+    workdir: Option<&Path>,
+    change_set: Option<&ChangeSet>,
+    executor: Option<&dyn Agent>,
+) -> Vec<EvaluatedAssertion> {
     let mut results = Vec::new();
 
     let mut base = expect_tools(tool_calls);
+    if let Some(agent) = executor.filter(|a| !a.reports_outcomes()) {
+        base = base.outcomes_unsupported_by(agent.name());
+    }
     if let Some(wd) = workdir {
         base = base.in_workdir(wd);
     }
@@ -691,6 +711,40 @@ mod tests {
     }
 
     #[test]
+    fn yaml_outcome_filters_fail_for_agent_without_outcomes() {
+        let test = yaml_test(concat!(
+            "  - tool: Edit\n    outcome: denied\n    called: false\n",
+            "  - tool: Edit\n    called: false\n    called_after: {tool: Bash, outcome: error}\n",
+            "  - tool: Edit\n    outcome: any\n",
+            "  - tool: Edit\n    outcome: success\n    first_call_params: {file_path: a}\n",
+        ));
+        let calls = vec![make_call("Bash", json!({})), make_call("Edit", json!({"file_path": "a"}))];
+        // MockGrader keeps the default `reports_outcomes() == false`.
+        let agent = MockGrader::passing();
+        assert!(!agent.reports_outcomes());
+        let r = run_yaml_test_for_agent(&test, &calls, &None, None, None, None, Some(agent.as_ref()));
+        let msg = "outcome filters are not supported by the mock agent";
+        assert_eq!(reason(&r[0]), msg, "{r:?}");
+        assert_eq!(reason(&r[1]), msg, "{r:?}");
+        assert!(passes(&r[2]), "{r:?}");
+        assert_eq!(reason(&r[3]), msg, "{r:?}");
+        assert_eq!(reason(&r[4]), msg, "{r:?}");
+        // Without an executor (library default) the filter just selects
+        // nothing, so the negative form passes: the false PASS this guards.
+        let r = run(&test, &calls);
+        assert!(passes(&r[0]), "{r:?}");
+    }
+
+    #[test]
+    fn builtin_agents_declare_outcome_support() {
+        use crate::agents::{AgentHarness, AgentType};
+        let h = AgentHarness::new();
+        assert!(h.get_agent(AgentType::Claude).unwrap().reports_outcomes());
+        #[cfg(feature = "kiro")]
+        assert!(!h.get_agent(AgentType::Kiro).unwrap().reports_outcomes());
+    }
+
+    #[test]
     fn yaml_in_agent() {
         let sub = ToolCall {
             agent: Some(AgentRef { agent_type: "Explore".into(), id: "x".into(), depth: 1 }),
@@ -713,6 +767,9 @@ mod tests {
             "    called_before: Edit\n",
             "  - tool: Read\n",
             "    called_after: Grep\n",
+            "  - tool: Write\n",
+            "    called: false\n",
+            "    called_after: Grep\n",
         ));
         let calls = vec![
             make_call("Read", json!({})),
@@ -726,6 +783,8 @@ mod tests {
         assert!(passes(&r[1]), "{r:?}");
         assert!(passes(&r[2]), "{r:?}");
         assert!(reason(&r[3]).contains("reference never called"), "{r:?}");
+        // Negative form with a missing reference fails too (no vacuous pass).
+        assert!(reason(&r[4]).contains("reference never called"), "{r:?}");
     }
 
     #[test]

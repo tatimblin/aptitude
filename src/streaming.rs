@@ -4,6 +4,11 @@
 //! an `mpsc::channel` as Claude writes them to the session log, enabling
 //! real-time observation during execution.
 //!
+//! The stream is for display only: it tails the main session file, so it has
+//! no outcomes and no subagent calls. After the process exits, get the
+//! authoritative calls from `AgentHarness::collect_tool_calls(.., &raw)` (or
+//! use [`StreamHandle::collect_all`], which does that for you).
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -34,7 +39,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::agents::{
-    build_claude_command, ExecutionConfig, RawExecutionResult, SessionLocator, SESSION_FILE_GRACE,
+    build_claude_command, AgentHarness, AgentType, ExecutionConfig, RawExecutionResult,
+    SessionLocator, SESSION_FILE_GRACE,
 };
 use crate::parser::{parse_line_internal, ToolCall};
 
@@ -68,20 +74,19 @@ impl StreamHandle {
             .map_err(|_| anyhow::anyhow!("Orchestrator thread panicked"))?
     }
 
-    /// Drain all remaining events from the receiver and wait for completion.
+    /// Drain all remaining events, wait for completion, and return the
+    /// authoritative tool calls with the raw result.
     ///
-    /// Returns all tool calls received during streaming along with the raw result.
+    /// The tool calls come from re-parsing the finished session
+    /// (`AgentHarness::collect_tool_calls`): main log plus subagent
+    /// transcripts, with outcomes. The streamed `ToolCall` events are discarded.
     pub fn collect_all(self) -> Result<(Vec<ToolCall>, RawExecutionResult)> {
-        let mut tool_calls = Vec::new();
-        for event in &self.receiver {
-            if let StreamEvent::ToolCall(tc) = event {
-                tool_calls.push(tc);
-            }
-        }
+        for _event in &self.receiver {}
         let result = self
             .join_handle
             .join()
             .map_err(|_| anyhow::anyhow!("Orchestrator thread panicked"))??;
+        let tool_calls = AgentHarness::new().collect_tool_calls(Some(AgentType::Claude), &result)?;
         Ok((tool_calls, result))
     }
 }
@@ -410,6 +415,34 @@ mod tests {
                 .any(|e| matches!(e, StreamEvent::ToolCall(tc) if tc.name == "Bash")),
             "Previous run's tool calls must not appear"
         );
+    }
+
+    #[test]
+    fn test_collect_all_returns_reparsed_calls() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/fixtures/claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl",
+        );
+        let (sender, receiver) = mpsc::channel();
+        // The tail saw something different from the final log.
+        sender
+            .send(StreamEvent::ToolCall(ToolCall::new("TailOnly", serde_json::Value::Null, "")))
+            .unwrap();
+        drop(sender);
+        let join_handle = thread::spawn(move || {
+            Ok(RawExecutionResult {
+                session_log_path: Some(path),
+                stdout: Some("done".into()),
+                agent_context: None,
+            })
+        });
+        let handle = StreamHandle { receiver, join_handle };
+
+        let (calls, raw) = handle.collect_all().unwrap();
+        assert_eq!(raw.stdout.as_deref(), Some("done"));
+        assert!(calls.iter().all(|c| c.name != "TailOnly"));
+        assert_eq!(calls.len(), 7);
+        assert!(calls.iter().any(|c| c.agent.is_some()));
+        assert!(calls.iter().any(|c| c.outcome.is_some()));
     }
 
     #[test]

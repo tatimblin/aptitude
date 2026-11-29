@@ -3,7 +3,7 @@
 //! This module handles YAML deserialization and string-to-Tool enum conversion.
 //! All string parsing logic (case handling, aliases) lives here.
 
-use crate::fluent::Tool;
+use crate::fluent::{Tool, ToolSel};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -13,7 +13,10 @@ use std::path::Path;
 /// Error type for YAML parsing issues.
 #[derive(Debug, thiserror::Error)]
 pub enum YamlError {
-    #[error("Unknown tool: '{0}'. Available tools: {}", available_tools())]
+    #[error(
+        "Unknown tool: '{0}'. Available tools: {}. MCP tools use the form mcp__<server>__<tool>",
+        available_tools()
+    )]
     UnknownTool(String),
 
     #[error("IO error: {0}")]
@@ -179,6 +182,37 @@ pub fn parse_tool_name(s: &str) -> Result<Tool, YamlError> {
     }
 }
 
+/// Parse a tool name string into a [`ToolSel`].
+///
+/// - Known names and aliases (as accepted by [`parse_tool_name`]) become
+///   `ToolSel::Known`.
+/// - Names starting with `mcp__` become `ToolSel::Name`, matched verbatim.
+/// - Anything else is `YamlError::UnknownTool`: a typo under `called: false`
+///   would otherwise pass silently.
+///
+/// # Example
+///
+/// ```rust
+/// use aptitude::yaml::parse_tool_sel;
+/// use aptitude::{Tool, ToolSel};
+///
+/// assert_eq!(parse_tool_sel("read").unwrap(), ToolSel::Known(Tool::Read));
+/// assert_eq!(
+///     parse_tool_sel("mcp__github__create_issue").unwrap(),
+///     ToolSel::Name("mcp__github__create_issue".to_string())
+/// );
+/// assert!(parse_tool_sel("Raed").is_err());
+/// ```
+pub fn parse_tool_sel(s: &str) -> Result<ToolSel, YamlError> {
+    match parse_tool_name(s) {
+        Ok(tool) => Ok(ToolSel::Known(tool)),
+        Err(_) if s.starts_with("mcp__") && s.len() > "mcp__".len() => {
+            Ok(ToolSel::Name(s.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +221,21 @@ mod tests {
     fn test_parse_tool_name_agent() {
         assert_eq!(parse_tool_name("Agent").unwrap(), Tool::Agent);
         assert_eq!(parse_tool_name("agent").unwrap(), Tool::Agent);
+    }
+
+    #[test]
+    fn test_parse_tool_sel() {
+        assert_eq!(parse_tool_sel("Agent").unwrap(), ToolSel::Known(Tool::Agent));
+        assert_eq!(parse_tool_sel("task").unwrap(), ToolSel::Known(Tool::Task));
+        assert_eq!(parse_tool_sel("read_file").unwrap(), ToolSel::Known(Tool::Read));
+        assert_eq!(
+            parse_tool_sel("mcp__x__y").unwrap(),
+            ToolSel::Name("mcp__x__y".to_string())
+        );
+        assert!(parse_tool_sel("mcp__").is_err());
+        let err = parse_tool_sel("Raed").unwrap_err().to_string();
+        assert!(err.contains("Raed") && err.contains("Read"), "{err}");
+        assert!(err.contains("mcp__<server>__<tool>"), "{err}");
     }
 
     #[test]

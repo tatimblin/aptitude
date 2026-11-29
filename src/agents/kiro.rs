@@ -105,6 +105,18 @@ fn get_kiro_db_path() -> Result<PathBuf> {
 
 /// Parse tool uses from Kiro's JSON content format.
 /// Extracts tool calls from assistant messages containing ToolUse content.
+///
+/// Names stay native here; `AgentHarness` maps the known ones (see
+/// [`KiroAdapter::new`]) and passes every other name through unchanged.
+///
+/// `outcome` is always `None` for Kiro. This parser reads only
+/// `history[].assistant.ToolUse.tool_uses[].{name,args}`. Kiro (like the
+/// Amazon Q CLI it derives from) appears to record results on the *next*
+/// history entry's user message (`ToolUseResults.tool_use_results[]` with a
+/// `tool_use_id` and a `status` of `Success`/`Error`), and each tool use
+/// carries an `id`. That would support an outcome join, but it has not been
+/// checked against a real Kiro database (none was available), and there is no
+/// denial marker, so nothing is built on it yet.
 pub(crate) fn parse_kiro_tool_uses(content: &str) -> Result<Vec<ToolCall>> {
     let conversation: KiroConversation =
         serde_json::from_str(content).context("Failed to parse Kiro conversation JSON")?;

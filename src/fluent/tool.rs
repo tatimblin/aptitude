@@ -127,9 +127,16 @@ pub enum ToolSel {
 impl ToolSel {
     /// Whether a tool call with the given (canonical) name matches this selector.
     ///
-    /// Currently an exact name comparison.
+    /// An exact name comparison, except that `Task` and `Agent` (the
+    /// subagent tool, renamed in newer Claude Code) each match both names, so
+    /// tests work against logs from either version.
     pub fn matches(&self, call_name: &str) -> bool {
-        self.as_str() == call_name
+        match self {
+            ToolSel::Known(Tool::Task | Tool::Agent) => {
+                call_name == Tool::Task.as_str() || call_name == Tool::Agent.as_str()
+            }
+            _ => self.as_str() == call_name,
+        }
     }
 
     /// The tool name this selector refers to.
@@ -194,6 +201,17 @@ mod tests {
         let mcp = ToolSel::Name("mcp__foo__bar".to_string());
         assert!(mcp.matches("mcp__foo__bar"));
         assert_eq!(mcp.as_str(), "mcp__foo__bar");
+    }
+
+    #[test]
+    fn test_task_and_agent_match_either_name() {
+        for sel in [ToolSel::Known(Tool::Task), ToolSel::Known(Tool::Agent)] {
+            assert!(sel.matches("Task"), "{sel}");
+            assert!(sel.matches("Agent"), "{sel}");
+            assert!(!sel.matches("TaskOutput"), "{sel}");
+        }
+        assert!(!ToolSel::Known(Tool::TaskOutput).matches("Agent"));
+        assert!(!ToolSel::Name("Agent2".into()).matches("Agent"));
     }
 
     #[test]

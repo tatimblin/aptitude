@@ -40,7 +40,7 @@ pub use builder::{
 };
 pub use matchers::params_match;
 pub use stdout::StdoutAssertion;
-pub use tool::Tool;
+pub use tool::{Tool, ToolSel};
 
 #[cfg(test)]
 mod tests;

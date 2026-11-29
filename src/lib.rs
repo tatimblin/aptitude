@@ -64,8 +64,10 @@ pub mod fluent;
 pub mod output;
 pub mod parser;
 pub mod prompt;
+pub mod report;
 pub mod review;
 pub mod streaming;
+pub mod workspace;
 
 #[cfg(feature = "yaml")]
 pub mod yaml;
@@ -74,13 +76,18 @@ pub mod yaml;
 pub use fluent::{
     expect, expect_tools, params_match, ExecutionExpectation, StdoutAssertion, ToolAssertion,
 };
-pub use parser::{parse_jsonl_file as parse_session, ToolCall};
+pub use parser::{parse_jsonl_file as parse_session, AgentRef, ToolCall, ToolOutcome};
 
 // Tool enum
-pub use fluent::Tool;
+pub use fluent::{Tool, ToolSel};
 
 // Agent execution
-pub use agents::{AgentHarness, AgentType, ExecutionConfig, ExecutionOutput, NormalizedResult};
+pub use agents::{
+    AgentHarness, AgentOptions, AgentType, ExecutionConfig, ExecutionOutput, NormalizedResult,
+};
+
+// Test reports
+pub use report::{AssertionReport, ChangeSet, TestReport};
 
 // Prompt builder
 pub use prompt::{prompt, PromptBuilder};

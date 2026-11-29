@@ -1,17 +1,61 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 /// A tool call extracted from Claude Code logs
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolCall {
     pub name: String,
     pub params: Value,
     /// RFC3339 timestamp string from the session log (e.g. "2024-01-19T12:00:00Z").
     pub timestamp: String,
+    /// The agent-assigned tool-use id (e.g. Claude's `tool_use.id`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// How the call resolved, if a matching result was found in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ToolOutcome>,
+    /// The subagent that made this call. `None` means the main agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentRef>,
+}
+
+impl ToolCall {
+    /// Create a tool call with no id, outcome, or agent attribution.
+    pub fn new(name: impl Into<String>, params: Value, timestamp: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            params,
+            timestamp: timestamp.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// How a tool call resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    /// The tool ran and reported success.
+    Success,
+    /// The tool ran and reported an error (e.g. a non-zero Bash exit).
+    Error,
+    /// The tool call was rejected by permissions or the user.
+    Denied,
+}
+
+/// Identifies the subagent that made a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRef {
+    /// The subagent type (e.g. `general-purpose`).
+    pub agent_type: String,
+    /// The subagent's id.
+    pub id: String,
+    /// Spawn depth: 1 for a subagent of the main agent, 2 for its child, and so on.
+    pub depth: u32,
 }
 
 /// Lightweight struct to check entry type before full parse
@@ -104,10 +148,9 @@ fn extract_tool_calls(entry: &LogEntry) -> Option<Vec<ToolCall>> {
     let calls: Vec<ToolCall> = content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::ToolUse { name, input, .. } => Some(ToolCall {
-                name: name.clone(),
-                params: input.clone(),
-                timestamp: timestamp.clone(),
+            ContentBlock::ToolUse { id, name, input } => Some(ToolCall {
+                id: Some(id.clone()),
+                ..ToolCall::new(name.clone(), input.clone(), timestamp.clone())
             }),
             _ => None,
         })
@@ -130,6 +173,21 @@ mod tests {
         let calls = parse_line_internal(json).unwrap().unwrap_or_default();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "Read");
+        assert_eq!(calls[0].id.as_deref(), Some("123"));
+        assert!(calls[0].outcome.is_none());
+        assert!(calls[0].agent.is_none());
+    }
+
+    #[test]
+    fn test_tool_outcome_serde_names() {
+        for (outcome, name) in [
+            (ToolOutcome::Success, "\"success\""),
+            (ToolOutcome::Error, "\"error\""),
+            (ToolOutcome::Denied, "\"denied\""),
+        ] {
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), name);
+            assert_eq!(serde_json::from_str::<ToolOutcome>(name).unwrap(), outcome);
+        }
     }
 
     #[test]

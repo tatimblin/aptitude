@@ -47,6 +47,8 @@ pub enum Tool {
     TaskOutput,
     /// Execute a skill
     Skill,
+    /// Launch a subagent (the newer name for `Task`)
+    Agent,
 }
 
 impl Tool {
@@ -77,6 +79,7 @@ impl Tool {
             Tool::KillShell => "KillShell",
             Tool::TaskOutput => "TaskOutput",
             Tool::Skill => "Skill",
+            Tool::Agent => "Agent",
         }
     }
 
@@ -100,11 +103,51 @@ impl Tool {
             Tool::KillShell,
             Tool::TaskOutput,
             Tool::Skill,
+            Tool::Agent,
         ]
     }
 }
 
 impl std::fmt::Display for Tool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+/// A tool selector: either a known canonical [`Tool`] or a raw tool name
+/// (e.g. an `mcp__*` tool that has no enum variant).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ToolSel {
+    /// A known canonical tool.
+    Known(Tool),
+    /// A raw tool name, matched verbatim.
+    Name(String),
+}
+
+impl ToolSel {
+    /// Whether a tool call with the given (canonical) name matches this selector.
+    ///
+    /// Currently an exact name comparison.
+    pub fn matches(&self, call_name: &str) -> bool {
+        self.as_str() == call_name
+    }
+
+    /// The tool name this selector refers to.
+    pub fn as_str(&self) -> &str {
+        match self {
+            ToolSel::Known(tool) => tool.as_str(),
+            ToolSel::Name(name) => name,
+        }
+    }
+}
+
+impl From<Tool> for ToolSel {
+    fn from(tool: Tool) -> Self {
+        ToolSel::Known(tool)
+    }
+}
+
+impl std::fmt::Display for ToolSel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
     }
@@ -136,6 +179,21 @@ mod tests {
         assert!(all.contains(&Tool::Read));
         assert!(all.contains(&Tool::Write));
         assert!(all.contains(&Tool::Bash));
+    }
+
+    #[test]
+    fn test_tool_agent() {
+        assert_eq!(Tool::Agent.as_str(), "Agent");
+        assert!(Tool::all().contains(&Tool::Agent));
+    }
+
+    #[test]
+    fn test_tool_sel_matches_exact() {
+        assert!(ToolSel::Known(Tool::Read).matches("Read"));
+        assert!(!ToolSel::Known(Tool::Read).matches("Write"));
+        let mcp = ToolSel::Name("mcp__foo__bar".to_string());
+        assert!(mcp.matches("mcp__foo__bar"));
+        assert_eq!(mcp.as_str(), "mcp__foo__bar");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::path::Path;
 /// Error type for YAML parsing issues.
 #[derive(Debug, thiserror::Error)]
 pub enum YamlError {
-    #[error("Unknown tool: '{0}'. Available tools: Read, Write, Edit, Bash, Glob, Grep, Task, WebFetch, WebSearch, NotebookEdit, AskUserQuestion, TodoWrite, Skill")]
+    #[error("Unknown tool: '{0}'. Available tools: {}", available_tools())]
     UnknownTool(String),
 
     #[error("IO error: {0}")]
@@ -21,6 +21,15 @@ pub enum YamlError {
 
     #[error("YAML parse error: {0}")]
     Yaml(#[from] serde_yaml::Error),
+}
+
+/// Comma-separated list of every known tool name, generated from [`Tool::all`].
+pub fn available_tools() -> String {
+    Tool::all()
+        .iter()
+        .map(|t| t.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A test loaded from YAML.
@@ -149,6 +158,7 @@ pub fn parse_tool_name(s: &str) -> Result<Tool, YamlError> {
         "killshell" => Ok(Tool::KillShell),
         "taskoutput" => Ok(Tool::TaskOutput),
         "skill" => Ok(Tool::Skill),
+        "agent" => Ok(Tool::Agent),
 
         // Legacy snake_case aliases (for backward compatibility)
         "read_file" => Ok(Tool::Read),
@@ -172,6 +182,20 @@ pub fn parse_tool_name(s: &str) -> Result<Tool, YamlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_tool_name_agent() {
+        assert_eq!(parse_tool_name("Agent").unwrap(), Tool::Agent);
+        assert_eq!(parse_tool_name("agent").unwrap(), Tool::Agent);
+    }
+
+    #[test]
+    fn test_unknown_tool_error_lists_every_tool() {
+        let msg = YamlError::UnknownTool("Nope".to_string()).to_string();
+        for tool in Tool::all() {
+            assert!(msg.contains(tool.as_str()), "missing {} in: {}", tool, msg);
+        }
+    }
 
     #[test]
     fn test_parse_tool_name_primary() {

@@ -260,8 +260,7 @@ fn drain_stream_events(
             StreamEvent::ToolCall(tc) => {
                 let normalized = ToolCall {
                     name: mapping.to_canonical(&tc.name),
-                    params: tc.params.clone(),
-                    timestamp: tc.timestamp.clone(),
+                    ..tc.clone()
                 };
                 println!("  {}", formatter.format_tool_call(&normalized));
                 tool_calls.push(normalized);
@@ -467,8 +466,7 @@ fn analyze_session(
         .iter()
         .map(|call| ToolCall {
             name: mapping.to_canonical(&call.name),
-            params: call.params.clone(),
-            timestamp: call.timestamp.clone(),
+            ..call.clone()
         })
         .collect();
 

@@ -121,11 +121,7 @@ pub(crate) fn parse_kiro_tool_uses(content: &str) -> Result<Vec<ToolCall>> {
 
         if let Some(KiroAssistantResponse::ToolUse { tool_use }) = entry.assistant {
             for tu in tool_use.tool_uses {
-                tool_calls.push(ToolCall {
-                    name: tu.name,
-                    params: tu.args,
-                    timestamp: timestamp.clone(),
-                });
+                tool_calls.push(ToolCall::new(tu.name, tu.args, timestamp.clone()));
             }
         }
     }

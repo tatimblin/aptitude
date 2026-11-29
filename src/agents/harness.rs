@@ -150,8 +150,7 @@ impl AgentHarness {
             .iter()
             .map(|call| ToolCall {
                 name: mapping.to_canonical(&call.name),
-                params: call.params.clone(),
-                timestamp: call.timestamp.clone(),
+                ..call.clone()
             })
             .collect()
     }

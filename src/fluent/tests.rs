@@ -6,11 +6,7 @@ use crate::parser::ToolCall;
 use serde_json::json;
 
 fn make_call(name: &str, params: serde_json::Value) -> ToolCall {
-    ToolCall {
-        name: name.to_string(),
-        params,
-        timestamp: String::new(),
-    }
+    ToolCall::new(name, params, String::new())
 }
 
 #[test]

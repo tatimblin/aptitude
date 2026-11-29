@@ -53,6 +53,28 @@ pub struct ExecutionConfig {
     pub working_dir: Option<PathBuf>,
     /// Extra arguments to pass to the agent CLI.
     pub extra_args: Vec<String>,
+    /// Agent run options (permissions, tool lists, model).
+    ///
+    /// Not yet translated into agent CLI flags.
+    pub options: AgentOptions,
+}
+
+/// Agent run options resolved from CLI, test file, and config.
+///
+/// Each adapter maps these onto its own CLI flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct AgentOptions {
+    /// Permission mode (e.g. Claude's `--permission-mode`).
+    pub permission_mode: Option<String>,
+    /// Tools the agent may use without prompting.
+    pub allowed_tools: Vec<String>,
+    /// Tools the agent may not use.
+    pub disallowed_tools: Vec<String>,
+    /// Model override.
+    pub model: Option<String>,
+    /// Extra raw arguments for the agent CLI.
+    pub extra_args: Vec<String>,
 }
 
 impl ExecutionConfig {

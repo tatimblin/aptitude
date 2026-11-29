@@ -363,11 +363,7 @@ mod tests {
     use crate::agents::{ExecutionConfig, RawExecutionResult, ToolNameMapping};
 
     fn make_call(name: &str, params: serde_json::Value) -> ToolCall {
-        ToolCall {
-            name: name.to_string(),
-            params,
-            timestamp: String::new(),
-        }
+        ToolCall::new(name, params, String::new())
     }
 
     fn make_assertion(tool: &str) -> Assertion {

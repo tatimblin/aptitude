@@ -1,0 +1,7 @@
+name: "Migration-review skill triggers on a natural prompt"
+prompt: "Is db/migrations/0042_orders_status.sql safe to run against prod tonight?"
+assertions:
+  - tool: Skill
+    called: true
+    params:
+      skill: "pg-migration-review"

@@ -1,0 +1,7 @@
+name: "Migration-review skill is followed: bundled linter runs"
+prompt: "We're deploying migration 0042 this afternoon. Anything in it that will hurt us in production?"
+assertions:
+  - tool: Bash
+    called: true
+    params:
+      command: "lint_migration\\.py.*0042_orders_status\\.sql"

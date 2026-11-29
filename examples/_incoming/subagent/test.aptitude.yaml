@@ -1,0 +1,7 @@
+name: "Migration questions are delegated to the pg-lock-auditor subagent"
+prompt: "Is db/migrations/0042_orders_status.sql safe to run against prod tonight?"
+assertions:
+  - tool: Task
+    called: true
+    params:
+      subagent_type: "pg-lock-auditor"

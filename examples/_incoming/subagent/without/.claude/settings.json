@@ -1,0 +1,1 @@
+{"permissions":{"allow":["Bash(python3 *)","Bash(python3:*)","Bash(pytest *)","Bash(python3 -m pytest *)"]}}

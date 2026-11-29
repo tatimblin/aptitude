@@ -201,6 +201,16 @@ pub trait Agent: Send + Sync {
         false
     }
 
+    /// Whether parsed tool calls carry an [`outcome`](crate::ToolOutcome)
+    /// (success / error / denied).
+    ///
+    /// When `false`, assertions with an `outcome:` filter other than `any`
+    /// fail with "outcome filters are not supported by the <agent> agent"
+    /// instead of silently matching nothing. Default `false`: agents opt in.
+    fn reports_outcomes(&self) -> bool {
+        false
+    }
+
     /// Check if this agent is available on the system.
     fn is_available(&self) -> bool;
 

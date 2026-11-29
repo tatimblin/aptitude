@@ -5,6 +5,26 @@
 //! edits made through Bash too). Read assertions check Read / Grep / Glob /
 //! NotebookRead calls only. Content assertions read the final file from the
 //! workdir.
+//!
+//! # Read assertions are deliberately asymmetric
+//!
+//! A Grep or Glob over a directory *may* have looked at any file under it.
+//! Each form resolves that uncertainty in the direction that avoids a false
+//! PASS:
+//!
+//! - `file_not_read` (negative) is conservative: a Grep over a directory, or
+//!   with no `path` (it searches the workdir), counts as touching every file
+//!   under it, narrowed only by its `glob` param when that is a plain glob.
+//!   A Glob counts as touching every file its pattern matches on disk.
+//!   So `Grep{pattern: "SECRET"}` fails `file_not_read: ".env"`.
+//! - `file_read` (positive) is strict: only an explicit file path counts
+//!   (Read / NotebookRead, a Grep whose `path` is not a directory, a Glob
+//!   whose pattern has no wildcards), plus the files a directory Grep's
+//!   `glob` param narrows it to. So `Grep{pattern: "zzz", path: <workdir>}`
+//!   does not satisfy `file_read: STYLE.md`, and neither does
+//!   `Glob{pattern: "*.md"}`.
+//!
+//! Paths are lexically normalized (`.` / `..`) before matching.
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +48,20 @@ const READ_TOOLS: &[(&str, &str)] = &[
     ("Glob", "path"),
 ];
 
-/// Upper bound on files listed when a Grep `path` is a directory.
+/// Which side of the read-assertion asymmetry to evaluate (see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    /// `file_read`: count only what was certainly read.
+    Strict,
+    /// `file_not_read`: count anything that may have been read.
+    Conservative,
+}
+
+/// Candidate meaning "may have touched any file": a path-less Grep with no
+/// known workdir. Matches every glob in the conservative form.
+const ANY_FILE: &str = "<any file in the unknown workdir>";
+
+/// Upper bound on files listed when a Grep or Glob covers a directory.
 const MAX_WALK: usize = 20_000;
 
 /// What a [`FileAssertion`] checks.
@@ -153,7 +186,11 @@ impl FileAssertion {
                     Ok(p) => p,
                     Err(e) => return Some(e),
                 };
-                let hit = self.first_read_matching(&pattern);
+                let mode = match &self.check {
+                    FileCheck::Read(_) => ReadMode::Strict,
+                    _ => ReadMode::Conservative,
+                };
+                let hit = self.first_read_matching(&pattern, mode);
                 match (&self.check, hit) {
                     (FileCheck::Read(_), None) => Some(format!(
                         "no Read/Grep/Glob/NotebookRead call touched a path matching '{glob}'"
@@ -192,7 +229,7 @@ impl FileAssertion {
     }
 
     /// The first read-tool call (in scope) touching a path matching `pattern`.
-    fn first_read_matching(&self, pattern: &glob::Pattern) -> Option<(usize, String)> {
+    fn first_read_matching(&self, pattern: &glob::Pattern, mode: ReadMode) -> Option<(usize, String)> {
         let forms = self
             .workdir
             .as_deref()
@@ -206,8 +243,11 @@ impl FileAssertion {
                 continue;
             };
             let value = call.params.get(key).and_then(|v| v.as_str());
-            for candidate in self.read_candidates(&call.name, value, &call.params, &forms) {
-                if glob_matches(pattern, &candidate)
+            for candidate in self.read_candidates(&call.name, value, &call.params, &forms, mode) {
+                let normalized = paths::normalize_lexical(&candidate);
+                if candidate == ANY_FILE
+                    || glob_matches(pattern, &candidate)
+                    || glob_matches(pattern, &normalized)
                     || paths::relativize_with(&candidate, &forms)
                         .is_some_and(|rel| glob_matches(pattern, &rel))
                 {
@@ -218,75 +258,191 @@ impl FileAssertion {
         None
     }
 
-    /// Path strings a read-tool call touched.
+    /// Path strings a read-tool call touched (see the module docs for the
+    /// strict / conservative split).
     ///
-    /// - Read / NotebookRead: the file path.
-    /// - Grep: its `path`; when that is a directory inside the workdir, every
-    ///   file under it. A Grep without `path` is not counted.
-    /// - Glob: its `path`, and its `pattern` joined onto `path` (or the
-    ///   workdir), so `secrets/*` counts as touching `secrets/**`.
+    /// - Read / NotebookRead: the file path (both modes).
+    /// - Grep with a `path` that is not a directory: that path (both modes).
+    /// - Grep over a directory (its `path`, or the workdir when `path` is
+    ///   absent): conservative = every file under it, filtered by `glob`
+    ///   when that is a plain positive glob; strict = only the files a
+    ///   `glob` param narrows it to (none without one).
+    /// - Glob: conservative = its `path`, its `pattern` joined onto `path`
+    ///   (or the workdir), and every file under that base matching the
+    ///   pattern; strict = only a wildcard-free pattern, as an explicit path.
     fn read_candidates(
         &self,
         tool: &str,
         value: Option<&str>,
         params: &serde_json::Value,
         forms: &[String],
+        mode: ReadMode,
     ) -> Vec<String> {
-        let mut out: Vec<String> = value.map(|v| vec![v.to_string()]).unwrap_or_default();
+        let conservative = mode == ReadMode::Conservative;
+        let wd = self.workdir.as_deref();
         match tool {
             "Grep" => {
-                if let (Some(v), Some(wd)) = (value, &self.workdir) {
-                    out.extend(walk_dir_files(v, wd, forms));
-                }
+                let dir = match value {
+                    None => wd.map(Path::to_path_buf),
+                    Some(v) => wd.and_then(|w| dir_in_workdir(v, w, forms)),
+                };
+                let (Some(dir), Some(wd)) = (dir, wd) else {
+                    // An explicit file (or a path we cannot resolve): count
+                    // the path as given. A path-less Grep without a workdir
+                    // cannot be resolved; conservatively it touched anything.
+                    return match value {
+                        Some(v) => vec![v.to_string()],
+                        None if conservative => vec![ANY_FILE.to_string()],
+                        None => Vec::new(),
+                    };
+                };
+                let glob_param = params.get("glob").and_then(|g| g.as_str());
+                let filter = match (glob_param.and_then(GrepGlob::parse), mode) {
+                    (Some(g), _) => Some(g),
+                    // No usable narrowing: conservative counts every file,
+                    // strict counts none.
+                    (None, ReadMode::Conservative) => None,
+                    (None, ReadMode::Strict) => return Vec::new(),
+                };
+                let mut out: Vec<String> = if conservative {
+                    value.map(|v| vec![v.to_string()]).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                out.extend(
+                    walk_files(&dir, wd)
+                        .into_iter()
+                        .filter(|(_, rel_dir)| filter.as_ref().is_none_or(|f| f.matches(rel_dir)))
+                        .map(|(rel_wd, _)| rel_wd),
+                );
+                out
             }
             "Glob" => {
-                if let Some(pat) = params.get("pattern").and_then(|p| p.as_str()) {
+                let pat = params.get("pattern").and_then(|p| p.as_str());
+                let base = value.or(wd.and_then(|w| w.to_str()));
+                let joined = pat.map(|pat| {
                     if Path::new(pat).is_absolute() {
-                        out.push(pat.to_string());
+                        pat.to_string()
                     } else {
-                        match value.or(self.workdir.as_deref().and_then(|w| w.to_str())) {
-                            Some(base) => {
-                                out.push(format!("{}/{}", base.trim_end_matches('/'), pat))
-                            }
-                            None => out.push(pat.to_string()),
+                        match base {
+                            Some(b) => format!("{}/{}", b.trim_end_matches('/'), pat),
+                            None => pat.to_string(),
                         }
                     }
+                });
+                if !conservative {
+                    return joined.filter(|j| !has_glob_meta(j)).into_iter().collect();
                 }
+                let mut out: Vec<String> = value.map(|v| vec![v.to_string()]).unwrap_or_default();
+                out.extend(joined.clone());
+                // Expand the pattern against the files on disk.
+                let (Some(pat), Some(wd)) = (pat, wd) else {
+                    return out;
+                };
+                let target = if Path::new(pat).is_absolute() {
+                    paths::relativize_with(pat, forms).map(|r| (wd.to_path_buf(), r))
+                } else {
+                    let dir = match value {
+                        None => Some(wd.to_path_buf()),
+                        Some(v) => dir_in_workdir(v, wd, forms),
+                    };
+                    dir.map(|d| (d, pat.to_string()))
+                };
+                if let Some((dir, rel_pat)) = target {
+                    let g = GrepGlob::parse(&rel_pat);
+                    out.extend(
+                        walk_files(&dir, wd)
+                            .into_iter()
+                            // Unparseable pattern: assume it may match anything.
+                            .filter(|(_, rel_dir)| g.as_ref().is_none_or(|g| g.matches_path(rel_dir)))
+                            .map(|(rel_wd, _)| rel_wd),
+                    );
+                }
+                out
             }
-            _ => {}
+            _ => value.map(|v| vec![v.to_string()]).unwrap_or_default(),
         }
-        out
     }
 }
 
-/// If `value` names a directory inside the workdir, the workdir-relative
-/// paths of the files under it.
-fn walk_dir_files(value: &str, workdir: &Path, forms: &[String]) -> Vec<String> {
+/// If `value` names an existing directory inside the workdir, its path.
+fn dir_in_workdir(value: &str, workdir: &Path, forms: &[String]) -> Option<PathBuf> {
     let rel = if Path::new(value).is_absolute() {
-        match paths::relativize_with(value, forms) {
-            Some(r) => r,
-            None => return Vec::new(),
-        }
+        paths::relativize_with(value, forms)?
     } else {
-        value.trim_start_matches("./").to_string()
+        paths::normalize_lexical(value)
     };
-    let dir = if rel == "." { workdir.to_path_buf() } else { workdir.join(&rel) };
-    if !dir.is_dir() {
-        return Vec::new();
+    if rel == ".." || rel.starts_with("../") {
+        return None;
     }
-    walkdir::WalkDir::new(&dir)
+    let dir = if rel == "." { workdir.to_path_buf() } else { workdir.join(&rel) };
+    dir.is_dir().then_some(dir)
+}
+
+/// Files under `dir` (which lies inside `workdir`), as
+/// `(workdir-relative, dir-relative)` path pairs. `.git` is skipped.
+fn walk_files(dir: &Path, workdir: &Path) -> Vec<(String, String)> {
+    walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_entry(|e| e.file_name() != ".git")
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .take(MAX_WALK)
         .filter_map(|e| {
-            e.path()
-                .strip_prefix(workdir)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
+            let rel_wd = e.path().strip_prefix(workdir).ok()?;
+            let rel_dir = e.path().strip_prefix(dir).ok()?;
+            Some((
+                rel_wd.to_string_lossy().into_owned(),
+                rel_dir.to_string_lossy().into_owned(),
+            ))
         })
         .collect()
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', '{'])
+}
+
+/// A Grep `glob` param (ripgrep semantics, roughly): without a `/` it
+/// matches a file's basename at any depth, with one it matches the path
+/// relative to the searched directory. Braces are expanded.
+struct GrepGlob {
+    patterns: Vec<glob::Pattern>,
+    basename_only: bool,
+}
+
+impl GrepGlob {
+    /// `None` when the glob cannot be used to narrow: empty, a negation
+    /// (`!x`), or a pattern that does not compile.
+    fn parse(glob: &str) -> Option<Self> {
+        if glob.is_empty() || glob.starts_with('!') {
+            return None;
+        }
+        let patterns = crate::discovery::expand_braces(glob)
+            .iter()
+            .map(|g| glob::Pattern::new(g.trim_start_matches("./")))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        Some(Self {
+            patterns,
+            basename_only: !glob.contains('/'),
+        })
+    }
+
+    /// Grep semantics: basename match for slash-free globs.
+    fn matches(&self, rel_dir: &str) -> bool {
+        if self.basename_only {
+            let name = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
+            self.patterns.iter().any(|p| glob_matches(p, name))
+        } else {
+            self.matches_path(rel_dir)
+        }
+    }
+
+    /// Glob-tool semantics: match the dir-relative path.
+    fn matches_path(&self, rel_dir: &str) -> bool {
+        self.patterns.iter().any(|p| glob_matches(p, rel_dir))
+    }
 }
 
 fn compile_glob(glob: &str) -> Result<glob::Pattern, String> {

@@ -15,7 +15,7 @@ use crate::parser::ToolCall;
 use crate::report::{AssertionReport, TestReport};
 use crate::streaming::StreamEvent;
 use crate::workspace::{self, PrepareOptions, Workspace};
-use crate::yaml::{run_yaml_test, EvaluatedAssertion, GitMode, Test, TestOptions, TestResult};
+use crate::yaml::{run_yaml_test_for_agent, EvaluatedAssertion, GitMode, Test, TestOptions, TestResult};
 
 /// Warning added when the agent's workdir contains the test file.
 pub const TEST_FILE_IN_WORKDIR_WARNING: &str =
@@ -137,11 +137,7 @@ pub fn execute_test_with_options(
             Some(workspace::prepare(
                 fx,
                 &transforms,
-                &PrepareOptions {
-                    test_pattern: Some(opts.config.test_pattern.clone()),
-                    git_init: test_opts.git == Some(GitMode::Init),
-                    keep: opts.keep_workdir,
-                },
+                &prepare_options(&test_path_abs, test_opts, &test_dir, opts),
             )?)
         }
         None => {
@@ -194,14 +190,17 @@ pub fn execute_test_with_options(
         session_log_path: run.session_log_path.as_deref(),
     });
 
+    // The executing agent doubles as the grader. Agents that report no
+    // outcomes make `outcome:` filters fail rather than match nothing.
     let grader = harness.get_agent(agent_type);
-    let results = run_yaml_test(
+    let results = run_yaml_test_for_agent(
         test,
         &run.tool_calls,
         &run.stdout,
         grader,
         Some(&workdir),
         change_set.as_ref(),
+        grader.map(|a| a.as_ref()),
     );
 
     let session_id = run
@@ -223,6 +222,26 @@ pub fn execute_test_with_options(
         stdout: run.stdout,
         warnings,
     })
+}
+
+/// Workspace options for a fixture run. The test file itself and every
+/// `context[].without` file are always excluded from the copy, whatever
+/// `test_pattern` is, so the agent can never read the test or the
+/// "without" variant of its steering.
+fn prepare_options(
+    test_path_abs: &Path,
+    test_opts: &TestOptions,
+    test_dir: &Path,
+    opts: &RunOptions,
+) -> PrepareOptions {
+    let mut exclude = vec![test_path_abs.to_path_buf()];
+    exclude.extend(test_opts.without_files(test_dir));
+    PrepareOptions {
+        test_pattern: Some(opts.config.test_pattern.clone()),
+        exclude,
+        git_init: test_opts.git == Some(GitMode::Init),
+        keep: opts.keep_workdir,
+    }
 }
 
 /// Convert runner results into report entries. The id is the assertion's
@@ -355,6 +374,31 @@ mod tests {
         let p = dir.join("t.aptitude.yaml");
         std::fs::write(&p, format!("name: t\nprompt: p\n{extra}assertions: []\n")).unwrap();
         p
+    }
+
+    #[test]
+    fn fixture_copy_excludes_test_file_and_without_files() {
+        // The test file sits inside its own fixture under a name that the
+        // configured test_pattern does not match.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "steer").unwrap();
+        std::fs::write(root.join("CLAUDE.without.md"), "base").unwrap();
+        let path = root.join("check.yaml");
+        std::fs::write(
+            &path,
+            "name: t\nprompt: p\nfixture: .\ncontext: [{path: CLAUDE.md, without: CLAUDE.without.md}]\nassertions: []\n",
+        )
+        .unwrap();
+        let (_, topts) = crate::yaml::load_test_with_options(&path).unwrap();
+        let opts = RunOptions::new();
+        assert!(!crate::discovery::matches_pattern(&path, &opts.config.test_pattern));
+
+        let popts = prepare_options(&path, &topts, &root, &opts);
+        let ws = workspace::prepare(&root, &[], &popts).unwrap();
+        assert!(ws.path().join("CLAUDE.md").is_file());
+        assert!(!ws.path().join("check.yaml").exists(), "test file copied into fixture");
+        assert!(!ws.path().join("CLAUDE.without.md").exists(), "without file copied");
     }
 
     #[test]

@@ -65,8 +65,10 @@ pub fn params_match(expected: &HashMap<String, String>, actual: &serde_json::Val
 /// forms matches the pattern.
 ///
 /// - Every value is tried as-is (so absolute-path regexes keep working).
-/// - For path keys ([`PATH_PARAM_KEYS`]), the workdir-relative form is also
-///   tried when the path is inside `workdir` (with a path-boundary check).
+/// - For path keys ([`PATH_PARAM_KEYS`]), the lexically normalized form
+///   (`.` / `..` resolved, see [`paths::normalize_lexical`]) and the
+///   workdir-relative form of that are also tried, the latter when the path
+///   is inside `workdir` (with a path-boundary check).
 /// - For every string value (e.g. a Bash `command`), the value with each
 ///   `<workdir>/` occurrence removed is also tried.
 ///
@@ -93,6 +95,13 @@ pub fn params_match_in(
 /// The forms of a parameter value to try (see [`params_match_in`]).
 fn value_forms(key: &str, value: &str, workdir_forms: &[String]) -> Vec<String> {
     let mut forms = vec![value.to_string()];
+    if PATH_PARAM_KEYS.contains(&key) {
+        // `src/../secrets/k` must be seen as `secrets/k`.
+        let normalized = paths::normalize_lexical(value);
+        if normalized != value {
+            forms.push(normalized);
+        }
+    }
     if workdir_forms.is_empty() {
         return forms;
     }

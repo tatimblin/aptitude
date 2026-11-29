@@ -50,7 +50,7 @@ pub(crate) fn matches_pattern(path: &Path, pattern: &str) -> bool {
 }
 
 /// Expand brace expressions: "*.{yaml,yml}" -> ["*.yaml", "*.yml"]
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     let Some(start) = pattern.find('{') else {
         return vec![pattern.to_string()];
     };

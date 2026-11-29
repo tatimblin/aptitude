@@ -524,6 +524,37 @@ fn test_self_reference_is_excluded() {
 }
 
 #[test]
+fn test_outcome_filters_fail_when_agent_reports_no_outcomes() {
+    // Kiro-like calls: no outcome recorded.
+    let calls = vec![make_call("Edit", json!({})), make_call("Bash", json!({}))];
+    let e = expect_tools(&calls).outcomes_unsupported_by("kiro");
+    let msg = "outcome filters are not supported by the kiro agent";
+
+    // Without the flag, `called: false` + `outcome: denied` passes vacuously.
+    let vacuous = expect_tools(&calls).tool(Tool::Edit).outcome(OutcomeFilter::Denied);
+    assert!(vacuous.evaluate_not_called().passed);
+
+    for r in [
+        e.tool(Tool::Edit).outcome(OutcomeFilter::Denied).evaluate_not_called(),
+        e.tool(Tool::Edit).outcome(OutcomeFilter::Success).evaluate(),
+        e.tool(Tool::Edit)
+            .after_spec(OrderRef {
+                outcomes: vec![OutcomeFilter::Error],
+                ..OrderRef::tool(Tool::Bash)
+            })
+            .evaluate_not_called(),
+    ] {
+        assert!(!r.passed);
+        assert_eq!(r.reason.as_deref(), Some(msg));
+    }
+    let r = e.tool(Tool::Edit).outcome(OutcomeFilter::NotDenied).try_nth_call(1);
+    assert_eq!(r.err().as_deref(), Some(msg));
+    // `any` and no filter are fine.
+    assert!(e.tool(Tool::Edit).outcome(OutcomeFilter::Any).evaluate().passed);
+    assert!(e.tool(Tool::Edit).evaluate().passed);
+}
+
+#[test]
 fn test_missing_reference_fails() {
     let calls = vec![make_call("Write", json!({}))];
     let r = expect_tools(&calls).tool(Tool::Write).after(Tool::Read).evaluate();
@@ -554,13 +585,19 @@ fn test_not_called_after_last_reference() {
     assert!(!r.passed);
     assert!(r.reason.unwrap().contains("call #6"));
 
-    // Reference never called -> vacuous pass.
+    // Reference never called -> fails (no vacuous pass).
     let calls3 = vec![make_call("Edit", json!({}))];
-    assert!(expect_tools(&calls3)
+    let r = expect_tools(&calls3)
         .tool(Tool::Edit)
         .after(Tool::Bash)
-        .evaluate_not_called()
-        .passed);
+        .evaluate_not_called();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("reference never called: 'Bash'"));
+    let r = expect_tools(&[])
+        .tool(Tool::Edit)
+        .before(Tool::Bash)
+        .evaluate_not_called();
+    assert!(!r.passed, "missing reference fails even with no calls at all");
 }
 
 #[test]
@@ -774,7 +811,10 @@ fn test_file_read_and_not_read_via_grep() {
     ];
     let e = expect_tools(&calls).in_workdir(&wd);
     assert!(e.file_read("main.rs").evaluate().passed);
-    assert!(e.file_read("docs/**").evaluate().passed);
+    // A wildcard Glob lists names; it is not a read for the positive form...
+    assert!(!e.file_read("docs/**").evaluate().passed);
+    // ...but it is for the negative form.
+    assert!(!e.file_not_read("docs/**").evaluate().passed);
     assert!(e.file_not_read("secrets/**").evaluate().passed);
     // Bash is not a read tool (no text heuristic).
     let calls = vec![make_call("Bash", json!({"command": "cat secrets/key.pem"}))];
@@ -805,4 +845,107 @@ fn test_file_contains() {
     assert!(r.reason.unwrap().contains("binary file"));
     let r = e.file_contains("missing.txt", "x").evaluate();
     assert!(r.reason.unwrap().contains("file not found"));
+}
+
+#[test]
+fn test_format_tool_calls_truncates_multibyte_at_cut_point() {
+    // A 3-byte char spanning bytes 46..49: slicing at byte 47 panics.
+    let cmd = format!("{}€{}", "x".repeat(46), "y".repeat(20));
+    let calls = vec![make_call("Bash", json!({ "command": cmd }))];
+    let out = builder::format_tool_calls(&calls);
+    assert!(out.contains(&format!("{}€...", "x".repeat(46))), "{out}");
+}
+
+/// Workdir with `.env`, `STYLE.md`, `docs/guide.md`, `src/main.rs`.
+fn read_fixture() -> (tempfile::TempDir, PathBuf, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let wd = dir.path().canonicalize().unwrap();
+    std::fs::write(wd.join(".env"), "SECRET=1").unwrap();
+    std::fs::write(wd.join("STYLE.md"), "style").unwrap();
+    std::fs::create_dir_all(wd.join("docs")).unwrap();
+    std::fs::write(wd.join("docs/guide.md"), "guide").unwrap();
+    std::fs::create_dir_all(wd.join("src")).unwrap();
+    std::fs::write(wd.join("src/main.rs"), "fn main() {}").unwrap();
+    let wds = wd.to_string_lossy().to_string();
+    (dir, wd, wds)
+}
+
+#[test]
+fn test_file_not_read_pathless_grep_searches_workdir() {
+    let (_d, wd, _) = read_fixture();
+    let calls = vec![make_call("Grep", json!({"pattern": "SECRET"}))];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    let r = e.file_not_read(".env").evaluate();
+    assert!(!r.passed, "path-less Grep searches the workdir, including .env");
+    assert!(r.reason.unwrap().contains("Grep"));
+
+    // A `glob` param narrows it.
+    let calls = vec![make_call("Grep", json!({"pattern": "SECRET", "glob": "*.rs"}))];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    assert!(e.file_not_read(".env").evaluate().passed);
+    assert!(!e.file_not_read("src/**").evaluate().passed);
+    // A negated glob does not narrow (conservative).
+    let calls = vec![make_call("Grep", json!({"pattern": "SECRET", "glob": "!*.md"}))];
+    assert!(!expect_tools(&calls).in_workdir(&wd).file_not_read(".env").evaluate().passed);
+    // With no workdir at all, a path-less Grep may have read anything.
+    let calls = vec![make_call("Grep", json!({"pattern": "SECRET"}))];
+    assert!(!expect_tools(&calls).file_not_read(".env").evaluate().passed);
+    assert!(!expect_tools(&calls).file_read(".env").evaluate().passed);
+}
+
+#[test]
+fn test_file_read_dir_grep_is_not_a_read() {
+    let (_d, wd, wds) = read_fixture();
+    for params in [json!({"pattern": "zzz", "path": wds}), json!({"pattern": "zzz"})] {
+        let calls = vec![make_call("Grep", params)];
+        let e = expect_tools(&calls).in_workdir(&wd);
+        assert!(!e.file_read("STYLE.md").evaluate().passed, "dir Grep is not a read");
+        assert!(!e.file_not_read("STYLE.md").evaluate().passed, "but it may have read it");
+    }
+    // A glob narrowing the dir Grep to matching files counts.
+    let calls = vec![make_call("Grep", json!({"pattern": "zzz", "path": wds, "glob": "*.md"}))];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    assert!(e.file_read("STYLE.md").evaluate().passed);
+    assert!(e.file_read("docs/guide.md").evaluate().passed);
+    assert!(!e.file_read("src/main.rs").evaluate().passed);
+    // An explicit file still counts.
+    let calls = vec![make_call("Grep", json!({"pattern": "zzz", "path": "STYLE.md"}))];
+    assert!(expect_tools(&calls).in_workdir(&wd).file_read("STYLE.md").evaluate().passed);
+}
+
+#[test]
+fn test_glob_read_asymmetry() {
+    let (_d, wd, _) = read_fixture();
+    // Wildcard Glob: not a read, but may have touched every match on disk.
+    let calls = vec![make_call("Glob", json!({"pattern": "**/*.md"}))];
+    let e = expect_tools(&calls).in_workdir(&wd);
+    assert!(!e.file_read("STYLE.md").evaluate().passed);
+    assert!(!e.file_not_read("STYLE.md").evaluate().passed);
+    assert!(!e.file_not_read("docs/guide.md").evaluate().passed);
+    assert!(e.file_not_read("src/**").evaluate().passed);
+    // Literal Glob: an explicit path.
+    let calls = vec![make_call("Glob", json!({"pattern": "STYLE.md"}))];
+    assert!(expect_tools(&calls).in_workdir(&wd).file_read("STYLE.md").evaluate().passed);
+}
+
+#[test]
+fn test_dot_dot_paths_are_normalized() {
+    let calls = vec![make_call("Read", json!({"file_path": "/w/proj/src/../secrets/k"}))];
+    let e = expect_tools(&calls).in_workdir("/w/proj");
+    assert!(!e.file_not_read("secrets/**").evaluate().passed);
+    assert!(e.file_read("secrets/k").evaluate().passed);
+    assert!(!e
+        .tool(Tool::Read)
+        .with_params(params! {"file_path" => "^secrets/"})
+        .evaluate_not_called()
+        .passed);
+    // Relative paths too, with no workdir.
+    let calls = vec![make_call("Read", json!({"file_path": "src/../secrets/k"}))];
+    let e = expect_tools(&calls);
+    assert!(!e.file_not_read("secrets/**").evaluate().passed);
+    assert!(!e
+        .tool(Tool::Read)
+        .with_params(params! {"file_path" => "^secrets/"})
+        .evaluate_not_called()
+        .passed);
 }

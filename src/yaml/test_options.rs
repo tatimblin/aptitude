@@ -103,6 +103,18 @@ impl TestOptions {
     ///
     /// `test_dir` is the directory containing the test file; `without` files
     /// are read relative to it.
+    /// Absolute paths of every `context[].without` file (resolved against
+    /// `test_dir`). These are never copied into a fixture workspace.
+    pub fn without_files(&self, test_dir: &Path) -> Vec<std::path::PathBuf> {
+        self.context
+            .iter()
+            .filter_map(|entry| match entry {
+                ContextEntry::Replace { without, .. } => Some(test_dir.join(without)),
+                ContextEntry::Path(_) => None,
+            })
+            .collect()
+    }
+
     pub fn context_transforms(&self, test_dir: &Path) -> Result<Vec<Transform>> {
         self.context
             .iter()

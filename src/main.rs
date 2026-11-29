@@ -15,7 +15,7 @@ use aptitude::streaming::{StreamEvent, StreamHandle};
 #[cfg(feature = "yaml")]
 use aptitude::execute::{assertion_reports, execute_test_with_options, RunEvent, RunOptions};
 #[cfg(feature = "yaml")]
-use aptitude::yaml::{load_test, load_test_with_options, run_yaml_test};
+use aptitude::yaml::{load_test, load_test_with_options, run_yaml_test_for_agent};
 
 #[derive(Parser)]
 #[command(name = "aptitude")]
@@ -593,11 +593,7 @@ fn analyze_session(
             .or_else(|| call.params.get("command"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let time = if call.timestamp.len() >= 19 {
-            &call.timestamp[11..19]
-        } else {
-            "??:??:??"
-        };
+        let time = call.timestamp.get(11..19).unwrap_or("??:??:??");
         println!(
             "[{}] {}: {}",
             time,
@@ -614,7 +610,16 @@ fn analyze_session(
     // analyze mode; the workdir comes from the session's `cwd`).
     let workdir = session_cwd(session_path);
     let grading_agent = harness.get_agent(agent_type);
-    let results = run_yaml_test(&test, &tool_calls, &None, grading_agent, workdir.as_deref(), None);
+    // Outcome filters fail for a resolved agent that reports no outcomes.
+    let results = run_yaml_test_for_agent(
+        &test,
+        &tool_calls,
+        &None,
+        grading_agent,
+        workdir.as_deref(),
+        None,
+        grading_agent.map(|a| a.as_ref()),
+    );
     let all_passed = print_results(&assertion_reports(results));
 
     if !all_passed {

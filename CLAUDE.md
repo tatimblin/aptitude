@@ -31,7 +31,7 @@ cargo build --no-default-features --features yaml   # yaml only, no Kiro
 
 ## CLI Usage
 
-The `aptitude` binary has four subcommands:
+The `aptitude` binary has these subcommands:
 
 ```bash
 # Run a test (executes an agent with the prompt and asserts on results)
@@ -52,6 +52,13 @@ cargo run -- log "<prompt>" [-w <workdir>] [--agent <name>] [--model <model>]
 
 # A/B a test: N runs as-is, N runs with --without-context, print pass counts
 scripts/ab.sh <test.yaml> [N]
+
+# Steering lint (docs/design/steering-lint.md)
+cargo run -- model [path] [--files] [--json]
+cargo run -- lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R] [--hook]
+cargo run -- hook install|uninstall [--user]
+cargo run -- prune <file:line | item-id> [--runs N] [--model M] [--apply] [--json]
+cargo run -- trigger <skill> [--all] [--generate | --from-logs] [--runs N] [--with-siblings]
 ```
 
 Agent resolution order for `run`: `--agent` flag > test file `agent:` field > default (`claude`).
@@ -70,7 +77,7 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches the four subcommands, builds `RunOptions`
+- **main.rs** — CLI entry point (`clap`). Dispatches the subcommands (steering ones to `cli/`), builds `RunOptions`
   from flags, renders `TestReport`s (text or `--json`), and sets exit codes. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
@@ -107,6 +114,22 @@ assertions are written against canonical names regardless of which agent produce
 - **review.rs** — LLM-powered stdout grading protocol: builds the grading prompt, parses the
   JSON `{score, reasoning}` response, and evaluates against a threshold. CLI invocation is
   delegated to a grader agent passed in by the caller.
+
+### Steering lint (`src/steering/`, `src/lint/`, `src/experiment/`, `src/trigger/`, `src/cli/`)
+
+- **steering/** — the steering model: discovers sources (CLAUDE.md, rules, skills, settings),
+  parses markdown into items with stable IDs (`<path>#<heading-slugs>/<fnv8>[.n]`), extracts
+  and resolves refs conservatively (Missing only when clearly missing), assigns load modes.
+- **lint/** — `diagnostic.rs` (Diagnostic, Edit, Rule trait), `engine.rs` (preset/extends/rules
+  resolution with origins), YAML and script rules, inline ignores, text/JSON/SARIF output;
+  `rules/` holds the built-ins (facts on by default; opinions in `aptitude:suggested`).
+- **experiment/** — `coverage` (tests' `context:` → sources), `edit` (typed edits → transforms),
+  `prune` (sensitivity check, variant runs, cached per-test verdicts).
+- **trigger/** — skill trigger rates: prompts file, `--generate`, `--from-logs` mining, runs.
+- **cli/** — one module per steering subcommand; `lint_hook.rs` is the PostToolUse hook
+  (pre-edit baseline from `originalFile`, never runs script rules, exits 0 on any error).
+
+Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.
 
 ### Agent abstraction (`src/agents/`)
 

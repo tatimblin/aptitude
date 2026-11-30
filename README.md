@@ -127,6 +127,30 @@ aptitude log "<prompt>" [-w DIR] [--model M]   # just print the tool calls
 aptitude agents                                # which agents are installed
 ```
 
+### Steering lint
+
+Check the steering itself: CLAUDE.md files, `.claude/rules`, skills and their files.
+
+```bash
+aptitude model [path] [--files] [--json]       # what steering exists, when it loads, what it costs
+aptitude lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R]
+aptitude hook install                          # lint steering as the agent edits it
+aptitude prune <file:line | item-id> [--runs N] [--apply]   # does removing it change behavior?
+aptitude trigger <skill> [--generate | --from-logs] [--runs N] [--with-siblings]
+```
+
+- `lint` runs fact rules by default (stale paths and scripts, duplicates, orphaned skill
+  files, skill frontmatter, repo paths inside skills, token budgets, test coverage). Opinions
+  (filler, prose bans, placement, length) are opt-in via `extends: [aptitude:suggested]`.
+  Your own rules are a few lines of YAML in `.aptitude.yaml` or a script.
+- `hook install` adds a PostToolUse hook: when the agent edits steering, it is told about
+  new problems in that file right away, and usually fixes them.
+- `prune` removes one item, runs the tests that cover it with and without it, and reports
+  what changed. It never claims more than it measured.
+- `trigger` measures how often a skill fires for prompts that should and shouldn't use it.
+
+See `docs/design/steering-lint.md` for the design.
+
 `run` exits 1 if any assertion fails, so it drops straight into CI.
 `--json` prints a machine-readable report per test. Defaults for every test
 (e.g. `permission_mode`) can go in `.aptitude.yaml` under `defaults:`.

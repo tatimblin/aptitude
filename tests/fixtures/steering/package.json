@@ -1,0 +1,7 @@
+{
+  "name": "fixture",
+  "scripts": {
+    "lint": "eslint .",
+    "build": "tsc"
+  }
+}

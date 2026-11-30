@@ -1,6 +1,8 @@
 //! `aptitude lint`: static and cost rules over the steering model.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::lint::{engine, output, LintConfig, LintResult};
 
 /// Output format of `aptitude lint`.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,6 +45,117 @@ pub struct LintArgs {
 
 /// Run `aptitude lint`; returns the exit code.
 pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
-    let _ = args;
-    super::not_implemented("lint")
+    if args.hook {
+        // Owned by a later change: read the PostToolUse payload and lint the written file.
+        eprintln!("aptitude lint --hook: not implemented yet");
+        return Ok(2);
+    }
+
+    let cwd = std::env::current_dir()?;
+    let root = lint_root(&args.paths, &cwd);
+    let (cfg, cfg_path) = LintConfig::discover(&root)?;
+    let model = crate::steering::build(&root, &cfg.steering)?;
+    // TODO(wave2): coverage — compute `crate::steering::Coverage` from the repo's aptitude
+    // tests and pass `Some(&coverage)` here.
+    let coverage = None;
+    let mut result = engine::lint(&model, &cfg, cfg_path.as_deref(), coverage, &args.rule)?;
+    result.retain_paths(&relative_paths(&args.paths, &cwd, &root));
+
+    print!("{}", render(&result, effective_format(args))?);
+    Ok(output::exit_code(&result, args.max_warnings))
+}
+
+/// `--json` wins over `--format`.
+pub fn effective_format(args: &LintArgs) -> Format {
+    if args.json {
+        Format::Json
+    } else {
+        args.format
+    }
+}
+
+/// Render `result` in `format`.
+pub fn render(result: &LintResult, format: Format) -> anyhow::Result<String> {
+    Ok(match format {
+        Format::Text => output::render_text(result),
+        Format::Json => output::render_json(result)? + "\n",
+        Format::Sarif => output::render_sarif(result)? + "\n",
+    })
+}
+
+/// The directory to lint: the first directory in `paths` if any, else the nearest
+/// ancestor of `cwd` containing `.git`, else `cwd`. Canonicalized when possible.
+pub fn lint_root(paths: &[PathBuf], cwd: &Path) -> PathBuf {
+    let root = paths
+        .iter()
+        .map(|p| cwd.join(p))
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| repo_root(cwd));
+    root.canonicalize().unwrap_or(root)
+}
+
+/// The nearest ancestor of `start` (inclusive) containing `.git`, else `start`.
+pub fn repo_root(start: &Path) -> PathBuf {
+    start
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(start)
+        .to_path_buf()
+}
+
+/// `paths` (cwd-relative or absolute) as root-relative paths for
+/// [`LintResult::retain_paths`]. The root itself (or an ancestor) means "everything", which
+/// returns an empty list.
+fn relative_paths(paths: &[PathBuf], cwd: &Path, root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in paths {
+        let abs = cwd.join(p);
+        let abs = abs.canonicalize().unwrap_or(abs);
+        if root.starts_with(&abs) {
+            return Vec::new();
+        }
+        out.push(abs.strip_prefix(root).map(Path::to_path_buf).unwrap_or(abs));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub/inner")).unwrap();
+        std::fs::write(repo.join("sub/CLAUDE.md"), "x").unwrap();
+
+        assert_eq!(repo_root(&repo.join("sub/inner")), repo);
+        assert_eq!(lint_root(&[], &repo.join("sub")), repo);
+        assert_eq!(lint_root(&["inner".into()], &repo.join("sub")), repo.join("sub/inner"));
+        assert_eq!(lint_root(&["CLAUDE.md".into()], &repo.join("sub")), repo);
+
+        assert_eq!(
+            relative_paths(&["CLAUDE.md".into()], &repo.join("sub"), &repo),
+            [PathBuf::from("sub/CLAUDE.md")]
+        );
+        assert!(relative_paths(&[".".into()], &repo, &repo).is_empty());
+    }
+
+    #[test]
+    fn json_flag_wins_and_hook_is_stubbed() {
+        let args = LintArgs { json: true, format: Format::Sarif, ..Default::default() };
+        assert_eq!(effective_format(&args), Format::Json);
+        let args = LintArgs { hook: true, ..Default::default() };
+        assert_eq!(run(&args).unwrap(), 2);
+    }
+
+    #[test]
+    fn render_formats() {
+        let r = LintResult::default();
+        assert!(render(&r, Format::Text).unwrap().contains("0 errors"));
+        assert!(render(&r, Format::Json).unwrap().contains("rules_run"));
+        assert!(render(&r, Format::Sarif).unwrap().contains("2.1.0"));
+    }
 }

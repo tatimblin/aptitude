@@ -415,6 +415,7 @@ fn run_options<'a>(ctx: &RunContext) -> RunOptions<'a> {
         keep_workdir: ctx.flags.keep_workdir,
         needs_snapshot: false,
         on_event: None,
+        extra_transforms: Vec::new(),
     }
 }
 

@@ -57,7 +57,7 @@ Contents:
 | `assertions` | yes | List of [assertions](#assertions). |
 | `agent` | no | `claude` (default) or `kiro`. Overridden by `--agent`. |
 | `fixture` | no | Directory, relative to the test file, copied into a fresh temp workdir for each run. |
-| `context` | no | The steering under test: paths inside the fixture that `--without-context` removes or replaces. |
+| `context` | no | The steering under test: paths inside the fixture (or copied in with `from:`) that `--without-context` removes or replaces. |
 | `git` | no | `init`: run `git init` and commit the prepared workspace (needs `fixture`). |
 | `permission_mode` | no | Agent permission mode, e.g. `acceptEdits`, `dontAsk`, `plan`. |
 | `allowed_tools` | no | Tools the agent may use without prompting, e.g. `["Bash(make *)", Edit]`. Read-only Bash commands are allowed anyway (see [run options](#run-options-and-precedence)). |
@@ -105,7 +105,8 @@ For every run, `fixture:`:
    `context[].without` file are never copied either, whatever their names, so
    the agent cannot read the assertions or the without-arm steering. Absolute symlinks, and symlinks that
    escape the fixture, become real copies.
-2. Applies `--without-context` transforms, if requested.
+2. Copies in `context[].from` sources, then applies `--without-context`
+   transforms, if requested.
 3. Runs `git init` plus one commit when `git: init` is set.
 4. Snapshots the workspace before and after the agent runs. This is what
    `file_changed` / `file_unchanged` check.
@@ -128,6 +129,7 @@ prints a warning that the agent can read it.
 |---|---|
 | `CLAUDE.md` (a path, file or directory, relative to the fixture root) | removes it |
 | `{path: CLAUDE.md, without: CLAUDE.without.md}` | replaces `path` with the contents of `without` (relative to the **test file**, so keep it outside `fixture/`) |
+| `{path: .claude/skills/x, from: ../../skills/x}` | removes `path` (the copy of `from`) |
 
 ```yaml
 name: "Context forms"
@@ -144,6 +146,31 @@ assertions:
 Use the `{path, without}` form when the fixture has other `CLAUDE.md` content the
 agent needs either way, so the one rule you are measuring is the **only**
 difference between the two arms.
+
+Use the `{path, from}` form to test the repo's **real** steering instead of a
+copy kept in the fixture, e.g. a skill in a skills repo:
+
+```yaml
+# skills-repo/tests/release/test.aptitude.yaml
+fixture: ./fixture
+context:
+  - { path: .claude/skills/release, from: ../../skills/release }
+  - { path: CLAUDE.md, from: ../../CLAUDE.md }
+```
+
+On **every** run, `from` (a file or a directory, relative to the **test file**)
+is copied into the workspace at `path`, replacing anything the fixture has
+there. The copy follows the fixture rules (no `.git`, no test files, symlinks
+resolved). These copies happen before the `--without-context` removals, which
+then remove `path`. Rules:
+
+- `from` must exist; the test fails to load otherwise.
+- `path` must be relative and stay inside the workspace (no `..`).
+- An entry has either `without` or `from`, not both.
+- `from:` entries need a fixture (an empty `fixture/` directory is fine).
+
+Because `from` points at the repo file itself, steering coverage
+(`aptitude lint`) can tell which tests exercise which repo steering.
 
 The A/B check: a test that discriminates passes as-is and fails with
 `--without-context`. `scripts/ab.sh <test.yaml> [N]` runs both arms N times and

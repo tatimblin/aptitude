@@ -63,6 +63,8 @@ pub mod config;
 pub mod discovery;
 #[cfg(feature = "yaml")]
 pub mod execute;
+#[cfg(feature = "yaml")]
+pub mod experiment;
 pub mod fluent;
 pub mod lint;
 pub mod output;

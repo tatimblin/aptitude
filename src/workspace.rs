@@ -79,6 +79,16 @@ pub enum Transform {
     Remove(PathBuf),
     /// Replace (or create) the file at this path with the given contents.
     Replace(PathBuf, String),
+    /// Copy the file or directory tree at `from` (absolute, outside the
+    /// workspace) to `to` (relative to the workspace root), replacing
+    /// whatever is there. Uses the fixture copy rules: no `.git`, no test
+    /// files, symlinks resolved as for the fixture (with `from` as the root).
+    CopyIn {
+        /// Absolute source path (file or directory).
+        from: PathBuf,
+        /// Workspace-relative destination.
+        to: PathBuf,
+    },
 }
 
 /// Options for [`prepare`].
@@ -127,7 +137,7 @@ pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) 
     };
     copy_fixture(&fixture, workspace.path(), &filter)?;
     for t in transforms {
-        apply_transform(workspace.path(), t)?;
+        apply_transform(workspace.path(), t, &filter)?;
     }
     if opts.git_init {
         git_init(workspace.path())?;
@@ -263,8 +273,35 @@ fn checked_rel(rel: &Path) -> Result<&Path> {
     Ok(rel)
 }
 
-fn apply_transform(root: &Path, transform: &Transform) -> Result<()> {
+/// Remove whatever is at `p` (file, symlink or directory); no-op if absent.
+fn remove_any(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p)?,
+        Ok(_) => fs::remove_file(p)?,
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn apply_transform(root: &Path, transform: &Transform, filter: &CopyFilter) -> Result<()> {
     match transform {
+        Transform::CopyIn { from, to } => {
+            let src = from
+                .canonicalize()
+                .with_context(|| format!("Context source not found: {}", from.display()))?;
+            let dst = root.join(checked_rel(to)?);
+            remove_any(&dst)?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if src.is_dir() {
+                fs::create_dir_all(&dst)?;
+                copy_fixture(&src, &dst, filter)?;
+            } else {
+                fs::copy(&src, &dst)
+                    .with_context(|| format!("Failed to copy {}", src.display()))?;
+            }
+        }
         Transform::Remove(rel) => {
             let p = root.join(checked_rel(rel)?);
             let meta = fs::symlink_metadata(&p)
@@ -553,6 +590,67 @@ mod tests {
         assert_eq!(fs::read_to_string(w.join("new/dir/file.md")).unwrap(), "created");
         // Source untouched.
         assert!(fx.path().join("CLAUDE.md").exists());
+    }
+
+    #[test]
+    fn copy_in_file_and_dir_then_remove_acts_on_copy() {
+        let fx = fixture();
+        let repo = tempfile::tempdir().unwrap();
+        let r = repo.path();
+        fs::create_dir_all(r.join("skills/x/refs")).unwrap();
+        fs::write(r.join("skills/x/SKILL.md"), "real skill").unwrap();
+        fs::write(r.join("skills/x/refs/a.md"), "ref").unwrap();
+        fs::create_dir_all(r.join("skills/x/.git")).unwrap();
+        fs::write(r.join("skills/x/.git/HEAD"), "ref").unwrap();
+        fs::write(r.join("skills/x/t.aptitude.yaml"), "name: t").unwrap();
+        fs::write(r.join("ROOT.md"), "root steer").unwrap();
+
+        let ws = prepare(
+            fx.path(),
+            &[
+                Transform::CopyIn { from: r.join("skills/x"), to: ".claude/skills/x".into() },
+                Transform::CopyIn { from: r.join("ROOT.md"), to: "CLAUDE.md".into() },
+                Transform::CopyIn { from: r.join("ROOT.md"), to: "deep/new/X.md".into() },
+            ],
+            &opts(),
+        )
+        .unwrap();
+        let p = ws.path();
+        assert_eq!(fs::read_to_string(p.join(".claude/skills/x/SKILL.md")).unwrap(), "real skill");
+        assert!(p.join(".claude/skills/x/refs/a.md").is_file());
+        assert!(!p.join(".claude/skills/x/.git").exists());
+        assert!(!p.join(".claude/skills/x/t.aptitude.yaml").exists());
+        assert_eq!(fs::read_to_string(p.join("CLAUDE.md")).unwrap(), "root steer");
+        assert!(p.join("deep/new/X.md").is_file());
+
+        // Copy then remove/replace (the without-context order) acts on the copy.
+        let ws = prepare(
+            fx.path(),
+            &[
+                Transform::CopyIn { from: r.join("skills/x"), to: ".claude/skills/x".into() },
+                Transform::Replace(".claude/skills/x/SKILL.md".into(), "edited".into()),
+                Transform::Remove(".claude/skills/x/refs".into()),
+            ],
+            &opts(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(ws.path().join(".claude/skills/x/SKILL.md")).unwrap(), "edited");
+        assert!(!ws.path().join(".claude/skills/x/refs").exists());
+        // The source is untouched.
+        assert_eq!(fs::read_to_string(r.join("skills/x/SKILL.md")).unwrap(), "real skill");
+
+        assert!(prepare(
+            fx.path(),
+            &[Transform::CopyIn { from: r.join("nope"), to: "x".into() }],
+            &opts()
+        )
+        .is_err());
+        assert!(prepare(
+            fx.path(),
+            &[Transform::CopyIn { from: r.join("ROOT.md"), to: "../x".into() }],
+            &opts()
+        )
+        .is_err());
     }
 
     #[test]

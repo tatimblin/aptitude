@@ -17,6 +17,7 @@ mod orphan_file;
 mod overlong;
 mod prose_deny;
 mod skill_frontmatter;
+mod skill_repo_path;
 mod stale_ref;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub use orphan_file::OrphanFile;
 pub use overlong::Overlong;
 pub use prose_deny::ProseDeny;
 pub use skill_frontmatter::SkillFrontmatter;
+pub use skill_repo_path::SkillRepoPath;
 pub use stale_ref::StaleRef;
 
 /// Preset enabling the fact and threshold rules (on by default).
@@ -44,6 +46,7 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(StaleRef),
         Box::new(OrphanFile),
         Box::new(SkillFrontmatter),
+        Box::new(SkillRepoPath),
         Box::new(CoverageRule),
         Box::new(Duplicate),
         Box::new(Budget),
@@ -179,7 +182,7 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 10);
+        assert_eq!(rules.len(), 11);
         for r in &rules {
             assert!(!r.description().is_empty());
             assert_eq!(r.presets().len(), 1);

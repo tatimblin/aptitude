@@ -203,7 +203,25 @@ fn run_once(
     let log_path = out.session_log_path.context("run produced no session log")?;
     let log = std::fs::read_to_string(&log_path)
         .with_context(|| format!("Failed to read {}", log_path.display()))?;
-    Ok(analyze(&out.result.tool_calls, &log, &skill.name))
+    evidence(&out.result.tool_calls, &log, &skill.name, out.exit_code)
+}
+
+/// A run's evidence, or an error when the agent failed: a non-zero exit code is a normal
+/// stop only with a `max_turns_reached` attachment in the log (FACTS section 1); anything
+/// else is an error (excluded from rates), never "not triggered".
+pub fn evidence(
+    calls: &[crate::parser::ToolCall],
+    log: &str,
+    name: &str,
+    exit_code: Option<i32>,
+) -> anyhow::Result<RunEvidence> {
+    let ev = analyze(calls, log, name);
+    match exit_code {
+        Some(code) if code != 0 && !ev.max_turns_reached => {
+            bail!("agent exited with code {code} without reaching max turns")
+        }
+        _ => Ok(ev),
+    }
 }
 
 /// Copy `skill` (and `siblings`, minus itself) to `<ws>/.claude/skills/<name>/`.
@@ -385,6 +403,42 @@ mod tests {
         assert_eq!(rep.tokens, 50);
         assert!(s.was_listed());
         assert_eq!(s.builtins_listed, vec!["dataviz"]);
+    }
+
+    #[test]
+    fn nonzero_exit_without_max_turns_is_an_error() {
+        let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-2.1.332/skills");
+        let load = |f: &str| {
+            let p = fx.join(f);
+            (crate::parser::parse_jsonl_file(&p).unwrap(), std::fs::read_to_string(&p).unwrap())
+        };
+        let (calls, log) = load("invoke.jsonl");
+        assert!(evidence(&calls, &log, "demo-greeter", Some(0)).unwrap().triggered);
+        assert!(evidence(&calls, &log, "demo-greeter", None).is_ok());
+        let err = evidence(&calls, &log, "demo-greeter", Some(1)).unwrap_err().to_string();
+        assert!(err.contains("exited with code 1"), "{err}");
+        // A crashed run that never got to the skill is an error too, not "not triggered".
+        assert!(evidence(&[], "", "demo-greeter", Some(137)).is_err());
+
+        // Exit 1 with the max-turns attachment is a normal stop.
+        let (calls, log) = load("invoke-max-turns.jsonl");
+        let ev = evidence(&calls, &log, "demo-greeter", Some(1)).unwrap();
+        assert!(ev.max_turns_reached && ev.triggered);
+
+        // In the report, the failed run counts as an error and stays out of the rate.
+        let p = plan(1, 0, 2, 1);
+        let results = vec![
+            RunResult { skill: 0, kind: PromptKind::Should, prompt: 0, outcome: Ok(RunEvidence::default()) },
+            RunResult {
+                skill: 0,
+                kind: PromptKind::Should,
+                prompt: 0,
+                outcome: evidence(&[], "", "k0", Some(1)).map_err(|e| e.to_string()),
+            },
+        ];
+        let rep = build_report(&p, &results, &TriggerRunOptions::default());
+        assert_eq!(rep.skills[0].should, Rate { triggered: 0, runs: 1 });
+        assert_eq!(rep.skills[0].prompts[0].errors, 1);
     }
 
     #[test]

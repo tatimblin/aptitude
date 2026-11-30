@@ -105,8 +105,11 @@ pub fn variant_transforms(
 
 /// Where the repo file `repo_abs` lands in a test's workspace, relative to
 /// the workspace root: through a `context[].from` entry (which takes
-/// precedence, since it overwrites the fixture) or else as part of the
-/// fixture copy. `None` if the file reaches the workspace neither way.
+/// precedence, since it overwrites the fixture), through a fixture `context:`
+/// entry whose `fixture/<path>` resolves to it (a symlink such as
+/// `fixture/CLAUDE.md -> ../../../CLAUDE.md`, or a symlinked directory that
+/// holds it; the same canonicalization coverage uses), or else as part of the
+/// fixture copy. `None` if the file reaches the workspace none of these ways.
 pub fn workspace_path_for(test: &TestOptions, test_dir: &Path, repo_abs: &Path) -> Option<PathBuf> {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let target = canon(repo_abs);
@@ -118,8 +121,21 @@ pub fn workspace_path_for(test: &TestOptions, test_dir: &Path, repo_abs: &Path) 
         }
         _ => None,
     });
-    from_match.or_else(|| {
-        let fixture = canon(&test_dir.join(test.fixture.as_ref()?));
+    let fixture_dir = test.fixture.as_ref().map(|f| test_dir.join(f));
+    let context_match = || {
+        let fixture = fixture_dir.as_ref()?;
+        test.context.iter().find_map(|entry| match entry {
+            ContextEntry::Path(_) | ContextEntry::Replace { .. } => {
+                let path = entry.path();
+                let resolved = fixture.join(path).canonicalize().ok()?;
+                let rel = target.strip_prefix(&resolved).ok()?;
+                Some(if rel.as_os_str().is_empty() { path.to_path_buf() } else { path.join(rel) })
+            }
+            _ => None,
+        })
+    };
+    from_match.or_else(context_match).or_else(|| {
+        let fixture = canon(fixture_dir.as_ref()?);
         let rel = target.strip_prefix(&fixture).ok()?;
         (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf())
     })
@@ -229,5 +245,38 @@ mod tests {
         );
         assert_eq!(workspace_path_for(&opts, &test_dir, &r.join("other.md")), None);
         assert_eq!(workspace_path_for(&TestOptions::default(), &test_dir, &r.join("AGENTS.md")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_path_for_follows_symlinked_context_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().canonicalize().unwrap();
+        std::fs::write(r.join("CLAUDE.md"), "c").unwrap();
+        std::fs::create_dir_all(r.join("skills/x/refs")).unwrap();
+        std::fs::write(r.join("skills/x/SKILL.md"), "s").unwrap();
+        std::fs::write(r.join("skills/x/refs/a.md"), "a").unwrap();
+        std::fs::create_dir_all(r.join("tests/a/fixture/.claude")).unwrap();
+        std::os::unix::fs::symlink("../../../CLAUDE.md", r.join("tests/a/fixture/CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink("../../../../skills", r.join("tests/a/fixture/.claude/skills")).unwrap();
+        let test_dir = r.join("tests/a");
+        let opts = TestOptions::from_yaml("fixture: fixture
+context: [CLAUDE.md, .claude/skills]
+").unwrap();
+
+        assert_eq!(workspace_path_for(&opts, &test_dir, &r.join("CLAUDE.md")), Some(PathBuf::from("CLAUDE.md")));
+        assert_eq!(
+            workspace_path_for(&opts, &test_dir, &r.join("skills/x/SKILL.md")),
+            Some(PathBuf::from(".claude/skills/x/SKILL.md"))
+        );
+        assert_eq!(
+            workspace_path_for(&opts, &test_dir, &r.join("skills/x/refs/a.md")),
+            Some(PathBuf::from(".claude/skills/x/refs/a.md"))
+        );
+        // Without the context entry the symlink is not followed (coverage would not count it).
+        let bare = TestOptions::from_yaml("fixture: fixture
+context: [AGENTS.md]
+").unwrap();
+        assert_eq!(workspace_path_for(&bare, &test_dir, &r.join("CLAUDE.md")), None);
     }
 }

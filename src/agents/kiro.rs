@@ -322,6 +322,7 @@ impl Agent for KiroAdapter {
             session_log_path: None, // Kiro uses SQLite database, not log files
             stdout,
             agent_context,
+            exit_code: output.status.code(),
         })
     }
 

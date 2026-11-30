@@ -58,6 +58,7 @@ impl Agent for ClaudeAdapter {
             session_log_path: Some(session_log_path),
             stdout,
             agent_context: None,
+            exit_code: output.status.code(),
         })
     }
 
@@ -749,6 +750,7 @@ mod tests {
             session_log_path: Some(fixture(SUB_SESSION)),
             stdout: None,
             agent_context: None,
+            exit_code: None,
         };
         let calls = ClaudeAdapter::new().parse_session(&raw).unwrap();
         assert_eq!(calls.len(), 7);

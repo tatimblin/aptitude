@@ -9,15 +9,26 @@
 //! internal error: a lint hook must never break the agent's work. Set `APTITUDE_HOOK_DEBUG=1`
 //! to see internal errors on stderr.
 //!
+//! Script rules (`command:`) never run here: the hook must be fast and free of side effects,
+//! and it lints twice per edit, once inside the mirror below whose entries link into the real
+//! repo. Script rules run in `aptitude lint` / CI only.
+//!
+//! A cheap path check comes first: unless the edited file could be a steering source (named
+//! `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `SKILL.md`, under `.claude/` or `skills/`,
+//! near a `SKILL.md`, or matched by `steering.include`), the hook exits 0 without building the
+//! steering model.
+//!
 //! ## Which findings are "new"
 //!
-//! The same lint runs against the file's content at `HEAD`, and a current finding counts as
-//! new unless the HEAD lint has a finding with the same rule and message (digits stripped, so
-//! line numbers and token counts don't matter). Findings are matched as a multiset, so a second
-//! copy of an existing finding is still new. A file that is untracked, or a repo without git,
-//! has no HEAD version: every finding is new.
+//! The same lint runs against the file's *baseline* content, and a current finding counts as
+//! new unless the baseline lint has a finding with the same rule and message (digits stripped,
+//! so line numbers and token counts don't matter). Findings are matched as a multiset, so a
+//! second copy of an existing finding is still new. The baseline is the pre-edit content from
+//! the payload (`tool_response.originalFile`, present for Edit) when there is one, since that
+//! is the true "before"; else the file's content at `HEAD`. A file with neither (a new
+//! untracked file, or a repo without git) has no baseline: every finding is new.
 //!
-//! The HEAD lint runs in a temporary *mirror* of the repo rather than a git worktree (too
+//! The baseline lint runs in a temporary *mirror* of the repo rather than a git worktree (too
 //! slow) or a copy of the repo (too big): every directory on the path to a steering source is
 //! a real directory, steering sources are copied (the edited one with its HEAD content), and
 //! every other entry, `.git` included, is a symlink to the original. References resolve exactly
@@ -52,6 +63,9 @@ pub struct HookInput {
     /// The session's working directory.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// The tool's response; only `originalFile` (pre-edit content) is read.
+    #[serde(default)]
+    pub tool_response: serde_json::Value,
 }
 
 /// `tool_input` of a file-writing tool.
@@ -66,6 +80,11 @@ impl HookInput {
     /// Parse a hook payload.
     pub fn parse(json: &str) -> anyhow::Result<HookInput> {
         Ok(serde_json::from_str(json)?)
+    }
+
+    /// The file's content before the tool ran (`tool_response.originalFile`), if given.
+    pub fn original_file(&self) -> Option<&str> {
+        self.tool_response.get("originalFile").and_then(serde_json::Value::as_str)
     }
 }
 
@@ -115,6 +134,7 @@ pub fn run_with(payload: &str, build: BuildFn, debug: bool) -> i32 {
 /// findings, `None` if there is nothing to say.
 pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>> {
     let input = HookInput::parse(payload)?;
+    let original = input.original_file().map(|s| s.as_bytes().to_vec());
     let Some(file) = input.tool_input.file_path else {
         return Ok(None);
     };
@@ -132,23 +152,62 @@ pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>>
     let Ok(rel) = file.strip_prefix(&root).map(Path::to_path_buf) else {
         return Ok(None);
     };
-    let diags = new_findings(&root, &rel, build)?;
+    let (cfg, cfg_path) = LintConfig::discover(&root)?;
+    if !maybe_steering(&root, &rel, &cfg.steering.include) {
+        return Ok(None);
+    }
+    let diags = new_findings(&root, &rel, original.as_deref(), &cfg, cfg_path.as_deref(), build)?;
     Ok((!diags.is_empty()).then(|| render(&rel, &diags)))
 }
 
-/// Warning/error findings in `rel` (repo-relative) that its HEAD version doesn't have.
-/// Empty if `rel` is not a steering source.
-pub fn new_findings(root: &Path, rel: &Path, build: BuildFn) -> anyhow::Result<Vec<Diagnostic>> {
-    let (cfg, cfg_path) = LintConfig::discover(root)?;
+/// Cheap pre-check (no model build): could `rel` (repo-relative) be a steering source?
+/// True for the built-in steering file names, anything under `.claude/` or `skills/`, files in
+/// a directory with a `SKILL.md` up to 3 levels above, and `include` glob matches.
+pub fn maybe_steering(root: &Path, rel: &Path, include: &[String]) -> bool {
+    let name = rel.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    if matches!(name.as_ref(), "CLAUDE.md" | "CLAUDE.local.md" | "AGENTS.md" | "SKILL.md") {
+        return true;
+    }
+    if rel.starts_with(".claude") || rel.starts_with("skills") {
+        return true;
+    }
+    let skill_ancestor = rel
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .filter(|d| !d.as_os_str().is_empty())
+        .any(|d| root.join(d).join("SKILL.md").is_file());
+    if skill_ancestor {
+        return true;
+    }
+    let s: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let s = s.join("/");
+    include
+        .iter()
+        .filter_map(|g| glob::Pattern::new(g.trim_end_matches('/')).ok())
+        .any(|g| g.matches(&s))
+}
+
+/// Warning/error findings in `rel` (repo-relative) that its baseline doesn't have: the
+/// pre-edit content `original` when given, else its HEAD version. Empty if `rel` is not a
+/// steering source.
+pub fn new_findings(
+    root: &Path,
+    rel: &Path,
+    original: Option<&[u8]>,
+    cfg: &LintConfig,
+    cfg_path: Option<&Path>,
+    build: BuildFn,
+) -> anyhow::Result<Vec<Diagnostic>> {
     let model = build(root, &cfg.steering)?;
     if model.source(rel).is_none() {
         return Ok(Vec::new());
     }
-    let current = file_findings(&model, &cfg, cfg_path.as_deref(), rel)?;
+    let current = file_findings(&model, cfg, cfg_path, rel)?;
     if current.is_empty() {
         return Ok(current);
     }
-    let Some(head) = head_content(root, rel) else {
+    let Some(head) = original.map(<[u8]>::to_vec).or_else(|| head_content(root, rel)) else {
         return Ok(current);
     };
 
@@ -156,12 +215,12 @@ pub fn new_findings(root: &Path, rel: &Path, build: BuildFn) -> anyhow::Result<V
     let sources: Vec<PathBuf> = model.sources.iter().map(|s| s.path.clone()).collect();
     mirror(root, tmp.path(), &sources, rel, &head)?;
     let mirror_root = tmp.path().canonicalize()?;
-    let mirror_cfg = cfg_path.as_deref().map(|p| match p.strip_prefix(root) {
+    let mirror_cfg = cfg_path.map(|p| match p.strip_prefix(root) {
         Ok(r) => mirror_root.join(r),
         Err(_) => p.to_path_buf(),
     });
     let head_model = build(&mirror_root, &cfg.steering)?;
-    let before = file_findings(&head_model, &cfg, mirror_cfg.as_deref(), rel)?;
+    let before = file_findings(&head_model, cfg, mirror_cfg.as_deref(), rel)?;
 
     let mut seen: HashMap<(String, String), usize> = HashMap::new();
     for d in &before {
@@ -179,14 +238,14 @@ pub fn new_findings(root: &Path, rel: &Path, build: BuildFn) -> anyhow::Result<V
         .collect())
 }
 
-/// Lint `model` and keep the warning/error findings in `rel`.
+/// Lint `model` (without script rules) and keep the warning/error findings in `rel`.
 fn file_findings(
     model: &SteeringModel,
     cfg: &LintConfig,
     cfg_path: Option<&Path>,
     rel: &Path,
 ) -> anyhow::Result<Vec<Diagnostic>> {
-    let mut result = engine::lint(model, cfg, cfg_path, None, &[])?;
+    let mut result = engine::lint_without_scripts(model, cfg, cfg_path)?;
     result.diagnostics.retain(|d| d.path == rel && d.severity >= Severity::Warning);
     Ok(result.diagnostics)
 }
@@ -507,6 +566,96 @@ mod tests {
         assert_eq!(run_with(&p, &failing, false), 0);
         let panicking = |_: &Path, _: &SteeringConfig| -> anyhow::Result<SteeringModel> { panic!("boom") };
         assert_eq!(run_with(&p, &panicking, false), 0);
+    }
+
+    fn payload_with_original(file: &Path, cwd: &Path, original: &str) -> String {
+        serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": file, "old_string": "a", "new_string": "b" },
+            "tool_response": { "filePath": file, "originalFile": original },
+            "cwd": cwd,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn original_file_is_the_baseline_when_present() {
+        let (_d, root) = repo();
+        write(&root, "CLAUDE.md", "- `scripts/old.sh`\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "claude"]);
+        // An earlier (uncommitted) edit added gone.sh; this edit only touches another line.
+        write(&root, "CLAUDE.md", "- `scripts/old.sh`\n- `scripts/gone.sh`\n- more\n");
+        let p = payload_with_original(&root.join("CLAUDE.md"), &root, "- `scripts/old.sh`\n- `scripts/gone.sh`\n");
+        assert_eq!(evaluate(&p, &mini_build).unwrap(), None);
+        // Without originalFile the HEAD baseline is used, and gone.sh counts as new.
+        let report = evaluate(&payload(&root.join("CLAUDE.md"), &root), &mini_build).unwrap().unwrap();
+        assert!(report.contains("gone.sh") && !report.contains("old.sh"), "{report}");
+
+        // Untracked file (no HEAD): originalFile still suppresses the old findings.
+        write(&root, "db/CLAUDE.md", "- `scripts/old.sh`\n- `scripts/gone.sh`\n");
+        let p = payload_with_original(&root.join("db/CLAUDE.md"), &root, "- `scripts/old.sh`\n");
+        let report = evaluate(&p, &mini_build).unwrap().unwrap();
+        assert!(report.contains("gone.sh") && !report.contains("old.sh"), "{report}");
+        // And with no baseline at all, everything is new.
+        let report = evaluate(&payload(&root.join("db/CLAUDE.md"), &root), &mini_build).unwrap().unwrap();
+        assert!(report.contains("gone.sh") && report.contains("old.sh"), "{report}");
+    }
+
+    #[test]
+    fn script_rules_never_run_in_hook_mode() {
+        let (_d, root) = repo();
+        write(
+            &root,
+            ".aptitude.yaml",
+            "rules:\n  stale-ref: warning\n  writer:\n    command: \"touch src/written-by-script written-by-script\"\n",
+        );
+        write(&root, "CLAUDE.md", "- `scripts/old.sh`\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "claude"]);
+        write(&root, "CLAUDE.md", "- `scripts/old.sh`\n- `scripts/gone.sh`\n");
+        let report = evaluate(&payload(&root.join("CLAUDE.md"), &root), &mini_build).unwrap().unwrap();
+        assert!(report.contains("gone.sh"), "{report}");
+        assert!(!root.join("src/written-by-script").exists());
+        assert!(!root.join("written-by-script").exists());
+
+        // `aptitude lint` does run it (the test would be vacuous otherwise).
+        let (cfg, cfg_path) = LintConfig::discover(&root).unwrap();
+        let model = mini_build(&root, &cfg.steering).unwrap();
+        engine::lint(&model, &cfg, cfg_path.as_deref(), None, &[]).unwrap();
+        assert!(root.join("src/written-by-script").exists());
+    }
+
+    #[test]
+    fn non_steering_edit_skips_the_model_build() {
+        let (_d, root) = repo();
+        write(&root, "src/x.rs", "see `scripts/old.sh`\n");
+        let builds = std::cell::Cell::new(0);
+        let counting = |r: &Path, c: &SteeringConfig| {
+            builds.set(builds.get() + 1);
+            mini_build(r, c)
+        };
+        assert_eq!(evaluate(&payload(&root.join("src/x.rs"), &root), &counting).unwrap(), None);
+        assert_eq!(builds.get(), 0);
+        write(&root, "CLAUDE.md", "- x\n");
+        assert_eq!(evaluate(&payload(&root.join("CLAUDE.md"), &root), &counting).unwrap(), None);
+        assert_eq!(builds.get(), 1);
+    }
+
+    #[test]
+    fn maybe_steering_paths() {
+        let (_d, root) = repo();
+        write(&root, "tools/sk/SKILL.md", "x\n");
+        write(&root, "tools/sk/references/a/b.md", "x\n");
+        let yes = ["CLAUDE.md", "db/CLAUDE.local.md", "AGENTS.md", "x/SKILL.md", ".claude/rules/a.md",
+            ".claude/settings.json", "skills/s/ref.md", "tools/sk/references/a/b.md", "docs/steer/x.md"];
+        for p in yes {
+            assert!(maybe_steering(&root, Path::new(p), &["docs/steer/*.md".into()]), "{p}");
+        }
+        for p in ["src/keep.rs", "README.md", "docs/other.md"] {
+            assert!(!maybe_steering(&root, Path::new(p), &["docs/steer/*.md".into()]), "{p}");
+        }
     }
 
     #[test]

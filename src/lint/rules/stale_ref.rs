@@ -7,7 +7,7 @@ use std::process::Command;
 
 use super::{params, ref_candidates, FACTS};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
-use crate::steering::{RefKind, Resolved};
+use crate::steering::{Qualifier, RefKind, Resolved};
 
 const NAME: &str = "stale-ref";
 
@@ -53,7 +53,7 @@ impl Rule for StaleRef {
             Err(d) => return d,
         };
         let model = ctx.model;
-        let mut seen_cache: HashMap<Vec<PathBuf>, Option<String>> = HashMap::new();
+        let mut seen_cache: HashMap<Vec<PathBuf>, Option<(String, bool)>> = HashMap::new();
         let mut out = Vec::new();
         for item in &model.items {
             let Some(source) = model.source(&item.source) else {
@@ -61,7 +61,10 @@ impl Rule for StaleRef {
             };
             let mut reported = HashSet::new();
             for r in &item.refs {
-                if r.resolved != Resolved::Missing || r.in_fence {
+                // Fenced refs are usually examples, but a fenced command that runs a script
+                // out of the skill's own folder (`"$SKILL_DIR"/scripts/x.py`) is the real thing.
+                let skill_local = matches!(r.qualifier, Some(Qualifier::SkillDir | Qualifier::PluginRoot));
+                if r.resolved != Resolved::Missing || (r.in_fence && !skill_local) {
                     continue;
                 }
                 if !reported.insert((r.kind, r.value.as_str())) {
@@ -75,12 +78,16 @@ impl Rule for StaleRef {
                             .or_insert_with(|| last_seen(ctx.root, &cands))
                             .clone();
                         match last {
-                            Some(sha) => ctx.diag(
+                            Some((sha, deleted)) => ctx.diag(
                                 NAME,
                                 Layer::Fact,
                                 &item.source,
                                 r.line,
-                                format!("`{}` no longer exists (last seen in {sha})", r.value),
+                                if deleted {
+                                    format!("`{}` no longer exists (deleted in {sha})", r.value)
+                                } else {
+                                    format!("`{}` no longer exists (last seen in {sha})", r.value)
+                                },
                             ),
                             None if !p.unresolved => continue,
                             None => {
@@ -126,13 +133,22 @@ impl Rule for StaleRef {
 
 /// Short SHA of the last commit (any branch) that touched any of `paths`, run in `root`.
 /// `None` if no commit did, there are no paths, or `root` is not in a git repo.
-fn last_seen(root: &Path, paths: &[PathBuf]) -> Option<String> {
+/// The last commit that touched any of `paths`, and whether that commit deleted it.
+fn last_seen(root: &Path, paths: &[PathBuf]) -> Option<(String, bool)> {
+    let sha = git_log(root, paths, &[])?;
+    let deleted = git_log(root, paths, &["--diff-filter=D"]).is_some_and(|d| d == sha);
+    Some((sha, deleted))
+}
+
+fn git_log(root: &Path, paths: &[PathBuf], extra: &[&str]) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
     let out = Command::new("git")
         .arg("--literal-pathspecs")
-        .args(["log", "--all", "--format=%h", "-1", "--"])
+        .args(["log", "--all", "--format=%h", "-1"])
+        .args(extra)
+        .arg("--")
         .args(paths)
         .current_dir(root)
         .output()
@@ -198,7 +214,7 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].severity, Severity::Warning);
         assert!(
-            d[0].message.contains("no longer exists (last seen in "),
+            d[0].message.contains("no longer exists (deleted in "),
             "{}",
             d[0].message
         );
@@ -295,5 +311,32 @@ mod tests {
         let d = run(&StaleRef, &m, "");
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn fenced_skill_dir_script_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        write(root, "skills/s/scripts/run.py", "x");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "add"]);
+        git(root, &["rm", "-q", "skills/s/scripts/run.py"]);
+        git(root, &["commit", "-qm", "rm"]);
+        let mut r = rf(RefKind::Script, "scripts/run.py", 5, Resolved::Missing);
+        r.qualifier = Some(Qualifier::SkillDir);
+        r.in_fence = true;
+        let m = ModelBuilder::new(root)
+            .skill("skills/s")
+            .item_refs(
+                ItemKind::Code,
+                4,
+                "```bash\npython3 \"$SKILL_DIR\"/scripts/run.py go\n```",
+                vec![r],
+            )
+            .build();
+        let d = run(&StaleRef, &m, "");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].message.contains("deleted in "), "{}", d[0].message);
     }
 }

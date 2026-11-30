@@ -46,9 +46,7 @@ pub struct LintArgs {
 /// Run `aptitude lint`; returns the exit code.
 pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
     if args.hook {
-        // Owned by a later change: read the PostToolUse payload and lint the written file.
-        eprintln!("aptitude lint --hook: not implemented yet");
-        return Ok(2);
+        return Ok(super::lint_hook::run());
     }
 
     let cwd = std::env::current_dir()?;
@@ -160,11 +158,9 @@ mod tests {
     }
 
     #[test]
-    fn json_flag_wins_and_hook_is_stubbed() {
+    fn json_flag_wins() {
         let args = LintArgs { json: true, format: Format::Sarif, ..Default::default() };
         assert_eq!(effective_format(&args), Format::Json);
-        let args = LintArgs { hook: true, ..Default::default() };
-        assert_eq!(run(&args).unwrap(), 2);
     }
 
     #[test]

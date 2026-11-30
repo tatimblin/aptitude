@@ -3,7 +3,14 @@
 
 pub mod config;
 pub mod diagnostic;
+pub mod engine;
+pub mod ignore;
+pub mod output;
+pub mod presets;
 pub mod rules;
+pub mod script_rule;
+pub mod yaml_rule;
 
 pub use config::{BudgetConfig, LintConfig, PruneConfig, TriggerConfig};
 pub use diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, RuleConfig, Severity};
+pub use engine::{lint, LintResult, ResolvedRule};

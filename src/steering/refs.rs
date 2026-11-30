@@ -6,8 +6,10 @@
 //! clearly meant to exist in this repo and does not; anything else that cannot be found is
 //! [`Resolved::Unknown`].
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -302,6 +304,9 @@ pub struct Resolver {
     skill_dirs: Vec<PathBuf>,
     make: HashMap<PathBuf, Option<MakeInfo>>,
     npm: HashMap<PathBuf, Option<BTreeSet<String>>>,
+    /// Every file and directory of the repo (same skips as discovery), by final name; built on
+    /// first use.
+    index: OnceCell<HashMap<String, Vec<String>>>,
 }
 
 fn url_re() -> &'static Regex {
@@ -323,6 +328,11 @@ fn is_url(s: &str) -> bool {
     url_re().is_match(s)
 }
 
+/// True if `w` is a common CLI or interpreter name (`git`, `npm`, `python`, ...).
+pub fn is_known_cli(w: &str) -> bool {
+    KNOWN_CLIS.contains(&w) || INTERPRETERS.contains(&w)
+}
+
 /// Placeholder or pattern text that can never be resolved.
 pub fn is_placeholder(s: &str) -> bool {
     s.contains(['<', '>', '{', '}', '*', '?', '[', ']', '…', '$'])
@@ -339,6 +349,14 @@ fn ext(s: &str) -> Option<&str> {
         return None;
     }
     Some(ext)
+}
+
+/// A path whose file stem is a stock placeholder (`./x.js`, `src/foo.ts`, `example.md`).
+fn is_placeholder_name(s: &str) -> bool {
+    let name = final_segment(s);
+    let stem = name.split('.').next().unwrap_or(name);
+    (stem.len() == 1 && stem.chars().all(|c| c.is_ascii_alphabetic()))
+        || matches!(stem, "foo" | "bar" | "baz" | "example" | "sample")
 }
 
 fn has_known_ext(s: &str) -> bool {
@@ -518,7 +536,56 @@ impl Resolver {
             skill_dirs,
             make: HashMap::new(),
             npm: HashMap::new(),
+            index: OnceCell::new(),
         }
+    }
+
+    /// Repo files and directories by final name (`/`-separated repo-relative paths).
+    fn index(&self) -> &HashMap<String, Vec<String>> {
+        self.index.get_or_init(|| {
+            let root = &self.root;
+            let mut out: HashMap<String, Vec<String>> = HashMap::new();
+            let walker = walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
+                if e.depth() == 0 || !e.file_type().is_dir() {
+                    return true;
+                }
+                let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+                !super::load::skip_dir(rel, &e.file_name().to_string_lossy())
+            });
+            for e in walker.filter_map(Result::ok).filter(|e| e.depth() > 0) {
+                let Ok(rel) = e.path().strip_prefix(root) else {
+                    continue;
+                };
+                out.entry(e.file_name().to_string_lossy().to_string())
+                    .or_default()
+                    .push(super::load::rel_str(rel));
+            }
+            out
+        })
+    }
+
+    /// True if `rel` (written without `./` or `../`) names an existing path below some other
+    /// directory of the repo: `defaults/main.yml` for `roles/web/defaults/main.yml`. Such a
+    /// ref is relative to a folder the surrounding prose names, not missing.
+    fn exists_elsewhere(&self, rel: &str) -> bool {
+        let rel = rel.trim_end_matches('/');
+        if rel.starts_with("./") || rel.starts_with("../") || !rel.contains('/') {
+            return false;
+        }
+        let suffix = format!("/{rel}");
+        self.index()
+            .get(final_segment(rel))
+            .is_some_and(|ps| ps.iter().any(|p| p.ends_with(&suffix)))
+    }
+
+    /// True if git ignores `rel` (build output, runtime state); false outside git.
+    fn git_ignored(&self, rel: &str) -> bool {
+        Command::new("git")
+            .args(["check-ignore", "-q", "--"])
+            .arg(rel)
+            .current_dir(&self.root)
+            .output()
+            .is_ok_and(|o| o.status.success())
     }
 
     fn exists(&self, rel: &Path) -> bool {
@@ -833,10 +900,14 @@ impl Resolver {
                 .any(|b| join_rel(b, first).is_some_and(|p| self.root.join(&p).is_dir()));
         let filelike =
             has_known_ext(rel) || rel.ends_with('/') || KNOWN_NAMES.contains(&final_segment(rel));
-        if partial || (!in_skill && filelike) {
-            Resolved::Missing
-        } else {
+        if !(partial || (!in_skill && filelike))
+            || is_placeholder_name(rel)
+            || self.exists_elsewhere(rel)
+            || self.git_ignored(rel)
+        {
             Resolved::Unknown
+        } else {
+            Resolved::Missing
         }
     }
 
@@ -909,6 +980,22 @@ impl Resolver {
                             Resolved::Unknown,
                         )),
                     }
+                } else if let Some(a) = bun_file_arg(first, args) {
+                    // `bun run src/cli.ts` / `bun src/cli.ts` runs a file, not a script.
+                    out.push(Self::mk(
+                        RefKind::Command,
+                        first,
+                        line,
+                        in_fence,
+                        None,
+                        Resolved::Unknown,
+                    ));
+                    if let Some(r) =
+                        self.path_ref(&args[a], Some(RefKind::Script), line, in_fence, src, false)
+                    {
+                        out.push(r);
+                    }
+                    used = Some(k + 1 + a);
                 } else if matches!(first, "npm" | "pnpm" | "yarn" | "bun") {
                     out.push(self.npm_ref(first, args, line, in_fence, src));
                 } else if is_command_name(first) {
@@ -1075,6 +1162,18 @@ impl Resolver {
             })
             .clone()
     }
+}
+
+/// Index into `args` of the file `bun` runs (`bun [run] <file>`), if the argument is a file
+/// path rather than a package.json script name.
+fn bun_file_arg(pm: &str, args: &[String]) -> Option<usize> {
+    if pm != "bun" {
+        return None;
+    }
+    let skip = usize::from(args.first().is_some_and(|a| a == "run"));
+    let a = skip + args[skip..].iter().position(|a| !a.starts_with('-'))?;
+    let t = args[a].as_str();
+    (is_pathlike(t) && (t.contains('/') || has_script_ext(t))).then_some(a)
 }
 
 /// Targets defined in a Makefile.

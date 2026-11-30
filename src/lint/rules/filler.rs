@@ -9,7 +9,8 @@ use crate::steering::{ItemKind, SourceKind};
 const NAME: &str = "filler";
 
 /// Items containing one of `phrases` (case-insensitive). Offers removal only for short items
-/// (≤ 12 words), where the phrase is most of the item. One finding per item.
+/// (≤ 12 words), where the phrase is most of the item. One finding per item. Headings, code
+/// and frontmatter are not checked.
 pub struct Filler;
 
 /// Parameters of [`Filler`].
@@ -66,7 +67,12 @@ impl Rule for Filler {
             .collect();
         let mut out = Vec::new();
         for item in &ctx.model.items {
-            if matches!(item.kind, ItemKind::Code | ItemKind::Frontmatter) {
+            // A heading ("## Testing Best Practices") names a section; it steers nothing either
+            // way and costs a few tokens.
+            if matches!(
+                item.kind,
+                ItemKind::Code | ItemKind::Frontmatter | ItemKind::Heading
+            ) {
                 continue;
             }
             if ctx
@@ -131,6 +137,7 @@ mod tests {
             )
             .item(ItemKind::Bullet, 8, "- Run `cargo test` before committing")
             .item(ItemKind::Code, 9, "```\n# best practices\n```")
+            .item(ItemKind::Heading, 12, "## Testing Best Practices")
             .build();
         let d = run(&Filler, &m, "");
         assert_eq!(d.len(), 2);

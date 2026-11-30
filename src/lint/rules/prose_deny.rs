@@ -5,12 +5,17 @@ use serde_json::Value;
 
 use super::{line_at, read, SUGGESTED};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
-use crate::steering::{ItemKind, SourceKind};
+use crate::steering::refs::is_known_cli;
+use crate::steering::{Item, ItemKind, RefKind, SourceKind};
 
 const NAME: &str = "prose-deny";
 
 /// Items saying "never/don't/do not run|use|call|execute `X`" where no `permissions.deny`
 /// entry of any settings source mentions `X`. Suggests a `Bash(X:*)` deny rule instead.
+///
+/// After "use" or "call", `X` must name a command: its first word is a known CLI or a command
+/// or script ref the parser found in the item. "Don't use `express`" or "never call `useAtom`"
+/// is about code, which no permission rule can enforce.
 /// Settings are read from the source's parsed frontmatter (the settings JSON), else from disk.
 pub struct ProseDeny;
 
@@ -33,7 +38,7 @@ impl Rule for ProseDeny {
 
     fn check(&self, ctx: &Ctx) -> Vec<Diagnostic> {
         let re = Regex::new(
-            r"(?i)\b(?:never|don't|don’t|do not)\s+(?:run|use|call|execute)\s+`([^`\n]+)`",
+            r"(?i)\b(?:never|don't|don’t|do not)\s+(run|use|call|execute)\s+`([^`\n]+)`",
         )
         .unwrap();
         let deny = deny_entries(ctx);
@@ -49,8 +54,12 @@ impl Rule for ProseDeny {
                 continue;
             }
             for cap in re.captures_iter(&item.text) {
-                let cmd = cap[1].trim();
+                let cmd = cap[2].trim();
                 if cmd.is_empty() || deny.iter().any(|d| d.contains(cmd)) {
+                    continue;
+                }
+                let verb = cap[1].to_ascii_lowercase();
+                if (verb == "use" || verb == "call") && !names_command(item, cmd) {
                     continue;
                 }
                 let at = cap.get(0).map_or(0, |m| m.start());
@@ -71,6 +80,16 @@ impl Rule for ProseDeny {
         }
         out
     }
+}
+
+/// True if `cmd`'s first word is a known CLI or a command/script the item's refs name.
+fn names_command(item: &Item, cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    is_known_cli(first)
+        || item
+            .refs
+            .iter()
+            .any(|r| matches!(r.kind, RefKind::Command | RefKind::Script) && r.value == first)
 }
 
 /// Every `permissions.deny` string of every settings source.
@@ -97,6 +116,7 @@ fn deny_entries(ctx: &Ctx) -> Vec<String> {
 mod tests {
     use super::super::testutil::*;
     use super::*;
+    use crate::steering::Resolved;
     use serde_json::json;
 
     fn model(root: &std::path::Path, deny: &[&str]) -> crate::steering::SteeringModel {
@@ -109,7 +129,18 @@ mod tests {
             )
             .item(ItemKind::Paragraph, 5, "Do not use `git push --force`.")
             .item(ItemKind::Paragraph, 7, "Never forget to run `make check`.")
+            .item(
+                ItemKind::Bullet,
+                8,
+                "- `Bun.serve()` has routes. Don't use `express`; never call `useAtom` here.",
+            )
             .item(ItemKind::Code, 9, "```\n# never run `rm -rf /`\n```")
+            .item_refs(
+                ItemKind::Paragraph,
+                11,
+                "Never use `./deploy.sh` directly.",
+                vec![rf(RefKind::Script, "./deploy.sh", 11, Resolved::Exists)],
+            )
             .source(".claude/settings.json", SourceKind::Settings)
             .frontmatter(json!({"permissions": {"deny": deny}}))
             .build()
@@ -125,6 +156,7 @@ mod tests {
             vec![
                 (4, "`npm install` could be a permission deny rule"),
                 (5, "`git push --force` could be a permission deny rule"),
+                (11, "`./deploy.sh` could be a permission deny rule"),
             ]
         );
         assert_eq!(
@@ -140,7 +172,7 @@ mod tests {
     fn existing_deny_rule_suppresses() {
         let dir = tempfile::tempdir().unwrap();
         let d = run(&ProseDeny, &model(dir.path(), &["Bash(npm install:*)"]), "");
-        assert_eq!(d.len(), 1);
+        assert_eq!(d.len(), 2);
         assert!(d[0].message.contains("git push --force"));
     }
 }

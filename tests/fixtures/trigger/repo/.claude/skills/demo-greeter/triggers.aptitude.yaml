@@ -1,0 +1,6 @@
+# Drafted by aptitude trigger --generate; edit freely — you own these prompts.
+should:
+  - Give me a formal greeting for Ada
+  - Greet Grace Hopper formally
+should_not:
+  - Translate "hello" into French

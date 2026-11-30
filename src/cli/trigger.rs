@@ -1,5 +1,12 @@
 //! `aptitude trigger`: measure how reliably a skill triggers on should / shouldn't prompts.
 
+use std::path::Path;
+
+use anyhow::bail;
+
+use crate::lint::config::LintConfig;
+use crate::trigger::{self, TriggerPlan, TriggerRunOptions, TriggerSkill};
+
 /// Arguments of `aptitude trigger`.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct TriggerArgs {
@@ -35,8 +42,91 @@ pub struct TriggerArgs {
     pub model: Option<String>,
 }
 
-/// Run `aptitude trigger`; returns the exit code.
+/// Run `aptitude trigger`; returns the exit code (1 if any skill misses a threshold).
 pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
-    let _ = args;
-    super::not_implemented("trigger")
+    let root = std::env::current_dir()?;
+    let (cfg, _) = LintConfig::discover(&root)?;
+    let all = trigger::find_skills(&root)?;
+
+    let selected: Vec<TriggerSkill> = match (&args.skill, args.all) {
+        (Some(_), true) => bail!("pass either a skill name or --all, not both"),
+        (Some(name), false) => vec![resolve_skill(name, &all, &root)?],
+        (None, true) if all.is_empty() => bail!(
+            "no skills found under {} (looked in skills/*/SKILL.md and .claude/skills/*/SKILL.md)",
+            root.display()
+        ),
+        (None, true) => all.clone(),
+        (None, false) => bail!("name a skill to test, or pass --all"),
+    };
+
+    if args.generate {
+        return generate(&selected, args);
+    }
+
+    let runs = args.runs.unwrap_or(cfg.trigger.runs);
+    if runs == 0 {
+        bail!("--runs must be at least 1");
+    }
+    let max_runs = args.max_runs.unwrap_or(cfg.trigger.max_runs);
+    let mut skills = Vec::new();
+    for s in selected {
+        let p = trigger::load_prompts(&s)?;
+        skills.push((s, p));
+    }
+    let plan = TriggerPlan { skills, runs };
+    eprintln!("{}", plan.describe());
+    plan.check_budget(max_runs)?;
+
+    let opts = TriggerRunOptions {
+        max_turns: cfg.trigger.max_turns,
+        model: args.model.clone(),
+        siblings: if args.with_siblings { all } else { Vec::new() },
+        parallel: 0,
+    };
+    let progress = |done: usize, total: usize| {
+        eprint!("\r  {done}/{total} runs done");
+        if done == total {
+            eprintln!();
+        }
+    };
+    let report = trigger::execute(&plan, &opts, &progress)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", trigger::render_text(&report));
+    }
+    Ok(if trigger::to_diagnostics(&report).is_empty() { 0 } else { 1 })
+}
+
+/// A skill by name, or by path to a directory holding a `SKILL.md`.
+fn resolve_skill(arg: &str, all: &[TriggerSkill], root: &Path) -> anyhow::Result<TriggerSkill> {
+    if let Some(s) = all.iter().find(|s| s.name == arg) {
+        return Ok(s.clone());
+    }
+    let dir = Path::new(arg);
+    if dir.join("SKILL.md").is_file() {
+        return trigger::load_skill(dir, root);
+    }
+    let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+    bail!(
+        "no skill named `{arg}` (found: {})",
+        if names.is_empty() { "none".to_string() } else { names.join(", ") }
+    )
+}
+
+/// `--generate`: draft a prompts file per skill; never overwrite one.
+fn generate(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> {
+    for s in skills {
+        let path = trigger::prompts_path(&s.dir);
+        if args.all && path.exists() {
+            eprintln!("skip {}: {} already exists", s.name, path.display());
+            continue;
+        }
+        eprintln!("Drafting prompts for {}…", s.name);
+        let written = trigger::generate(s, args.model.as_deref())?;
+        println!("wrote {}", written.display());
+    }
+    eprintln!("Review the prompts, then run `aptitude trigger <skill>`.");
+    Ok(0)
 }

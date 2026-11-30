@@ -73,6 +73,7 @@ pub mod report;
 pub mod review;
 pub mod steering;
 pub mod streaming;
+pub mod trigger;
 pub mod workspace;
 
 #[cfg(feature = "yaml")]

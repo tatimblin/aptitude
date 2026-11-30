@@ -199,13 +199,39 @@ pub fn resolve(
         .entries
         .into_values()
         .filter_map(|e| {
-            e.severity.map(|severity| ResolvedRule {
-                rule: e.rule,
-                config: RuleConfig { severity, params: e.params, origin: e.origin },
+            e.severity.map(|severity| {
+                let params = if e.rule.name() == "budget" {
+                    with_budget_block(e.params, &cfg.budget)
+                } else {
+                    e.params
+                };
+                ResolvedRule { rule: e.rule, config: RuleConfig { severity, params, origin: e.origin } }
             })
         })
         .collect();
     (resolved, r.diags)
+}
+
+/// Mirror the top-level `budget:` block into the `budget` rule's params. Keys set under
+/// `rules: budget:` win over the block.
+fn with_budget_block(params: Value, budget: &crate::lint::config::BudgetConfig) -> Value {
+    let mut map = match params {
+        Value::Mapping(m) => m,
+        _ => serde_yaml::Mapping::new(),
+    };
+    let block = [
+        ("always_loaded", budget.always_loaded),
+        ("per_file", budget.per_file),
+        ("skill_body", budget.skill_body),
+        ("skill_listing", budget.skill_listing),
+    ];
+    for (key, limit) in block {
+        let k = Value::String(key.to_string());
+        if let (Some(n), false) = (limit, map.contains_key(&k)) {
+            map.insert(k, Value::Number(n.into()));
+        }
+    }
+    if map.is_empty() { Value::Null } else { Value::Mapping(map) }
 }
 
 /// The `params` of a `rules:` map value (the map minus `severity`); `Null` if none.

@@ -23,7 +23,9 @@ pub fn discover_tests(dir: &Path, config: &Config) -> Result<Vec<PathBuf>> {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_file() && matches_pattern(path, &config.test_pattern) {
+        // The config file `.aptitude.yaml` matches the default `*.aptitude.yaml` pattern.
+        let is_config = path.file_name().is_some_and(|n| n == ".aptitude.yaml");
+        if path.is_file() && !is_config && matches_pattern(path, &config.test_pattern) {
             tests.push(path.to_path_buf());
         }
     }
@@ -94,6 +96,16 @@ mod tests {
         assert!(!matches_pattern(Path::new("/foo/test.json"), "*.{yaml,yml}"));
         assert!(matches_pattern(Path::new("/foo/my.test.yaml"), "*.test.yaml"));
         assert!(!matches_pattern(Path::new("/foo/test.yaml"), "*.test.yaml"));
+    }
+
+    #[test]
+    fn config_file_is_not_a_test() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".aptitude.yaml"), "extends: [aptitude:facts]\n").unwrap();
+        std::fs::write(dir.path().join("a.aptitude.yaml"), "name: a\n").unwrap();
+        let config = Config { test_pattern: "*.aptitude.yaml".into(), ..Config::default() };
+        let tests = discover_tests(dir.path(), &config).unwrap();
+        assert_eq!(tests, vec![dir.path().join("a.aptitude.yaml")]);
     }
 
     #[test]

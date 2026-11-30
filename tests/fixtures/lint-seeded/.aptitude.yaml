@@ -1,0 +1,2 @@
+extends: [aptitude:facts]
+budget: { always_loaded: 50 }

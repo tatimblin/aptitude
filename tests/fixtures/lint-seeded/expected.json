@@ -1,0 +1,13 @@
+{
+  "status": "draft",
+  "note": "Written before the real parser (steering::build) was merged; line numbers assume one item per bullet/paragraph and refs on the line they appear. Only aptitude:facts rules (the default). Coverage findings assume lint computes coverage (no tests here cover anything). The fenced `path/to/your/file.ts` and `$SKILL_DIR/scripts/run.sh` are traps that must NOT be reported.",
+  "findings": [
+    { "rule": "stale-ref", "path": "CLAUDE.md", "line": 8, "severity": "info" },
+    { "rule": "duplicate", "path": "CLAUDE.md", "line": 20, "severity": "warning" },
+    { "rule": "budget", "path": "CLAUDE.md", "line": 0, "severity": "warning" },
+    { "rule": "coverage", "path": "CLAUDE.md", "line": 1, "severity": "info" },
+    { "rule": "coverage", "path": "skills/seeded-skill/SKILL.md", "line": 1, "severity": "info" },
+    { "rule": "skill-frontmatter", "path": "skills/seeded-skill/SKILL.md", "line": 2, "severity": "error" },
+    { "rule": "orphan-file", "path": "skills/seeded-skill/references/orphan.md", "line": 0, "severity": "info" }
+  ]
+}

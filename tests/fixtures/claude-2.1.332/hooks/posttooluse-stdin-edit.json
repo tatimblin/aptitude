@@ -1,0 +1,40 @@
+{
+  "session_id": "00dffb14-6537-43e6-9946-ce433ab30c72",
+  "transcript_path": "/Users/USER/.claude/projects/-private-tmp-aptv0-hook2/00dffb14-6537-43e6-9946-ce433ab30c72.jsonl",
+  "cwd": "/private/tmp/aptv0/hook2",
+  "prompt_id": "3a08f9cd-e676-4e0c-831f-6f59f44103be",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/private/tmp/aptv0/hook2/notes.md",
+    "old_string": "hello",
+    "new_string": "goodbye",
+    "replace_all": false
+  },
+  "tool_response": {
+    "filePath": "/private/tmp/aptv0/hook2/notes.md",
+    "oldString": "hello",
+    "newString": "goodbye",
+    "originalFile": "hello\n",
+    "structuredPatch": [
+      {
+        "oldStart": 1,
+        "oldLines": 1,
+        "newStart": 1,
+        "newLines": 1,
+        "lines": [
+          "-hello",
+          "+goodbye"
+        ]
+      }
+    ],
+    "userModified": false,
+    "replaceAll": false
+  },
+  "tool_use_id": "toolu_01Pg1hrgZ8qvxs2o47zAq1hG",
+  "duration_ms": 5
+}

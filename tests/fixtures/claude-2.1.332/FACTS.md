@@ -1,0 +1,82 @@
+# Claude Code 2.1.332: verified behaviors (live, 2026-11-30)
+
+All facts below come from real `claude -p` runs (`claude --version` = `2.1.332 (Claude Code)`,
+`--model haiku`), 11 invocations in total. The fixture lines are real log lines, trimmed:
+strings over 400 chars are truncated, thinking signatures and account ids are redacted, the
+original scratch directory is rewritten to `/private/tmp/aptv0/`, and `$HOME` is rewritten to `/Users/USER`.
+
+General log facts:
+- The session dir is `~/.claude/projects/<realpath(cwd) with every non-alphanumeric char -> '-'>/`.
+  The cwd is **canonicalized** first: a run started from `/tmp/x` logs to `-private-tmp-x`, and
+  `$TMPDIR` (`/var/folders/...`) logs to `-private-var-folders-...`. The `cwd` field and all absolute paths use the canonical `/private/...` form.
+- Many line types besides `user`/`assistant`/`attachment` appear (`api-request*`, `cost-state`,
+  `tools-used`, `session-owner`, ...). A parser must skip unknown `type`s.
+
+## 1. Skills (`skills/`)
+
+`claude -p "Give me a formal greeting for Ada" --setting-sources project --max-turns 3 --disallowedTools Bash Edit Write --model haiku`
+- The project skill is discovered and invoked in `--print` mode. The assistant `tool_use` is
+  `{"name":"Skill","input":{"skill":"demo-greeter","args":"Ada"}}`. The skill name is bare
+  for project and user skills, and `plugin:skill` for plugin skills.
+- tool_result: `"content":"Launching skill: demo-greeter"`, `toolUseResult:{"success":true,"commandName":"demo-greeter"}`.
+- The SKILL.md body is then injected as a `type:"user"` line with `isMeta:true` and `sourceToolUseID:<tool_use id>`.
+  Its text is `"Base directory for this skill: <abs dir>\n\n<body without frontmatter>\n\nARGUMENTS: Ada"`.
+  **There is no Read of SKILL.md.** The Skill tool loads it.
+- Later assistant lines carry `"attributionSkill":"demo-greeter"`.
+- Listing: a `type:"attachment"` line with `attachment.type:"skill_listing"`, `names[]`, `skillCount`, `isInitial`, `digests[]`, `content`.
+  - With `--setting-sources project`, 16 skills are listed: `demo-greeter` plus 15 bundled built-ins
+    (`dataviz update-config keybindings-help code-review simplify fewer-permission-prompts claude-approvals loop schedule claude-api workflow-authoring run plugin-authoring init security-review`).
+    **No `~/.claude/skills` user skills and no plugin skills are listed.**
+  - With the default sources, 101 skills are listed: the user skills (bare names), then the project skill, then plugin skills (`plugin:name`), then built-ins.
+- `--max-turns 3`: the run stops normally (`end_turn`, exit 0) after 2 turns.
+  `--max-turns 1` gives exit **1**, stderr `Error: Reached max turns (1)`, and the log
+  attachment `{"type":"max_turns_reached","maxTurns":1,"turnCount":2}` (`invoke-max-turns.jsonl`).
+
+## 2. Instructions (`load/`)
+
+**Caveat:** with cwd under Claude's own temp dir (`/private/tmp/claude-501/...`), CLAUDE.md and
+rules were **not loaded at all**, with or without `--setting-sources` and with the parent's
+`CLAUDE*` env vars unset. Skills and hooks still loaded there. In `/private/tmp/aptv0-*` and
+under `$TMPDIR` the files load normally. I did not determine the cause.
+
+- At startup there is one attachment `{"type":"instructions","files":[{"path":<abs>,"type":"Project","content":<text>}]}`
+  holding the root `CLAUDE.md` and **unscoped** `.claude/rules/always.md` (`instructions-root.jsonl`).
+- Nested `sub/CLAUDE.md` and the `paths:`-scoped rule do **not** load at startup. After a
+  `Read` of `sub/x.txt`, each arrives as its own attachment, placed after the tool_result:
+  `{"type":"nested_memory","path":<abs>,"displayPath":"sub/CLAUDE.md","content":{"path","type":"Project","content","contentDiffersFromDisk"}}`.
+  The scoped rule additionally has `"isRule":true,"globs":["sub"]` (normalized from `sub/**`) and
+  `rawContent`. Its `content` has the frontmatter stripped (`nested-on-read.jsonl`).
+- I did not test a prompt that never touches `sub/` against the nested files, because the
+  root-only run never loaded them.
+
+## 3. PostToolUse hook (`hooks/`)
+
+Project `.claude/settings.json` with matcher `Edit|Write` and a command that saves stdin, prints to stderr, and exits 2.
+`claude -p "Create notes.md containing hello" --permission-mode acceptEdits --setting-sources project`
+- **Honored** in `-p` mode in an untrusted, non-git temp dir: yes.
+- stdin keys: `session_id, transcript_path, cwd, prompt_id, permission_mode, effort, hook_event_name:"PostToolUse", tool_name, tool_input, tool_response, tool_use_id, duration_ms`.
+  `tool_input.file_path` is **absolute**. For Edit, `tool_input` is `{file_path, old_string, new_string, replace_all}` and `tool_response` contains `originalFile` and `structuredPatch`.
+- Exit 2 **does not block or undo**: the file is written, and the tool_result stays a normal
+  success. The stderr is fed back as a separate `attachment` line:
+  `{"type":"hook_blocking_error","hookName":"PostToolUse:Write","toolUseID":<id>,"hookEvent":"PostToolUse","blockingError":{"blockingError":"[<command>]: LINT: test finding\n","command":<cmd>}}`.
+  The model sees it as a system-reminder `PostToolUse:Write hook blocking error from command: "<cmd>": [<cmd>]: <stderr>`.
+- The model reacts. For a meaningless message, it mentions the message only. For an
+  actionable message on an Edit (`hook2.sh`: "must end with END"), it ran a second Edit to fix
+  it, and on that exit 0 the hook adds no attachment (`exit2-edit-reaction.jsonl`).
+
+## 4. Usage (`load/usage.jsonl`)
+
+`message.usage` = `{input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens, output_tokens_details{thinking_tokens}, cache_creation{ephemeral_1h_input_tokens, ephemeral_5m_input_tokens}, iterations[], service_tier, ...}`.
+One API response is split into several `assistant` lines (thinking, then tool_use), and each line **repeats the same `message.id` and usage**.
+
+## Implications for implementers
+
+- The skill trigger detector should match a `tool_use` with `name=="Skill"` on `input.skill`
+  (bare or `plugin:name`), not a Read of SKILL.md. As secondary evidence, use an `isMeta` user line whose `sourceToolUseID` points at it, or `attributionSkill`.
+- Load-time steering inventory comes from `attachment.type=="instructions"` (startup) and `"nested_memory"` (lazy, triggered by a file access). `skill_listing.names` gives the listed skills.
+- `--setting-sources project` hides user and plugin skills but keeps built-ins. A detector that flags "unexpected skills" must allowlist the built-ins.
+- Never place workspaces under Claude's temp dir, or CLAUDE.md will silently not load. Use `$TMPDIR`.
+- A lint hook must exit 2 with its findings on stderr to reach the model, and must read `tool_input.file_path` as absolute. Expect no blocking.
+- Detect hook feedback through an `attachment.type=="hook_blocking_error"` line keyed by `toolUseID`. ToolOutcome stays `Success`.
+- Deduplicate usage by `message.id` before summing tokens.
+- A max-turns hit means exit code 1 plus a `max_turns_reached` attachment. That is not an agent crash.

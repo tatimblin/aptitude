@@ -82,11 +82,25 @@ pub fn render(result: &LintResult, format: Format) -> anyhow::Result<String> {
 /// The directory to lint: the first directory in `paths` if any, else the nearest
 /// ancestor of `cwd` containing `.git`, else `cwd`. Canonicalized when possible.
 pub fn lint_root(paths: &[PathBuf], cwd: &Path) -> PathBuf {
-    let root = paths
+    let start = paths
         .iter()
         .map(|p| cwd.join(p))
-        .find(|p| p.is_dir())
-        .unwrap_or_else(|| repo_root(cwd));
+        .find_map(|p| if p.is_dir() { Some(p) } else { p.parent().map(Path::to_path_buf) })
+        .unwrap_or_else(|| cwd.to_path_buf());
+    project_root(&start)
+}
+
+/// The project a path belongs to: the directory of the nearest `.aptitude.yaml` inside the
+/// git repo (a sub-project with its own config is its own root), else the git root, else
+/// `start`. Linting a subfolder therefore still resolves paths against the whole repo.
+pub fn project_root(start: &Path) -> PathBuf {
+    let git = repo_root(start);
+    let g = git.canonicalize().unwrap_or_else(|_| git.clone());
+    let root = crate::config::find_config_file(start)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .map(|d| d.canonicalize().unwrap_or(d))
+        .filter(|d| d.starts_with(&g))
+        .unwrap_or(g);
     root.canonicalize().unwrap_or(root)
 }
 
@@ -147,6 +161,10 @@ mod tests {
 
         assert_eq!(repo_root(&repo.join("sub/inner")), repo);
         assert_eq!(lint_root(&[], &repo.join("sub")), repo);
+        // A subfolder is linted as part of its repo...
+        assert_eq!(lint_root(&["inner".into()], &repo.join("sub")), repo);
+        // ...unless it has its own `.aptitude.yaml`.
+        std::fs::write(repo.join("sub/inner/.aptitude.yaml"), "extends: []\n").unwrap();
         assert_eq!(lint_root(&["inner".into()], &repo.join("sub")), repo.join("sub/inner"));
         assert_eq!(lint_root(&["CLAUDE.md".into()], &repo.join("sub")), repo);
 

@@ -891,7 +891,15 @@ impl Resolver {
         } else {
             &bases[..]
         };
-        let partial = !first.is_empty()
+        // A skill that names a path inside this repo's own skills folder (e.g.
+        // `skills/old-name/references/x.md`) means this repo, not the user's project.
+        let in_skills_folder = in_skill
+            && self.skill_dirs.iter().any(|d| {
+                d.parent()
+                    .is_some_and(|p| !p.as_os_str().is_empty() && Path::new(rel).starts_with(p))
+            });
+        let partial = in_skills_folder
+            || !first.is_empty()
             && first != "."
             && first != ".."
             && rel.trim_end_matches('/') != first

@@ -29,15 +29,7 @@ pub struct PruneArgs {
 /// repo (so a sub-project with its own config is its own root), else the git root, else
 /// `cwd`.
 pub fn prune_root(cwd: &Path) -> PathBuf {
-    let git = super::lint::repo_root(cwd);
-    let root = crate::config::find_config_file(cwd)
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|d| {
-            let g = git.canonicalize().unwrap_or_else(|_| git.clone());
-            d.starts_with(&g)
-        })
-        .unwrap_or(git);
-    root.canonicalize().unwrap_or(root)
+    super::lint::project_root(cwd)
 }
 
 /// Run `aptitude prune`; returns the exit code.

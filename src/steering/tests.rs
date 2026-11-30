@@ -584,3 +584,26 @@ fn missing_only_when_clearly_missing() {
     assert_eq!(res("roles/web/old.yml"), Resolved::Missing);
     assert_eq!(res("tools/old.ts"), Resolved::Missing);
 }
+
+#[test]
+fn skill_path_into_repo_skills_folder_can_be_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |p: &str, s: &str| {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, s).unwrap();
+    };
+    write("skills/new-name/references/mixing.md", "x");
+    write(
+        "skills/new-name/SKILL.md",
+        "---\nname: new-name\ndescription: Use when testing.\n---\n\n\
+         - Levels: `skills/old-name/references/mixing.md`.\n\
+         - Project file: `src/app/main.ts`.\n",
+    );
+    let m = build(root, &SteeringConfig::default()).unwrap();
+    let res = |v: &str| find_ref(&m, "skills/new-name/SKILL.md", v).resolved;
+    assert_eq!(res("skills/old-name/references/mixing.md"), Resolved::Missing);
+    // Paths in the user's project stay unknown.
+    assert_eq!(res("src/app/main.ts"), Resolved::Unknown);
+}

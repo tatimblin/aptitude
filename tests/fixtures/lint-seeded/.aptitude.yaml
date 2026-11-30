@@ -1,2 +1,4 @@
 extends: [aptitude:facts]
 budget: { always_loaded: 50 }
+rules:
+  stale-ref: { unresolved: true }

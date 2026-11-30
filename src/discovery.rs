@@ -18,7 +18,7 @@ pub fn discover_tests(dir: &Path, config: &Config) -> Result<Vec<PathBuf>> {
 
     for entry in walker
         .into_iter()
-        .filter_entry(|e| !is_excluded(e.path(), &config.exclude))
+        .filter_entry(|e| !is_excluded(e.path(), &config.exclude) && !is_agent_worktree(e.path()))
     {
         let entry = entry?;
         let path = entry.path();
@@ -70,6 +70,12 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
         .collect()
 }
 
+/// `.claude/worktrees/` holds agent worktrees: full copies of the repo, not its tests.
+fn is_agent_worktree(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "worktrees")
+        && path.parent().and_then(Path::file_name).is_some_and(|n| n == ".claude")
+}
+
 /// Check if a path contains an excluded directory.
 fn is_excluded(path: &Path, excludes: &[String]) -> bool {
     path.components().any(|c| {
@@ -106,6 +112,18 @@ mod tests {
         let config = Config { test_pattern: "*.aptitude.yaml".into(), ..Config::default() };
         let tests = discover_tests(dir.path(), &config).unwrap();
         assert_eq!(tests, vec![dir.path().join("a.aptitude.yaml")]);
+    }
+
+    #[test]
+    fn agent_worktrees_are_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join(".claude/worktrees/agent-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("a.aptitude.yaml"), "name: a\n").unwrap();
+        std::fs::write(dir.path().join("b.aptitude.yaml"), "name: b\n").unwrap();
+        let config = Config { test_pattern: "*.aptitude.yaml".into(), ..Config::default() };
+        let tests = discover_tests(dir.path(), &config).unwrap();
+        assert_eq!(tests, vec![dir.path().join("b.aptitude.yaml")]);
     }
 
     #[test]

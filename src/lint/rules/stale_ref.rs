@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{ref_candidates, FACTS};
+use super::{params, ref_candidates, FACTS};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::steering::{RefKind, Resolved};
 
@@ -15,11 +15,20 @@ const NAME: &str = "stale-ref";
 ///
 /// - A path or script that git history has seen (`git log --all -- <path>`) is reported at the
 ///   rule's severity: "`X` no longer exists (last seen in <sha>)".
-/// - A path git has never seen is reported at `info`: it may be a placeholder or a path
-///   created at runtime.
+/// - A path git has never seen is not reported by default: on real repos these were mostly
+///   placeholders, runtime paths or files in sibling repos. Set `unresolved: true` to report
+///   them at `info`.
 /// - A missing make target or npm script is reported at the rule's severity.
 /// - Refs inside fenced code blocks are skipped (they are usually examples).
 pub struct StaleRef;
+
+/// Parameters of [`StaleRef`].
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct StaleRefParams {
+    /// Also report missing paths that never existed in git history (at `info`).
+    unresolved: bool,
+}
 
 impl Rule for StaleRef {
     fn name(&self) -> &'static str {
@@ -39,6 +48,10 @@ impl Rule for StaleRef {
     }
 
     fn check(&self, ctx: &Ctx) -> Vec<Diagnostic> {
+        let p: StaleRefParams = match params(ctx, NAME, Layer::Fact) {
+            Ok(p) => p,
+            Err(d) => return d,
+        };
         let model = ctx.model;
         let mut seen_cache: HashMap<Vec<PathBuf>, Option<String>> = HashMap::new();
         let mut out = Vec::new();
@@ -69,6 +82,7 @@ impl Rule for StaleRef {
                                 r.line,
                                 format!("`{}` no longer exists (last seen in {sha})", r.value),
                             ),
+                            None if !p.unresolved => continue,
                             None => {
                                 let mut d = ctx.diag(
                                     NAME,
@@ -207,7 +221,8 @@ mod tests {
                 vec![rf(RefKind::Path, "out/report.json", 1, Resolved::Missing)],
             )
             .build();
-        let d = run(&StaleRef, &m, "");
+        assert!(run(&StaleRef, &m, "").is_empty(), "hidden by default");
+        let d = run(&StaleRef, &m, "unresolved: true");
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].severity, Severity::Info);
         assert_eq!(d[0].message, "`out/report.json` doesn't exist");

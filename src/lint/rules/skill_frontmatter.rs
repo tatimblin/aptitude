@@ -137,7 +137,7 @@ impl Rule for SkillFrontmatter {
                         0,
                         "plugin.json description differs from SKILL.md",
                     );
-                    w.severity = w.severity.min(Severity::Warning);
+                    w.severity = w.severity.min(Severity::Info);
                     out.push(w);
                 }
             }
@@ -268,7 +268,7 @@ mod tests {
             msgs(&d),
             vec!["plugin.json description differs from SKILL.md"]
         );
-        assert_eq!(d[0].severity, Severity::Warning);
+        assert_eq!(d[0].severity, Severity::Info);
 
         write(
             root,

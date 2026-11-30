@@ -136,7 +136,21 @@ IDs combine the heading path with a short content hash, so they stay stable when
 ## 6. Rules
 
 - **YAML rules**: a pattern match on item text or refs, a message, an optional fix. They cover
-  most opinions.
+  most opinions. A definition needs at least one of `match` (regex over item text),
+  `match_ref` (regex over each ref value) or `require`. `require: <regex>` reports an item
+  that passes the `in`/`kind` filters (and `match`, if also given) but whose text does NOT
+  match it; Rust regex has no lookahead, so this is how to say "must start with". With
+  `require` alone, `{0}` in the message is the item text's first line; with `match`, the
+  placeholders are `match`'s captures. `require` cannot be combined with `match_ref`.
+
+  ```yaml
+  description-leads-with-when:
+    in: [skill]
+    kind: [frontmatter]
+    match: '^description:'
+    require: '^description:\s*Use when'
+    message: 'description should lead with when to use the skill'
+  ```
 - **Script rules**: any executable. It reads `{model, config}` as JSON on stdin and writes
   diagnostics as JSON lines on stdout. Script rules run in `aptitude lint` and CI only; the
   `lint --hook` path skips them, since a hook must be fast and free of side effects.
@@ -161,6 +175,7 @@ Built-in rules use the same public API.
 | Rule | Kind | Reports |
 |---|---|---|
 | `stale-ref` | static | A path, script or command that no longer exists |
+| `skill-repo-path` | static | A skill file naming a path by its repo location (`skills/x/references/a.md`, or another skill's folder), which won't exist once the skill is installed; fix rewrites own-skill paths to skill-relative |
 | `duplicate` | static | The same rule in two places |
 | `misplaced` | static | An always-loaded item whose refs all sit in one folder |
 | `budget` | cost | A source or the total always-loaded steering over a token limit |
@@ -218,7 +233,7 @@ are never confused with someone's style.
 |---|---|
 | `aptitude lint [paths]` | Static and cost rules; fast, no agent runs |
 | `aptitude prune` | Experiment rules; proposes edits, applies on confirm |
-| `aptitude model` | Prints the steering model |
+| `aptitude model` | Prints the steering model: a summary (always-loaded files, one line per skill, other sources, always-loaded total); `--files` lists every file; `--json` the full model |
 | `aptitude hook install` | Lint on steering writes |
 | `aptitude run` | Existing test runner, unchanged |
 

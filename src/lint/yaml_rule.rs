@@ -1,5 +1,8 @@
 //! YAML-defined lint rules: a regex over item text (`match`) or reference values
 //! (`match_ref`), a message with `{0}`, `{1}`… capture substitution, and an optional typed fix.
+//! `require: <regex>` inverts the check: an item that passes the filters (and `match`, if
+//! given) is reported when its text does NOT match `require`. With `require` alone, `{0}` is
+//! the item text's first line.
 //! A definition with `command:` is a script rule instead (see [`super::script_rule`]).
 //!
 //! ```yaml
@@ -49,6 +52,7 @@ struct RuleDef {
     #[serde(rename = "match")]
     match_text: Option<String>,
     match_ref: Option<String>,
+    require: Option<String>,
     #[serde(rename = "in")]
     in_: Option<OneOrMany<String>>,
     kind: Option<OneOrMany<ItemKind>>,
@@ -63,10 +67,10 @@ struct RuleDef {
 }
 
 /// Keys that mark a `rules:` map value as a rule definition rather than an override.
-const DEF_KEYS: &[&str] = &["rule", "match", "match_ref", "command"];
+const DEF_KEYS: &[&str] = &["rule", "match", "match_ref", "require", "command"];
 
-/// True if `v` is a mapping that defines a rule (has `rule`, `match`, `match_ref` or
-/// `command`).
+/// True if `v` is a mapping that defines a rule (has `rule`, `match`, `match_ref`, `require`
+/// or `command`).
 pub fn is_rule_def(v: &Value) -> bool {
     v.as_mapping().is_some_and(|m| DEF_KEYS.iter().any(|k| m.contains_key(*k)))
 }
@@ -98,8 +102,10 @@ pub fn compile(name: Option<&str>, value: &Value, def_path: PathBuf) -> Result<D
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
 
     if let Some(command) = def.command {
-        if def.match_text.is_some() || def.match_ref.is_some() {
-            return Err(format!("rule `{name}`: `command` cannot be combined with `match`"));
+        if def.match_text.is_some() || def.match_ref.is_some() || def.require.is_some() {
+            return Err(format!(
+                "rule `{name}`: `command` cannot be combined with `match`, `match_ref` or `require`"
+            ));
         }
         let description = def.description.unwrap_or_else(|| format!("script rule `{command}`"));
         let rule = ScriptRule::new(
@@ -114,15 +120,24 @@ pub fn compile(name: Option<&str>, value: &Value, def_path: PathBuf) -> Result<D
         return Ok(Defined { rule: Arc::new(rule), params });
     }
 
-    let target = match (def.match_text, def.match_ref) {
-        (Some(_), Some(_)) => {
+    let require = def.require.as_deref().map(|re| regex(&name, re)).transpose()?;
+    let target = match (def.match_text, def.match_ref, require) {
+        (Some(_), Some(_), _) => {
             return Err(format!("rule `{name}`: use either `match` or `match_ref`, not both"))
         }
-        (None, None) => {
-            return Err(format!("rule `{name}`: needs `match`, `match_ref` or `command`"))
+        (None, Some(_), Some(_)) => {
+            return Err(format!(
+                "rule `{name}`: `require` checks item text; combine it with `match`, not `match_ref`"
+            ))
         }
-        (Some(re), None) => Target::Text(regex(&name, &re)?),
-        (None, Some(re)) => Target::Ref(regex(&name, &re)?),
+        (None, None, None) => {
+            return Err(format!(
+                "rule `{name}`: needs `match`, `match_ref`, `require` or `command`"
+            ))
+        }
+        (Some(re), None, require) => Target::Text(regex(&name, &re)?, require),
+        (None, Some(re), None) => Target::Ref(regex(&name, &re)?),
+        (None, None, Some(req)) => Target::Require(req),
     };
     let in_ = def
         .in_
@@ -132,7 +147,11 @@ pub fn compile(name: Option<&str>, value: &Value, def_path: PathBuf) -> Result<D
         .map(|s| InFilter::parse(&name, &s))
         .collect::<Result<Vec<_>, _>>()?;
     let fix = def.fix.as_ref().map(|v| FixSpec::parse(&name, v)).transpose()?;
-    let message = def.message.unwrap_or_else(|| "matched `{0}`".to_string());
+    let message = def.message.unwrap_or_else(|| match &target {
+        Target::Require(re) => format!("`{{0}}` does not match `{}`", re.as_str()),
+        Target::Text(_, Some(re)) => format!("matched `{{0}}` but not `{}`", re.as_str()),
+        _ => "matched `{0}`".to_string(),
+    });
     let description = def.description.unwrap_or_else(|| message.clone());
     let rule = YamlRule {
         name: leak(name),
@@ -154,10 +173,13 @@ fn regex(name: &str, re: &str) -> Result<Regex, String> {
 
 /// What a YAML rule matches against.
 enum Target {
-    /// Item text.
-    Text(Regex),
+    /// Item text, optionally with a `require` the matching item's text must also satisfy
+    /// (reported when it does not).
+    Text(Regex, Option<Regex>),
     /// Each reference's value.
     Ref(Regex),
+    /// `require` alone: report items whose text does not match.
+    Require(Regex),
 }
 
 /// One `in:` entry.
@@ -234,7 +256,20 @@ impl YamlRule {
     }
 
     fn diag(&self, ctx: &Ctx, item: &Item, line: u32, caps: &Captures) -> Diagnostic {
-        let mut d = ctx.diag(self.name, self.layer, item.source.clone(), line, substitute(&self.message, caps));
+        self.diag_with(ctx, item, line, &|n| caps.get(n).map(|m| m.as_str()))
+    }
+
+    /// As [`Self::diag`], with group `n` given by `group` (for `require`-only rules, which have
+    /// no captures: group 0 is the item's first line).
+    fn diag_with<'a>(
+        &self,
+        ctx: &Ctx,
+        item: &Item,
+        line: u32,
+        group: &dyn Fn(usize) -> Option<&'a str>,
+    ) -> Diagnostic {
+        let message = substitute_with(&self.message, group);
+        let mut d = ctx.diag(self.name, self.layer, item.source.clone(), line, message);
         d.item_id = Some(item.id.clone());
         if let Some(fix) = &self.fix {
             let id = item.id.clone();
@@ -243,7 +278,7 @@ impl YamlRule {
                 FixSpec::Move(to) => Edit::Move { item: id, to: to.clone() },
                 FixSpec::ToPermission => Edit::ToPermission {
                     item: id,
-                    pattern: caps.get(1).or_else(|| caps.get(0)).map_or("", |m| m.as_str()).to_string(),
+                    pattern: group(1).or_else(|| group(0)).unwrap_or("").to_string(),
                 },
             });
         }
@@ -253,11 +288,16 @@ impl YamlRule {
 
 /// Replace `{n}` in `template` with capture group `n` (empty if it did not participate).
 pub fn substitute(template: &str, caps: &Captures) -> String {
+    substitute_with(template, &|n| caps.get(n).map(|m| m.as_str()))
+}
+
+/// Replace `{n}` in `template` with `group(n)` (empty if `None`).
+fn substitute_with<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> String {
     static PLACEHOLDER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = PLACEHOLDER.get_or_init(|| Regex::new(r"\{(\d+)\}").unwrap());
     re.replace_all(template, |c: &Captures| {
         let n: usize = c[1].parse().unwrap_or(usize::MAX);
-        caps.get(n).map_or("", |m| m.as_str()).to_string()
+        group(n).unwrap_or("").to_string()
     })
     .into_owned()
 }
@@ -282,11 +322,21 @@ impl Rule for YamlRule {
         let mut out = Vec::new();
         for item in ctx.model.items.iter().filter(|i| self.applies(ctx.model, i)) {
             match &self.target {
-                Target::Text(re) => {
+                Target::Text(re, require) => {
                     if let Some(caps) = re.captures(&item.text) {
+                        if require.as_ref().is_some_and(|req| req.is_match(&item.text)) {
+                            continue;
+                        }
                         let start = caps.get(0).map_or(0, |m| m.start());
                         let offset = item.text[..start].matches('\n').count() as u32;
                         out.push(self.diag(ctx, item, item.lines.0 + offset, &caps));
+                    }
+                }
+                Target::Require(req) => {
+                    if !req.is_match(&item.text) {
+                        let first = item.text.lines().next().unwrap_or("");
+                        let group = |n: usize| (n == 0).then_some(first);
+                        out.push(self.diag_with(ctx, item, item.lines.0, &group));
                     }
                 }
                 Target::Ref(re) => {
@@ -395,6 +445,40 @@ mod tests {
     }
 
     #[test]
+    fn require_only() {
+        // Every CLAUDE.md item must mention pnpm; c#b does not.
+        let ds = run("rule: r\nrequire: pnpm\nin: claude_md\nmessage: \"no pnpm: {0}|{1}\"");
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].item_id.as_deref(), Some("c#b"));
+        assert_eq!((ds[0].message.as_str(), ds[0].line), ("no pnpm: never run `yarn`|", 6));
+        // Default message names the first line and the pattern; fix: remove still works.
+        let ds = run("rule: r\nrequire: yarn\nin: claude_md\nfix: remove");
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].message, "`- Use pnpm.` does not match `yarn`");
+        assert_eq!(ds[0].fixes, vec![Edit::Remove { item: "c#a".into() }]);
+        let v: Value = serde_yaml::from_str("require: x").unwrap();
+        assert!(is_rule_def(&v));
+    }
+
+    #[test]
+    fn match_and_require() {
+        // Items with "never run `x`" must also carry a "; see" pointer; only the `rm` one does,
+        // so the other two are reported at the line of the match.
+        let ds = run("rule: r\nmatch: 'never run `(\\w+)'\nrequire: \"; see\"\nmessage: \"{1} lacks a pointer\"");
+        let got: Vec<_> = ds.iter().map(|d| (d.item_id.clone().unwrap(), d.line, d.message.clone())).collect();
+        assert_eq!(
+            got,
+            [("c#a".into(), 4, "npm lacks a pointer".into()), ("c#b".into(), 6, "yarn lacks a pointer".into())]
+        );
+        // The PRD example shape: match selects, require checks.
+        let ds = run("rule: r\nmatch: '^- Use'\nrequire: '^- Use (pnpm|npm)'");
+        assert!(ds.is_empty());
+        let ds = run("rule: r\nmatch: '^- Use'\nrequire: '^- Use yarn'");
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].message, "matched `- Use` but not `^- Use yarn`");
+    }
+
+    #[test]
     fn schema_errors() {
         let err = |y: &str| {
             let v: Value = serde_yaml::from_str(y).unwrap();
@@ -403,6 +487,10 @@ mod tests {
         assert!(err("rule: r\nmatch: \"(\"").contains("invalid regex"));
         assert!(err("rule: r\nmatch: a\nmatch_ref: b").contains("not both"));
         assert!(err("rule: r\nmessage: x").contains("needs"));
+        assert!(err("rule: r\nrequire: \"(\"").contains("invalid regex"));
+        assert!(err("rule: r\nmatch: a\nrequire: \"[\"").contains("invalid regex"));
+        assert!(err("rule: r\nmatch_ref: a\nrequire: b").contains("not `match_ref`"));
+        assert!(err("rule: r\ncommand: x\nrequire: b").contains("cannot be combined"));
         assert!(err("match: a").contains("no `rule:`"));
         assert!(err("rule: r\nmatch: a\nbogus: 1").contains("invalid rule definition"));
         assert!(err("rule: r\nmatch: a\nfix: explode").contains("fix"));

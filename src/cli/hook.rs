@@ -3,7 +3,8 @@
 //! `install` adds, under `hooks.PostToolUse` of `.claude/settings.json` (repo root) or
 //! `~/.claude/settings.json` (`--user`), the entry
 //! `{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "<exe> lint --hook"}]}`.
-//! Our entry is recognized by a command containing ` lint --hook`; re-installing updates its
+//! Our entry is recognized by a command whose executable is named `aptitude` followed by
+//! ` lint --hook` (another tool's `x lint --hook` is left alone); re-installing updates its
 //! path instead of adding another. Everything else in the file is preserved. `uninstall`
 //! removes only our hook, plus any containers it leaves empty. A file that isn't valid JSON
 //! (or doesn't have the expected shape) is an error and is never written.
@@ -100,6 +101,18 @@ pub fn hook_command(exe: &Path) -> String {
     format!("{quoted}{MARKER}")
 }
 
+/// Is `cmd` a hook command we installed: `<exe> lint --hook` where `<exe>` (possibly
+/// single-quoted, as [`hook_command`] writes it) is a file named `aptitude`?
+pub fn is_ours(cmd: &str) -> bool {
+    let Some(pos) = cmd.find(MARKER) else { return false };
+    let exe = cmd[..pos].trim();
+    let exe = match exe.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')) {
+        Some(inner) => inner.replace(r"'\''", "'"),
+        None => exe.to_string(),
+    };
+    Path::new(&exe).file_name().is_some_and(|n| n == "aptitude" || n == "aptitude.exe")
+}
+
 /// Add (or update) our PostToolUse entry in the settings file at `path` with `command`.
 /// Creates the file if absent; writes nothing if the result is unchanged.
 pub fn install(path: &Path, command: &str) -> anyhow::Result<Change> {
@@ -110,7 +123,7 @@ pub fn install(path: &Path, command: &str) -> anyhow::Result<Change> {
     for entry in post.iter_mut() {
         for h in hooks_of(entry) {
             let Some(cmd) = h.get("command").and_then(Value::as_str) else { continue };
-            if !cmd.contains(MARKER) {
+            if !is_ours(cmd) {
                 continue;
             }
             if cmd != command {
@@ -152,7 +165,7 @@ pub fn uninstall(path: &Path) -> anyhow::Result<Change> {
             return true;
         };
         let before = hooks.len();
-        hooks.retain(|h| !h.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(MARKER)));
+        hooks.retain(|h| !h.get("command").and_then(Value::as_str).is_some_and(is_ours));
         let n = before - hooks.len();
         removed += n;
         !(n > 0 && hooks.is_empty())
@@ -317,6 +330,32 @@ mod tests {
             read(&p),
             json!({"hooks": {"PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "fmt.sh"}]}]}})
         );
+    }
+
+    #[test]
+    fn recognizes_only_aptitude_commands() {
+        assert!(is_ours(CMD));
+        assert!(is_ours("aptitude lint --hook"));
+        assert!(is_ours("'/My Apps/aptitude' lint --hook"));
+        assert!(is_ours(&hook_command(Path::new("/a'b/aptitude"))));
+        assert!(!is_ours("x lint --hook"));
+        assert!(!is_ours("/opt/bin/eslint-wrapper lint --hook"));
+        assert!(!is_ours("/opt/aptitude/bin/other lint --hook"));
+        assert!(!is_ours("/opt/bin/aptitude lint"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        let other = json!({"hooks": {"PostToolUse": [{"matcher": "Write", "hooks": [
+            {"type": "command", "command": "x lint --hook"}
+        ]}]}});
+        std::fs::write(&p, other.to_string()).unwrap();
+        assert_eq!(uninstall(&p).unwrap(), Change::NotFound);
+        assert_eq!(install(&p, CMD).unwrap(), Change::Added);
+        let v = read(&p);
+        assert_eq!(v["hooks"]["PostToolUse"][0], other["hooks"]["PostToolUse"][0]);
+        assert_eq!(v["hooks"]["PostToolUse"][1]["hooks"][0]["command"], CMD);
+        assert_eq!(uninstall(&p).unwrap(), Change::Removed(1));
+        assert_eq!(read(&p), other);
     }
 
     #[test]

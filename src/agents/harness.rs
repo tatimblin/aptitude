@@ -70,6 +70,8 @@ pub struct ExecutionOutput {
     pub session_log_path: Option<std::path::PathBuf>,
     /// Stdout captured from the agent command.
     pub stdout: Option<String>,
+    /// The agent process's exit code, when known.
+    pub exit_code: Option<i32>,
 }
 
 /// The main facade for agent operations.
@@ -135,6 +137,7 @@ impl AgentHarness {
             },
             session_log_path: raw_result.session_log_path,
             stdout: raw_result.stdout,
+            exit_code: raw_result.exit_code,
         })
     }
 
@@ -169,6 +172,7 @@ impl AgentHarness {
             session_log_path: Some(session_log.to_path_buf()),
             stdout: None,
             agent_context: None,
+            exit_code: None,
         };
         self.collect_tool_calls(agent_type, &raw)
     }

@@ -53,7 +53,7 @@ pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
     let (cfg, _) = LintConfig::discover(&root)?;
     let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
     let model = crate::steering::build(&root, &cfg.steering)?;
-    let item = prune::resolve_target(&model, &root, &args.target)?;
+    let item = prune::resolve_target(&model, &root, &cwd, &args.target)?;
 
     let opts = PruneOptions {
         runs: args.runs.unwrap_or(cfg.prune.runs),

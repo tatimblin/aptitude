@@ -12,8 +12,10 @@
 //! when no sensitive test does. See `docs/design/steering-lint.md` section 7.
 //!
 //! Results are cached per run kind in `.aptitude/cache/prune.json` at the repo root, keyed
-//! by the test, the model and a hash of the steering the workspace receives, so a rerun
-//! (or a higher `--runs`) only runs what is missing.
+//! by the test, the model, a hash of everything the workspace receives (the test file, the
+//! whole fixture tree, `context:` sources, symlinks followed) and the resolved run settings,
+//! plus, for the variant, the removed item's source, line range and text. A rerun (or a
+//! higher `--runs`) only runs what is missing.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -22,7 +24,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::agents::AgentOptions;
+use crate::config::{Config, RunSettings};
 use crate::execute::{execute_test_with_options, RunOptions};
 use crate::lint::diagnostic::Edit;
 use crate::report::TestReport;
@@ -189,21 +192,37 @@ pub fn cache_key(test_path: &Path, model: &str, kind_hash: &str) -> String {
 }
 
 /// The steering-content part of a cache key for `kind`. `steering` is
-/// [`steering_hash`] of the test; `item_text` is the removed item (variant only).
-pub fn kind_hash(kind: RunKind, steering: u32, item_text: &str) -> String {
+/// [`steering_hash`] of the test; `item` is [`item_key`] of the removed item (variant only).
+pub fn kind_hash(kind: RunKind, steering: u32, item: &str) -> String {
     match kind {
         RunKind::Base => format!("base:{steering:08x}"),
         RunKind::Without => format!("without:{steering:08x}"),
-        RunKind::Variant => format!("variant:{steering:08x}:{:08x}", fnv1a32(item_text.as_bytes())),
+        RunKind::Variant => format!("variant:{steering:08x}:{:08x}", fnv1a32(item.as_bytes())),
     }
 }
 
-/// Hash of everything that decides what a test's runs see: the test file itself and the
-/// contents of every `context:` source (`from:` files or directories, fixture paths, and
-/// `without:` replacements). Missing paths hash as absent.
-pub fn steering_hash(test_path: &Path, test_opts: &TestOptions) -> u32 {
+/// What identifies a removed item in a variant key: its source path, line range and text
+/// (two identical bullets in different files, or at different lines, are different variants).
+pub fn item_key(item: &Item) -> String {
+    format!("{}:{}-{}\0{}", item.source.display(), item.lines.0, item.lines.1, item.text)
+}
+
+/// The run settings a test's runs get, resolved exactly as `execute` does: config
+/// `defaults:` < the test file < the CLI (`--model` only, for prune).
+pub fn resolved_settings(config: &Config, test_opts: &TestOptions, model: Option<&str>) -> AgentOptions {
+    let cli = RunSettings { model: model.map(str::to_string), ..RunSettings::default() };
+    RunSettings::resolve(&config.defaults, &test_opts.run_settings(), &cli)
+}
+
+/// Hash of everything that decides what a test's runs see: the test file itself, the whole
+/// fixture tree, the contents of every `context:` source (`from:` files or directories,
+/// fixture paths, and `without:` replacements), and the resolved run `settings`. Symlinks
+/// are followed, as the workspace copy does; missing paths hash as absent.
+pub fn steering_hash(test_path: &Path, test_opts: &TestOptions, settings: &AgentOptions) -> u32 {
     let test_dir = test_path.parent().unwrap_or(Path::new("/"));
     let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(format!("settings:{settings:?}").as_bytes());
+    buf.push(0);
     let mut add = |label: &str, p: &Path| {
         buf.extend_from_slice(label.as_bytes());
         buf.push(0);
@@ -211,6 +230,9 @@ pub fn steering_hash(test_path: &Path, test_opts: &TestOptions) -> u32 {
     };
     add("test", test_path);
     let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
+    if let Some(fx) = &fixture {
+        add("fixture", fx);
+    }
     for entry in &test_opts.context {
         match entry {
             ContextEntry::From { path, from } => add(&format!("from:{}", path.display()), &test_dir.join(from)),
@@ -235,7 +257,9 @@ fn hash_path_into(p: &Path, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
     } else if p.is_dir() {
         let mut files: Vec<PathBuf> = walkdir::WalkDir::new(p)
+            .follow_links(true)
             .into_iter()
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .map(|e| e.into_path())
@@ -293,24 +317,33 @@ pub enum Sensitivity {
     Undetected(Count),
 }
 
-/// Base must pass at least `n - 1` of `n` and without-context fail at least 2 of `n`;
-/// for `n < 3`, base must pass all and without-context fail all.
+/// Base must pass at least `ceil(0.8 n)` of `n` runs (`n - 1` for `3 <= n <= 5`, all of
+/// them for `n < 3`).
 pub fn base_reliable(base: Count) -> bool {
     let n = base.runs;
-    if n < 3 {
-        n > 0 && base.passed == n
-    } else {
-        base.passed + 1 >= n
-    }
+    let need = match n {
+        0 => return false,
+        1 | 2 => n,
+        3..=5 => n - 1,
+        _ => (4 * n).div_ceil(5),
+    };
+    base.passed >= need
 }
 
-/// See [`base_reliable`] for the thresholds.
+/// Without-context must fail at least `max(2, ceil(0.5 n))` of `n` runs (all of them for
+/// `n < 3`, where 2 is out of reach or all).
+pub fn without_detects(without: Count) -> bool {
+    let n = without.runs;
+    let failed = n - without.passed;
+    n > 0 && failed >= 2.max(n.div_ceil(2)).min(n)
+}
+
+/// A test is sensitive iff [`base_reliable`] and [`without_detects`].
 pub fn sensitivity(base: Count, without: Count) -> Sensitivity {
     if !base_reliable(base) {
         return Sensitivity::FlakyBase(base);
     }
-    let failed = without.runs - without.passed;
-    let detects = if without.runs < 3 { without.runs > 0 && failed == without.runs } else { failed >= 2 };
+    let detects = without_detects(without);
     if detects {
         Sensitivity::Sensitive
     } else {
@@ -429,6 +462,16 @@ pub struct Regression {
     pub variant: Count,
 }
 
+/// A sensitive test whose variant did not regress, with its measured pass counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoChange {
+    pub test: PathBuf,
+    /// Passes as-is.
+    pub base: Count,
+    /// Passes without the item.
+    pub variant: Count,
+}
+
 /// The verdict for one item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
@@ -436,7 +479,7 @@ pub enum Verdict {
     /// A sensitive test regressed without the item.
     Needed { test: PathBuf, regressed: Vec<Regression> },
     /// At least one sensitive test, and none regressed.
-    NoChangeDetected { tests: Vec<PathBuf>, runs: u32 },
+    NoChangeDetected { tests: Vec<NoChange>, runs: u32 },
     /// No test could vouch for the item.
     Unverified { reason: String },
 }
@@ -452,9 +495,16 @@ impl Verdict {
                     .collect();
                 format!("needed: removing it broke {} in {}", r.join(", "), test.display())
             }
-            Verdict::NoChangeDetected { tests, runs } => {
-                format!("no change detected in {runs}/{runs} runs across {} test(s)", tests.len())
-            }
+            Verdict::NoChangeDetected { tests, .. } => match tests.as_slice() {
+                [t] => format!("no change detected: variant passed {} (as-is {}) across 1 test", t.variant, t.base),
+                _ => {
+                    let per: Vec<String> = tests
+                        .iter()
+                        .map(|t| format!("{} variant passed {} (as-is {})", t.test.display(), t.variant, t.base))
+                        .collect();
+                    format!("no change detected across {} tests: {}", tests.len(), per.join("; "))
+                }
+            },
             Verdict::Unverified { reason } => format!("unverified: {reason}"),
         }
     }
@@ -476,8 +526,11 @@ pub fn decide(outcomes: &[TestOutcome], runs: u32) -> Verdict {
                 .collect(),
         };
     }
-    let sensitive: Vec<PathBuf> =
-        outcomes.iter().filter(|o| o.status == TestStatus::NoChange).map(|o| o.test.clone()).collect();
+    let sensitive: Vec<NoChange> = outcomes
+        .iter()
+        .filter(|o| o.status == TestStatus::NoChange)
+        .filter_map(|o| Some(NoChange { test: o.test.clone(), base: o.base?, variant: o.variant? }))
+        .collect();
     if !sensitive.is_empty() {
         return Verdict::NoChangeDetected { tests: sensitive, runs };
     }
@@ -495,9 +548,9 @@ pub fn decide(outcomes: &[TestOutcome], runs: u32) -> Verdict {
 // Target resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve `target` (an item id, or `path:line` with a repo-relative or absolute path).
+/// Resolve `target` (an item id, or `path:line` with a path absolute or relative to `cwd`).
 /// Errors list nearby items.
-pub fn resolve_target<'m>(model: &'m SteeringModel, root: &Path, target: &str) -> Result<&'m Item> {
+pub fn resolve_target<'m>(model: &'m SteeringModel, root: &Path, cwd: &Path, target: &str) -> Result<&'m Item> {
     if let Some(item) = model.item(target) {
         return Ok(item);
     }
@@ -507,7 +560,7 @@ pub fn resolve_target<'m>(model: &'m SteeringModel, root: &Path, target: &str) -
         let near: Vec<&Item> = model.items.iter().filter(|i| i.source == Path::new(source)).collect();
         bail!("no steering item with id `{target}`{}", list_items(&near));
     };
-    let rel = repo_relative(root, Path::new(path));
+    let rel = repo_relative(root, cwd, Path::new(path));
     if let Some(item) = model.item_at(&rel, line) {
         return Ok(item);
     }
@@ -525,16 +578,34 @@ pub fn resolve_target<'m>(model: &'m SteeringModel, root: &Path, target: &str) -
     bail!("no steering item at {}:{line}{}", rel.display(), list_items(&near))
 }
 
-fn repo_relative(root: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        if let Ok(rel) = canon.strip_prefix(&root_c).or_else(|_| p.strip_prefix(root)) {
+/// `p` (absolute, or relative to `cwd`) relative to `root`; `p` itself when outside it.
+fn repo_relative(root: &Path, cwd: &Path, p: &Path) -> PathBuf {
+    let abs = normalize(&cwd.join(p));
+    let canon = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+    let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let cwd_c = cwd.canonicalize().map(|c| normalize(&c.join(p)));
+    for cand in [Some(canon), cwd_c.ok(), Some(abs)].into_iter().flatten() {
+        if let Ok(rel) = cand.strip_prefix(&root_c).or_else(|_| cand.strip_prefix(root)) {
             return rel.to_path_buf();
         }
-        return p.to_path_buf();
     }
-    p.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
+    p.to_path_buf()
+}
+
+/// Lexically drop `.` and resolve `..` components.
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn list_items(items: &[&Item]) -> String {
@@ -728,16 +799,13 @@ fn run_test(
     let variant_transforms =
         edit::variant_transforms(model, root, &item.id, &Edit::Remove { item: item.id.clone() }, &ws_rel)?;
 
-    let steering = steering_hash(&test_path, &test_opts);
-    let model_name = opts
-        .model
-        .clone()
-        .or_else(|| test_opts.model.clone())
-        .or_else(|| opts.config.defaults.model.clone())
-        .unwrap_or_else(|| "default".into());
+    let settings = resolved_settings(&opts.config, &test_opts, opts.model.as_deref());
+    let steering = steering_hash(&test_path, &test_opts, &settings);
+    let model_name = settings.model.clone().unwrap_or_else(|| "default".into());
+    let item_k = item_key(item);
 
     let mut arm = |kind: RunKind, transforms: &[Transform]| -> Result<Vec<RunRecord>> {
-        let key = cache_key(&t.test_path, &model_name, &kind_hash(kind, steering, &item.text));
+        let key = cache_key(&t.test_path, &model_name, &kind_hash(kind, steering, &item_k));
         let job = RunJob {
             test: &test,
             test_opts: &test_opts,
@@ -1036,12 +1104,21 @@ mod tests {
 
     #[test]
     fn sensitivity_thresholds() {
-        // n >= 3: base >= n-1, without fails >= 2.
+        // Proportional bars for larger n: base >= ceil(0.8 n), without fails >= max(2, ceil(n/2)).
+        assert_eq!(sensitivity(c(8, 10), c(5, 10)), Sensitivity::Sensitive);
+        assert_eq!(sensitivity(c(7, 10), c(0, 10)), Sensitivity::FlakyBase(c(7, 10)));
+        assert_eq!(sensitivity(c(10, 10), c(6, 10)), Sensitivity::Undetected(c(6, 10)));
+        assert_eq!(sensitivity(c(5, 6), c(3, 6)), Sensitivity::Sensitive);
+        assert_eq!(sensitivity(c(4, 6), c(0, 6)), Sensitivity::FlakyBase(c(4, 6)));
+        assert_eq!(sensitivity(c(5, 5), c(3, 5)), Sensitivity::Undetected(c(3, 5)));
+        assert_eq!(sensitivity(c(4, 5), c(2, 5)), Sensitivity::Sensitive);
+        assert_eq!(sensitivity(c(0, 0), c(0, 0)), Sensitivity::FlakyBase(c(0, 0)));
+        // 3 <= n <= 5: base >= n-1, without fails >= 2.
         assert_eq!(sensitivity(c(3, 3), c(0, 3)), Sensitivity::Sensitive);
         assert_eq!(sensitivity(c(2, 3), c(1, 3)), Sensitivity::Sensitive);
         assert_eq!(sensitivity(c(1, 3), c(0, 3)), Sensitivity::FlakyBase(c(1, 3)));
         assert_eq!(sensitivity(c(3, 3), c(2, 3)), Sensitivity::Undetected(c(2, 3)));
-        assert_eq!(sensitivity(c(4, 5), c(3, 5)), Sensitivity::Sensitive);
+        assert_eq!(sensitivity(c(4, 5), c(3, 5)), Sensitivity::Undetected(c(3, 5)));
         // n < 3: all or nothing.
         assert_eq!(sensitivity(c(2, 2), c(0, 2)), Sensitivity::Sensitive);
         assert_eq!(sensitivity(c(1, 2), c(0, 2)), Sensitivity::FlakyBase(c(1, 2)));
@@ -1078,9 +1155,19 @@ mod tests {
         // No change, worded correctly.
         let o = judge(&t, &recs(3, 3), Some(&recs(0, 3)), Some(&recs(3, 3)));
         let v = decide(std::slice::from_ref(&o), 3);
-        assert_eq!(v, Verdict::NoChangeDetected { tests: vec!["tests/a.yaml".into()], runs: 3 });
-        assert_eq!(v.summary(), "no change detected in 3/3 runs across 1 test(s)");
+        let nc = |t: &str, b, v| NoChange { test: t.into(), base: b, variant: v };
+        assert_eq!(v, Verdict::NoChangeDetected { tests: vec![nc("tests/a.yaml", c(3, 3), c(3, 3))], runs: 3 });
+        assert_eq!(v.summary(), "no change detected: variant passed 3/3 (as-is 3/3) across 1 test");
         assert!(!v.summary().contains("not needed"));
+        // The summary reports the measured variant passes, never more.
+        let o2 = judge(&tref("tests/c.yaml"), &recs(2, 3), Some(&recs(0, 3)), Some(&recs(1, 3)));
+        assert_eq!(o2.status, TestStatus::NoChange);
+        let v = decide(&[o.clone(), o2], 3);
+        assert_eq!(
+            v.summary(),
+            "no change detected across 2 tests: tests/a.yaml variant passed 3/3 (as-is 3/3); \
+             tests/c.yaml variant passed 1/3 (as-is 2/3)"
+        );
         // A regressing test wins over a no-change one.
         let r = judge(&tref("tests/b.yaml"), &recs(3, 3), Some(&recs(0, 3)), Some(&recs(1, 3)));
         assert!(matches!(decide(&[o, r], 3), Verdict::Needed { .. }));
@@ -1214,9 +1301,10 @@ mod tests {
 
         let stub = Stub::new(true, false);
         let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(3, None), &stub, &|_| {}).unwrap();
-        assert_eq!(r.verdict, Verdict::NoChangeDetected { tests: vec!["tests/a/t.aptitude.yaml".into()], runs: 3 });
+        let want = NoChange { test: "tests/a/t.aptitude.yaml".into(), base: c(3, 3), variant: c(3, 3) };
+        assert_eq!(r.verdict, Verdict::NoChangeDetected { tests: vec![want], runs: 3 });
         let text = render_text(&r);
-        assert!(text.contains("no change detected in 3/3 runs across 1 test(s)"), "{text}");
+        assert!(text.contains("no change detected: variant passed 3/3 (as-is 3/3) across 1 test"), "{text}");
         assert!(text.contains("CLAUDE.md:4  - Write clean code."), "{text}");
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["verdict"], "no_change_detected");
@@ -1314,6 +1402,55 @@ mod tests {
         assert_ne!(k(RunKind::Variant, "haiku", "a"), k(RunKind::Variant, "haiku", "b"));
         assert_eq!(k(RunKind::Base, "haiku", "a"), k(RunKind::Base, "haiku", "b"));
         assert_eq!(k(RunKind::Base, "haiku", "").len(), 8);
+
+        // Identical bullets in different files (or lines) are different variants.
+        let mut a = item("CLAUDE.md#x/a", 3, "- Use pnpm.");
+        let mut b = a.clone();
+        b.source = "db/CLAUDE.md".into();
+        assert_ne!(k(RunKind::Variant, "haiku", &item_key(&a)), k(RunKind::Variant, "haiku", &item_key(&b)));
+        let before = item_key(&a);
+        a.lines = (4, 4);
+        assert_ne!(before, item_key(&a));
+    }
+
+    #[test]
+    fn steering_hash_covers_fixture_settings_and_symlinks() {
+        let dir = repo(None);
+        let r = dir.path();
+        let test_path = r.join("tests/a/t.aptitude.yaml");
+        let (_, topts) = crate::yaml::load_test_with_options(&test_path).unwrap();
+        let cfg = Config::default();
+        let h = |cfg: &Config| steering_hash(&test_path, &topts, &resolved_settings(cfg, &topts, None));
+        let h0 = h(&cfg);
+        assert_eq!(h0, h(&cfg));
+
+        // A fixture file that is not part of `context:`.
+        write(&r.join("tests/a/fixture/package.json"), "{\"name\": \"x\"}");
+        let h1 = h(&cfg);
+        assert_ne!(h0, h1);
+
+        // A config default (resolved through the same precedence as execute).
+        let mut cfg2 = Config::default();
+        cfg2.defaults.permission_mode = Some("acceptEdits".into());
+        assert_ne!(h1, h(&cfg2));
+        cfg2.defaults = Default::default();
+        cfg2.defaults.agent_args = vec!["--x".into()];
+        assert_ne!(h1, h(&cfg2));
+        // --model resolves into the settings too.
+        assert_ne!(
+            steering_hash(&test_path, &topts, &resolved_settings(&cfg, &topts, Some("haiku"))),
+            h1
+        );
+
+        // Files reached through a symlinked fixture directory are hashed.
+        #[cfg(unix)]
+        {
+            write(&r.join("shared/data.txt"), "one");
+            std::os::unix::fs::symlink(r.join("shared"), r.join("tests/a/fixture/shared")).unwrap();
+            let h2 = h(&cfg);
+            write(&r.join("shared/data.txt"), "two");
+            assert_ne!(h2, h(&cfg));
+        }
     }
 
     #[test]
@@ -1321,18 +1458,39 @@ mod tests {
         let dir = repo(None);
         let root = dir.path().canonicalize().unwrap();
         let m = model(&root);
-        assert_eq!(resolve_target(&m, &root, "CLAUDE.md:3").unwrap().id, "CLAUDE.md#slugkit/pnpm");
-        assert_eq!(resolve_target(&m, &root, "./CLAUDE.md:4").unwrap().id, "CLAUDE.md#slugkit/filler");
+        assert_eq!(resolve_target(&m, &root, &root, "CLAUDE.md:3").unwrap().id, "CLAUDE.md#slugkit/pnpm");
+        assert_eq!(resolve_target(&m, &root, &root, "./CLAUDE.md:4").unwrap().id, "CLAUDE.md#slugkit/filler");
         let abs = format!("{}:4", root.join("CLAUDE.md").display());
-        assert_eq!(resolve_target(&m, &root, &abs).unwrap().id, "CLAUDE.md#slugkit/filler");
-        assert_eq!(resolve_target(&m, &root, "CLAUDE.md#slugkit/pnpm").unwrap().lines, (3, 3));
+        assert_eq!(resolve_target(&m, &root, &root, &abs).unwrap().id, "CLAUDE.md#slugkit/filler");
+        assert_eq!(resolve_target(&m, &root, &root, "CLAUDE.md#slugkit/pnpm").unwrap().lines, (3, 3));
 
-        let e = resolve_target(&m, &root, "CLAUDE.md:2").unwrap_err().to_string();
+        let e = resolve_target(&m, &root, &root, "CLAUDE.md:2").unwrap_err().to_string();
         assert!(e.contains("no steering item at CLAUDE.md:2") && e.contains("CLAUDE.md:3  - Use pnpm."), "{e}");
-        let e = resolve_target(&m, &root, "CLAUDE.md#nope").unwrap_err().to_string();
+        let e = resolve_target(&m, &root, &root, "CLAUDE.md#nope").unwrap_err().to_string();
         assert!(e.contains("no steering item with id") && e.contains("CLAUDE.md#slugkit/filler"), "{e}");
-        let e = resolve_target(&m, &root, "other.md:1").unwrap_err().to_string();
+        let e = resolve_target(&m, &root, &root, "other.md:1").unwrap_err().to_string();
         assert!(e.contains("not a steering source") && e.contains("sources: CLAUDE.md"), "{e}");
+    }
+
+    #[test]
+    fn resolve_target_is_relative_to_cwd() {
+        let dir = repo(None);
+        let root = dir.path().canonicalize().unwrap();
+        write(&root.join("db/CLAUDE.md"), "# db\n\n- Use migrations.\n");
+        let mut m = model(&root);
+        let mut db = item("db/CLAUDE.md#db/migrations", 3, "- Use migrations.");
+        db.source = "db/CLAUDE.md".into();
+        m.items.push(db);
+        let mut src = m.sources[0].clone();
+        src.path = "db/CLAUDE.md".into();
+        m.sources.push(src);
+
+        let cwd = root.join("db");
+        assert_eq!(resolve_target(&m, &root, &cwd, "CLAUDE.md:3").unwrap().id, "db/CLAUDE.md#db/migrations");
+        assert_eq!(resolve_target(&m, &root, &cwd, "../CLAUDE.md:3").unwrap().id, "CLAUDE.md#slugkit/pnpm");
+        // A non-canonical cwd spelling still resolves.
+        let odd = root.join("db/../db");
+        assert_eq!(resolve_target(&m, &root, &odd, "./CLAUDE.md:3").unwrap().id, "db/CLAUDE.md#db/migrations");
     }
 
     fn report_with(verdict: Verdict) -> PruneReport {
@@ -1366,7 +1524,10 @@ mod tests {
             let o = apply(&report_with(v), &m, root, true, &mut &b"y\n"[..], &mut out).unwrap();
             assert!(matches!(o, ApplyOutcome::NotApplicable(_)), "{o:?}");
         }
-        let nc = report_with(Verdict::NoChangeDetected { tests: vec!["t".into()], runs: 2 });
+        let nc = report_with(Verdict::NoChangeDetected {
+            tests: vec![NoChange { test: "t".into(), base: c(2, 2), variant: c(2, 2) }],
+            runs: 2,
+        });
         let o = apply(&nc, &m, root, false, &mut &b"y\n"[..], &mut out).unwrap();
         assert!(matches!(o, ApplyOutcome::Refused(ref m) if m.contains("not a terminal")), "{o:?}");
         assert_eq!(std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(), CLAUDE_MD);
@@ -1414,8 +1575,8 @@ mod tests {
             m.items[1].text = lines[2].into();
             m.items[2].text = lines[3].into();
         }
-        let filler = resolve_target(&m, &root, "CLAUDE.md:4").unwrap().id.clone();
-        let pnpm = resolve_target(&m, &root, "CLAUDE.md:3").unwrap().id.clone();
+        let filler = resolve_target(&m, &root, &root, "CLAUDE.md:4").unwrap().id.clone();
+        let pnpm = resolve_target(&m, &root, &root, "CLAUDE.md:3").unwrap().id.clone();
         let o = PruneOptions {
             runs: cfg.prune.runs,
             model: Some("haiku".into()),

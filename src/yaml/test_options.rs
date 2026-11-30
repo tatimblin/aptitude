@@ -85,25 +85,28 @@ impl TryFrom<RawContextEntry> for ContextEntry {
     type Error = String;
 
     fn try_from(raw: RawContextEntry) -> std::result::Result<Self, String> {
-        let RawContextMap { path, without, from } = match raw {
-            RawContextEntry::Path(p) => return Ok(ContextEntry::Path(p)),
-            RawContextEntry::Map(m) => m,
+        let (path, without, from, bare) = match raw {
+            RawContextEntry::Path(p) => (p, None, None, true),
+            RawContextEntry::Map(m) => (m.path, m.without, m.from, false),
         };
+        // A path must name something inside the workspace: relative, no `..`, and not the
+        // workspace root itself (`.` or empty).
+        let inside = path.components().any(|c| matches!(c, Component::Normal(_)))
+            && path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        if !inside {
+            return Err(format!(
+                "context `path` must be relative and inside the workspace (no `..`, not `.`): {}",
+                path.display()
+            ));
+        }
+        if bare {
+            return Ok(ContextEntry::Path(path));
+        }
         match (without, from) {
             (Some(without), None) => Ok(ContextEntry::Replace { path, without }),
-            (None, Some(from)) => {
-                let inside = !path.as_os_str().is_empty()
-                    && path
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-                if !inside {
-                    return Err(format!(
-                        "context `path` must be relative and inside the workspace (no `..`): {}",
-                        path.display()
-                    ));
-                }
-                Ok(ContextEntry::From { path, from })
-            }
+            (None, Some(from)) => Ok(ContextEntry::From { path, from }),
             (Some(_), Some(_)) => Err(format!(
                 "context entry `{}`: use either `without` or `from`, not both",
                 path.display()
@@ -461,6 +464,11 @@ assertions:
             "context: [{path: x, from: a, without: b}]\n",
             "context: [{path: x}]\n",
             "context: [{path: x, form: a}]\n",
+            "context: [{path: ., from: a}]\n",
+            "context: [{path: '', from: a}]\n",
+            "context: [{path: ./., from: a}]\n",
+            "context: ['.']\n",
+            "context: [{path: ., without: w.md}]\n",
         ] {
             assert!(TestOptions::from_yaml(yaml).is_err(), "{yaml}");
         }

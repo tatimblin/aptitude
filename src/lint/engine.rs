@@ -30,6 +30,8 @@ pub struct ResolvedRule {
     pub rule: Arc<dyn Rule>,
     /// Its effective severity, params and origin.
     pub config: RuleConfig,
+    /// A script rule (`command:`): runs an external process.
+    pub script: bool,
 }
 
 impl std::fmt::Debug for ResolvedRule {
@@ -82,6 +84,18 @@ pub fn lint(
     lint_with_rules(model, cfg, cfg_path, coverage, only_rules, builtins)
 }
 
+/// [`lint`] without script rules: for `lint --hook`, which must be fast and free of side
+/// effects (a script could write files or run git, and the hook lints twice per edit, once
+/// in a mirror of the repo). Script rules run in `aptitude lint` / CI only.
+pub fn lint_without_scripts(
+    model: &SteeringModel,
+    cfg: &LintConfig,
+    cfg_path: Option<&Path>,
+) -> anyhow::Result<LintResult> {
+    let builtins = super::rules::builtin().into_iter().map(Arc::from).collect();
+    run(model, cfg, cfg_path, None, &[], builtins, true)
+}
+
 /// [`lint`] with an explicit set of built-in rules (for tests and embedding).
 pub fn lint_with_rules(
     model: &SteeringModel,
@@ -91,7 +105,22 @@ pub fn lint_with_rules(
     only_rules: &[String],
     builtins: Vec<Arc<dyn Rule>>,
 ) -> anyhow::Result<LintResult> {
+    run(model, cfg, cfg_path, coverage, only_rules, builtins, false)
+}
+
+fn run(
+    model: &SteeringModel,
+    cfg: &LintConfig,
+    cfg_path: Option<&Path>,
+    coverage: Option<&Coverage>,
+    only_rules: &[String],
+    builtins: Vec<Arc<dyn Rule>>,
+    skip_scripts: bool,
+) -> anyhow::Result<LintResult> {
     let (mut resolved, mut diags) = resolve(cfg, cfg_path, &model.root, builtins.clone());
+    if skip_scripts {
+        resolved.retain(|r| !r.script);
+    }
 
     if !only_rules.is_empty() {
         resolved.retain(|r| only_rules.iter().any(|n| n == r.rule.name()));
@@ -107,6 +136,7 @@ pub fn lint_with_rules(
                         params: cfg.rules.get(name).map(params_of).unwrap_or(Value::Null),
                         origin: "--rule".into(),
                     },
+                    script: false,
                 }),
                 None => diags.push(config_diag(Path::new(""), format!("--rule: unknown or disabled rule `{name}`"))),
             }
@@ -183,6 +213,7 @@ pub fn resolve(
         entries: BTreeMap::new(),
         diags: Vec::new(),
         stack: Vec::new(),
+        scripts: std::collections::BTreeSet::new(),
     };
     r.load_rules_dir(&base.join(RULES_DIR));
     if let Some(p) = cfg_path.and_then(|p| p.canonicalize().ok()) {
@@ -195,6 +226,7 @@ pub fn resolve(
     r.apply_extends(&cfg.extends, &base, &cfg_file);
     r.apply_rules(&cfg.rules, &origin, &cfg_file);
 
+    let scripts = std::mem::take(&mut r.scripts);
     let resolved = r
         .entries
         .into_values()
@@ -205,7 +237,8 @@ pub fn resolve(
                 } else {
                     e.params
                 };
-                ResolvedRule { rule: e.rule, config: RuleConfig { severity, params, origin: e.origin } }
+                let script = scripts.contains(e.rule.name());
+                ResolvedRule { rule: e.rule, config: RuleConfig { severity, params, origin: e.origin }, script }
             })
         })
         .collect();
@@ -285,6 +318,8 @@ struct Resolver {
     diags: Vec<Diagnostic>,
     /// Canonical paths of config files being loaded (cycle detection).
     stack: Vec<PathBuf>,
+    /// Names of the defined rules that are script rules.
+    scripts: std::collections::BTreeSet<String>,
 }
 
 impl Resolver {
@@ -316,6 +351,11 @@ impl Resolver {
                 if self.builtins.iter().any(|b| b.name() == name) {
                     self.error(file, format!("rule `{name}` redefines a built-in rule"));
                     return;
+                }
+                if v.get("command").is_some() {
+                    self.scripts.insert(name.clone());
+                } else {
+                    self.scripts.remove(&name);
                 }
                 self.defined.insert(name.clone(), d.rule.clone());
                 let severity = Some(d.rule.default_severity());
@@ -688,5 +728,10 @@ pub(crate) mod tests {
         assert_eq!(res.diagnostics.len(), 1, "{:?}", res.diagnostics);
         assert_eq!(res.diagnostics[0].message, "hi");
         assert!(res.diagnostics[0].origin.starts_with("script:echo"));
+
+        // Hook mode: script rules never run.
+        let res = run(&model(dir.path()), &c, None, None, &[], builtins(), true).unwrap();
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        assert!(res.rules_run.iter().all(|(n, _, _)| n != "my-script"));
     }
 }

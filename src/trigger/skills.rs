@@ -54,14 +54,33 @@ pub fn load_skill(dir: &Path, root: &Path) -> anyhow::Result<TriggerSkill> {
     let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let skill_md = md_path.strip_prefix(&root).map(Path::to_path_buf).unwrap_or(md_path.clone());
+    let name = match fm.name.filter(|n| !n.is_empty()) {
+        Some(n) if valid_name(&n) => n,
+        Some(n) => {
+            eprintln!(
+                "warning: {}: skill name {n:?} is not a valid skill name (lowercase letters, \
+                 digits and single hyphens); using the directory name {dir_name:?}",
+                skill_md.display()
+            );
+            dir_name
+        }
+        None => dir_name,
+    };
     Ok(TriggerSkill {
-        name: fm.name.filter(|n| !n.is_empty()).unwrap_or(dir_name),
+        name,
         dir,
         skill_md,
         description: fm.description.unwrap_or_default(),
         description_line: fm.description_line,
         body: fm.body,
     })
+}
+
+/// Is `name` safe to use as a skill name (and so as a path component)?
+/// `^[a-z0-9]+(-[a-z0-9]+)*$`: never empty, no `/`, `\`, `.` or `..`.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -127,6 +146,24 @@ mod tests {
         let fm = parse_frontmatter("# Just body");
         assert_eq!(fm.name, None);
         assert_eq!(fm.description_line, 0);
+    }
+
+    #[test]
+    fn skill_names_are_validated() {
+        for ok in ["greeter", "demo-greeter", "pg2", "a-b-c"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in ["", "../evil", "a/b", "a\\b", "..", ".", "Greeter", "a--b", "-a", "a-", "a b", "a_b"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills/real-name");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: ../../escape\ndescription: d\n---\nbody\n").unwrap();
+        let s = load_skill(&skill, dir.path()).unwrap();
+        assert_eq!(s.name, "real-name");
+        std::fs::write(skill.join("SKILL.md"), "---\nname: fine-name\n---\nbody\n").unwrap();
+        assert_eq!(load_skill(&skill, dir.path()).unwrap().name, "fine-name");
     }
 
     #[test]

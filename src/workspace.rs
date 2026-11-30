@@ -261,9 +261,10 @@ fn in_tree_link_text(root: &Path, link: &Path, resolved: &Path) -> Option<PathBu
     Some(text)
 }
 
-/// Reject absolute paths and `..` so transforms stay inside the workspace.
+/// Reject absolute paths and `..` so transforms stay inside the workspace, and empty or
+/// `.`-only paths, which would name the workspace root itself.
 fn checked_rel(rel: &Path) -> Result<&Path> {
-    if rel.as_os_str().is_empty()
+    if !rel.components().any(|c| matches!(c, Component::Normal(_)))
         || rel
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
@@ -659,6 +660,12 @@ mod tests {
         assert!(prepare(fx.path(), &[Transform::Remove("missing.md".into())], &opts()).is_err());
         assert!(prepare(fx.path(), &[Transform::Remove("../x".into())], &opts()).is_err());
         assert!(prepare(fx.path(), &[Transform::Replace("/etc/x".into(), String::new())], &opts()).is_err());
+        // `.` or empty names the workspace root: never a transform target.
+        for root_like in [".", "", "./."] {
+            let copy = Transform::CopyIn { from: fx.path().to_path_buf(), to: root_like.into() };
+            assert!(prepare(fx.path(), &[copy], &opts()).is_err(), "{root_like:?}");
+            assert!(prepare(fx.path(), &[Transform::Remove(root_like.into())], &opts()).is_err(), "{root_like:?}");
+        }
     }
 
     #[test]

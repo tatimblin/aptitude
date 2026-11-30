@@ -157,6 +157,8 @@ pub struct RawExecutionResult {
     /// Each agent can store its own session-recovery data here (e.g., database
     /// query parameters) without polluting the shared struct with agent-specific fields.
     pub agent_context: Option<Box<dyn Any + Send>>,
+    /// The agent process's exit code, when it ran and exited normally.
+    pub exit_code: Option<i32>,
 }
 
 impl std::fmt::Debug for RawExecutionResult {
@@ -165,6 +167,7 @@ impl std::fmt::Debug for RawExecutionResult {
             .field("session_log_path", &self.session_log_path)
             .field("stdout", &self.stdout)
             .field("agent_context", &self.agent_context.as_ref().map(|_| "..."))
+            .field("exit_code", &self.exit_code)
             .finish()
     }
 }

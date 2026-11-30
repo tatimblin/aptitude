@@ -138,7 +138,8 @@ IDs combine the heading path with a short content hash, so they stay stable when
 - **YAML rules**: a pattern match on item text or refs, a message, an optional fix. They cover
   most opinions.
 - **Script rules**: any executable. It reads `{model, config}` as JSON on stdin and writes
-  diagnostics as JSON lines on stdout.
+  diagnostics as JSON lines on stdout. Script rules run in `aptitude lint` and CI only; the
+  `lint --hook` path skips them, since a hook must be fast and free of side effects.
 - **Experiment rules**: YAML that asks for an experiment per item. aptitude runs it, caches
   it and enforces the budget. The rule only states when to report.
 

@@ -1,0 +1,22 @@
+{"type": "cost-state", "whatever": 1}
+{"type": "attachment", "cwd": "/w/alpha", "attachment": {"type": "skill_listing", "names": ["other-skill", "league-tracker"], "skillCount": 2, "isInitial": true}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "<command-name>/foo</command-name>\n<command-args></command-args>"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "/league-tracker"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "pull the league schedule for this week please"}, "origin": {"kind": "human"}}
+{"type": "assistant", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "league-tracker"}}]}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "Base directory for this skill: /x\n\nSKILL body here"}, "isMeta": true, "sourceToolUseID": "t1"}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "tool output"}]}, "toolUseResult": {"success": true}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "refactor the game loop in the engine"}, "origin": {"kind": "human"}}
+{"type": "assistant", "cwd": "/w/alpha", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "x"}}]}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": [{"type": "text", "text": "summarize this log file for me <pasted_content id=\"9\">secret paste line\nmore</pasted_content>"}]}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": true, "message": {"role": "user", "content": "sidechain prompt about league standings results"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "<system-reminder>league schedule</system-reminder>"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "[Request interrupted by user for tool use] league game"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "what time is my game on thursday night"}, "origin": {"kind": "human"}}
+{"type": "assistant", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "sports:league-tracker"}}]}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "what are the standings in the premier league table"}, "origin": {"kind": "human"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "how long should I bake sourdough bread"}, "origin": {"kind": "human"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "Pull the league schedule for this week please"}, "origin": {"kind": "human"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "automated note about league schedule results here"}, "origin": {"kind": "task-notification"}}
+{"type": "user", "cwd": "/w/alpha", "isSidechain": false, "message": {"role": "user", "content": "You are a test grader. Evaluate the league standings output"}, "entrypoint": "sdk-cli"}
+not json at all

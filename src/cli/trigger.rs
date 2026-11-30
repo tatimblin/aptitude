@@ -18,8 +18,20 @@ pub struct TriggerArgs {
     pub all: bool,
 
     /// Generate should / shouldn't-trigger prompts for the skill
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from_logs")]
     pub generate: bool,
+
+    /// Draft the prompts file from your real prompts in local Claude Code session logs
+    #[arg(long)]
+    pub from_logs: bool,
+
+    /// With --from-logs: most sessions to read, newest first
+    #[arg(long, default_value_t = trigger::mine::DEFAULT_MAX_SESSIONS, requires = "from_logs")]
+    pub max_sessions: usize,
+
+    /// With --from-logs: most prompts per list (should / should_not)
+    #[arg(long, default_value_t = trigger::mine::DEFAULT_MAX_PROMPTS, requires = "from_logs")]
+    pub max_prompts: usize,
 
     /// Runs per prompt (overrides `trigger.runs` in config)
     #[arg(long)]
@@ -61,6 +73,9 @@ pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
 
     if args.generate {
         return generate(&selected, args);
+    }
+    if args.from_logs {
+        return from_logs(&selected, args);
     }
 
     let runs = args.runs.unwrap_or(cfg.trigger.runs);
@@ -129,4 +144,76 @@ fn generate(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> 
     }
     eprintln!("Review the prompts, then run `aptitude trigger <skill>`.");
     Ok(0)
+}
+
+/// `--from-logs`: draft a prompts file per skill from local session logs; never overwrite
+/// one. Prints counts and paths only, never other prompts.
+fn from_logs(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> {
+    use trigger::mine;
+    if args.max_prompts == 0 {
+        bail!("--max-prompts must be at least 1");
+    }
+    let mut todo = Vec::new();
+    for s in skills {
+        let path = trigger::prompts_path(&s.dir);
+        if path.exists() {
+            if args.all {
+                eprintln!("skip {}: {} already exists", s.name, path.display());
+                continue;
+            }
+            bail!(
+                "{} already exists; aptitude never overwrites it. Edit it, or delete it and run \
+                 --from-logs again.",
+                path.display()
+            );
+        }
+        todo.push(s);
+    }
+    if todo.is_empty() {
+        return Ok(0);
+    }
+    let projects = mine::default_projects_dir()?;
+    eprintln!("Reading local session logs in {}…", projects.display());
+    let scan = mine::scan(&projects, args.max_sessions, &mine::temp_prefixes())?;
+    eprintln!(
+        "Scanned {} sessions ({} excluded as temp/aptitude runs).",
+        scan.sessions.len(),
+        scan.excluded_temp
+    );
+    let mut code = 0;
+    for s in todo {
+        let m = mine::mine(&scan.sessions, s, args.max_prompts);
+        eprintln!(
+            "{}: {} invocations found; candidates: {} should, {} should_not",
+            s.name, m.invocations, m.should_candidates, m.should_not_candidates
+        );
+        if m.prompts.is_empty() {
+            eprintln!(
+                "note: no real prompts found for {} in your logs; nothing written. Write \
+                 aptitude.triggers.yaml by hand, or run `aptitude trigger {} --generate`.",
+                s.name, s.name
+            );
+            code = 1;
+            continue;
+        }
+        let path = mine::write_mined(s, &m.prompts, scan.sessions.len())?;
+        println!(
+            "wrote {} ({} should, {} should_not)",
+            path.display(),
+            m.prompts.should.len(),
+            m.prompts.should_not.len()
+        );
+        if m.prompts.should.len() < mine::FEW_SHOULD {
+            eprintln!(
+                "note: {} has little real usage in your logs (only {} should prompt(s)). Add \
+                 should prompts by hand, or draft some with `aptitude trigger {} --generate` \
+                 (after moving this file aside).",
+                s.name,
+                m.prompts.should.len(),
+                s.name
+            );
+        }
+    }
+    eprintln!("Review the prompts, then run `aptitude trigger <skill>`.");
+    Ok(code)
 }

@@ -3,11 +3,13 @@
 //!
 //! - [`skills`]: find skills and read their `SKILL.md` frontmatter.
 //! - [`prompts`]: the `aptitude.triggers.yaml` prompts file and `--generate`.
+//! - [`mine`]: `--from-logs`, prompts mined from local Claude Code session logs.
 //! - [`detect`]: per-run evidence from the session log (Skill calls, listing, tokens).
 //! - [`run`]: plan, budget and parallel execution in fresh workspaces.
 //! - [`report`]: rates, text rendering and `skill-trigger` lint diagnostics.
 
 pub mod detect;
+pub mod mine;
 pub mod prompts;
 pub mod report;
 pub mod run;

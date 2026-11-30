@@ -117,6 +117,24 @@ fn relative_paths(paths: &[PathBuf], cwd: &Path, root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Map the repo's aptitude tests onto steering sources (file-level coverage). Any problem
+/// discovering or loading tests turns coverage off rather than failing the lint.
+fn compute_coverage(root: &std::path::Path, model: &crate::steering::SteeringModel) -> Option<crate::steering::Coverage> {
+    let config = crate::config::Config::discover(root).map(|(c, _)| c).unwrap_or_default();
+    match crate::experiment::coverage::build(root, &config, model) {
+        Ok((coverage, warnings)) => {
+            for w in warnings {
+                eprintln!("aptitude lint: coverage: {w}");
+            }
+            Some(coverage)
+        }
+        Err(e) => {
+            eprintln!("aptitude lint: coverage unavailable: {e}");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,23 +173,5 @@ mod tests {
         assert!(render(&r, Format::Text).unwrap().contains("0 errors"));
         assert!(render(&r, Format::Json).unwrap().contains("rules_run"));
         assert!(render(&r, Format::Sarif).unwrap().contains("2.1.0"));
-    }
-}
-
-/// Map the repo's aptitude tests onto steering sources (file-level coverage). Any problem
-/// discovering or loading tests turns coverage off rather than failing the lint.
-fn compute_coverage(root: &std::path::Path, model: &crate::steering::SteeringModel) -> Option<crate::steering::Coverage> {
-    let config = crate::config::Config::discover(root).map(|(c, _)| c).unwrap_or_default();
-    match crate::experiment::coverage::build(root, &config, model) {
-        Ok((coverage, warnings)) => {
-            for w in warnings {
-                eprintln!("aptitude lint: coverage: {w}");
-            }
-            Some(coverage)
-        }
-        Err(e) => {
-            eprintln!("aptitude lint: coverage unavailable: {e}");
-            None
-        }
     }
 }

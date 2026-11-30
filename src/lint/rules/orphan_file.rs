@@ -14,8 +14,9 @@ const NAME: &str = "orphan-file";
 ///
 /// A file counts as mentioned when a ref value (any kind, fenced or not, with `$SKILL_DIR/`
 /// style prefixes stripped) equals or ends with its skill-relative path, has the same file
-/// name, or when its skill-relative path appears verbatim in the mentioning file's text on
-/// disk. Assets, plugin metadata, hooks, caches, `node_modules`, changelogs, licenses and
+/// name, or when its skill-relative path (or its path relative to the mentioning file)
+/// appears verbatim in the mentioning file's text on disk. Mentioned files are followed in
+/// turn, scripts included (a wrapper script that execs a sibling leads to it). Assets, plugin metadata, hooks, caches, `node_modules`, changelogs, licenses and
 /// tests are never reported.
 pub struct OrphanFile;
 
@@ -75,9 +76,18 @@ impl Rule for OrphanFile {
                     .map(|r| strip_prefixes(&r.value))
                     .collect();
                 let raw = read(ctx, &file).unwrap_or_default();
+                let file_dir = file.parent().unwrap_or(Path::new(""));
                 pending.retain(|(path, rel)| {
-                    let hit = values.iter().any(|v| mentions(v, rel)) || raw.contains(rel.as_str());
-                    if hit && rel.ends_with(".md") {
+                    // Also the path relative to the mentioning file (`$SCRIPT_DIR/run.js` in
+                    // `scripts/main.sh` names `scripts/run.js`).
+                    let local = path
+                        .strip_prefix(file_dir)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"));
+                    let hit = values.iter().any(|v| mentions(v, rel))
+                        || raw.contains(rel.as_str())
+                        || local.is_some_and(|l| contains_path(&raw, &l));
+                    if hit {
                         queue.push_back(path.clone());
                     }
                     !hit
@@ -116,6 +126,17 @@ fn mentions(value: &str, rel: &str) -> bool {
     }
     let file = |p: &str| Path::new(p).file_name().map(|f| f.to_os_string());
     file(value).is_some() && file(value) == file(rel)
+}
+
+/// True if `text` contains `path` not preceded by a name character (so `run.js` does not
+/// match inside `prerun.js`).
+fn contains_path(text: &str, path: &str) -> bool {
+    text.match_indices(path).any(|(at, _)| {
+        !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    })
 }
 
 /// True if a skill-relative path is a file whose discoverability matters.
@@ -237,6 +258,40 @@ mod tests {
             .message
             .starts_with("`references/orphan.md` isn't mentioned by SKILL.md"));
         assert_eq!(d[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn script_run_by_a_mentioned_script_is_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "skills/s/SKILL.md", "Run `scripts/boot.sh`.\n");
+        write(
+            root,
+            "skills/s/scripts/boot.sh",
+            "#!/bin/sh\nexec node \"$SCRIPT_DIR/main.js\" \"$@\"\n",
+        );
+        write(root, "skills/s/scripts/main.js", "x\n");
+        write(root, "skills/s/scripts/other.js", "x\n");
+        let m = ModelBuilder::new(root)
+            .skill("skills/s")
+            .item_refs(
+                ItemKind::Paragraph,
+                1,
+                "Run `scripts/boot.sh`.",
+                vec![rf(RefKind::Script, "scripts/boot.sh", 1, Resolved::Exists)],
+            )
+            .skill_file("skills/s", "scripts/boot.sh")
+            .skill_file("skills/s", "scripts/main.js")
+            .skill_file("skills/s", "scripts/other.js")
+            .build();
+        let d = run(&OrphanFile, &m, "");
+        let paths: Vec<_> = d
+            .iter()
+            .map(|d| d.path.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(paths, vec!["skills/s/scripts/other.js"]);
+        assert!(contains_path("x \"$D/main.js\"", "main.js"));
+        assert!(!contains_path("premain.js", "main.js"));
     }
 
     #[test]

@@ -11,8 +11,19 @@ use super::model::{fnv1a32, Item, Load, Source, SourceKind, SteeringModel};
 use super::refs::{Resolver, SourceCtx};
 use super::SteeringConfig;
 
-/// Directory names never descended into.
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "__pycache__"];
+/// Directory names never descended into: VCS data, dependencies and build output. Dot
+/// directories other than `.claude` (`.venv`, `.next`, `.turbo`, `.cache`, ...) are skipped
+/// separately.
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "__pycache__",
+    "venv",
+    "vendor",
+    "dist",
+    "coverage",
+];
 
 /// Repo-relative path as a `/`-separated string.
 pub(crate) fn rel_str(p: &Path) -> String {
@@ -390,6 +401,13 @@ mod tests {
         assert!(!skip_dir(Path::new(".claude"), ".claude"));
         assert!(skip_dir(Path::new(".claude/worktrees"), "worktrees"));
         assert!(!skip_dir(Path::new("worktrees"), "worktrees"));
+        for heavy in [
+            "venv", ".venv", "vendor", "dist", ".next", ".turbo", "coverage", ".cache",
+        ] {
+            assert!(skip_dir(&Path::new("pkg").join(heavy), heavy), "{heavy}");
+        }
+        assert!(!skip_dir(Path::new("src"), "src"));
+        assert!(!skip_dir(Path::new("build"), "build"));
     }
 
     #[test]

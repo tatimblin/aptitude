@@ -12,6 +12,11 @@ const NAME: &str = "misplaced";
 /// A bullet or paragraph in an always-loaded source whose existing, unqualified path refs
 /// (at least two distinct ones) all sit in one top-level directory `D`. Suggests moving it to
 /// `D/CLAUDE.md`, which loads only when the agent works in `D`. Dot-directories are skipped.
+///
+/// Missing or unresolved paths in other folders (placeholders, globs) also count against a
+/// single folder. Items whose existing paths are all documents or directories (a "read
+/// `docs/a.md` and `docs/b.md`" pointer) are skipped: a pointer only works if it is loaded
+/// before the agent goes there.
 pub struct Misplaced;
 
 impl Rule for Misplaced {
@@ -51,10 +56,21 @@ impl Rule for Misplaced {
                 .filter(|r| r.qualifier.is_none())
                 .map(|r| strip_prefixes(&r.value).trim_end_matches('/'))
                 .collect();
-            if paths.len() < 2 {
+            if paths.len() < 2 || paths.iter().all(|p| is_doc(ctx.root, p)) {
                 continue;
             }
-            let tops: BTreeSet<Option<String>> = paths.iter().map(|p| top_dir(p)).collect();
+            // Paths that are missing or unresolved (placeholders like `crates/x/{a,b}.rs`)
+            // still show the item is about their folder too.
+            let others = item
+                .refs
+                .iter()
+                .filter(|r| r.kind == RefKind::Path && r.resolved != Resolved::Exists)
+                .filter(|r| r.qualifier.is_none())
+                .filter_map(|r| top_dir(strip_prefixes(&r.value).trim_end_matches('/')))
+                .chain(span_dirs(ctx.root, &item.text))
+                .map(Some);
+            let tops: BTreeSet<Option<String>> =
+                paths.iter().map(|p| top_dir(p)).chain(others).collect();
             let tops: Vec<Option<String>> = tops.into_iter().collect();
             let [Some(d)] = tops.as_slice() else { continue };
             let d = d.as_str();
@@ -79,6 +95,26 @@ impl Rule for Misplaced {
         }
         out
     }
+}
+
+/// Top directories (existing in the repo) of slash paths written in inline code spans, even
+/// ones the parser does not take as refs (`crates/x/{a,b}.rs`).
+fn span_dirs(root: &Path, text: &str) -> Vec<String> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| !s.contains(char::is_whitespace))
+        .filter_map(|s| top_dir(strip_prefixes(s).trim_end_matches('/')))
+        .filter(|d| !d.starts_with('.') && root.join(d).is_dir())
+        .collect()
+}
+
+/// True if repo-relative `p` is a directory or a prose document (`.md`, `.mdx`, `.txt`).
+fn is_doc(root: &Path, p: &str) -> bool {
+    let ext = Path::new(p)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("md" | "mdx" | "txt")) || root.join(p).is_dir()
 }
 
 /// First component of a relative path with at least two components.
@@ -149,9 +185,38 @@ mod tests {
                 ("Makefile", Resolved::Exists),
             ][..],
             &[("nope/a", Resolved::Exists), ("nope/b", Resolved::Exists)][..],
+            // A pointer to docs is read from anywhere.
+            &[
+                ("db/README.md", Resolved::Exists),
+                ("db/migrations/", Resolved::Exists),
+            ][..],
+            // A placeholder path in another folder.
+            &[
+                ("db/a.sql", Resolved::Exists),
+                ("db/b.sql", Resolved::Exists),
+                ("web/gen/{a,b}.ts", Resolved::Unknown),
+            ][..],
         ] {
             let (_dir, m) = bullet(refs);
             assert!(run(&Misplaced, &m, "").is_empty(), "{refs:?}");
         }
+    }
+
+    #[test]
+    fn unparsed_span_path_in_another_dir_blocks() {
+        let (dir, _) = bullet(&[]);
+        let m = ModelBuilder::new(dir.path())
+            .source("CLAUDE.md", SourceKind::ClaudeMd)
+            .item_refs(
+                ItemKind::Bullet,
+                3,
+                "- Generated: `db/a.sql`, `db/b.sql`, `web/gen/{a,b}.ts`",
+                vec![
+                    rf(RefKind::Path, "db/a.sql", 3, Resolved::Exists),
+                    rf(RefKind::Path, "db/b.sql", 3, Resolved::Exists),
+                ],
+            )
+            .build();
+        assert!(run(&Misplaced, &m, "").is_empty());
     }
 }

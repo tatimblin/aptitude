@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 
-use super::{is_md, params, FACTS};
+use super::{is_md, params, word_count, FACTS};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
 use crate::steering::{Item, ItemKind, Load};
 
@@ -14,6 +14,10 @@ const NAME: &str = "duplicate";
 /// `similarity`. Items are only compared within a group that loads together: all
 /// always-loaded sources, or the files of one skill. The later copy (by path, then line) is
 /// reported, with a fix removing it.
+///
+/// Items with fewer than `min(3, min_words)` words outside inline code are skipped: a list
+/// entry that is just a path or identifier (a file checklist, a step that names an API) repeats
+/// by structure, not as a duplicated rule.
 pub struct Duplicate;
 
 /// Parameters of [`Duplicate`].
@@ -86,7 +90,12 @@ impl Rule for Duplicate {
             items.sort_by(|a, b| (&a.source, a.lines.0).cmp(&(&b.source, b.lines.0)));
             let shingles: Vec<Option<HashSet<String>>> = items
                 .iter()
-                .map(|i| shingles(&i.text, p.min_words))
+                .map(|i| {
+                    if word_count(&strip_code_spans(&i.text)) < p.min_words.min(3) {
+                        return None;
+                    }
+                    shingles(&i.text, p.min_words)
+                })
                 .collect();
             for j in 1..items.len() {
                 let Some(sj) = &shingles[j] else { continue };
@@ -117,6 +126,21 @@ impl Rule for Duplicate {
         out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         out
     }
+}
+
+/// `text` with inline code spans (`` `...` ``) removed.
+fn strip_code_spans(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_code = false;
+    for c in text.chars() {
+        if c == '`' {
+            in_code = !in_code;
+            out.push(' ');
+        } else if !in_code {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Word 3-shingles of lowercased alphanumeric tokens; `None` below `min_words` words.
@@ -256,6 +280,41 @@ mod tests {
             .build();
         assert!(run(&Duplicate, &m, "").is_empty());
         assert!(run(&Duplicate, &m, "min_words: 1").len() == 1);
+    }
+
+    #[test]
+    fn path_only_list_entries_are_not_duplicates() {
+        // The same file listed in two checklists, or the same API step in two workflows.
+        let dir = tempfile::tempdir().unwrap();
+        let entry = "- [ ] `crate-a/src/services/{name}/state.rs` (add module)";
+        let m = ModelBuilder::new(dir.path())
+            .source("CLAUDE.md", SourceKind::ClaudeMd)
+            .item(ItemKind::Bullet, 3, entry)
+            .item(ItemKind::Bullet, 9, entry)
+            .item(
+                ItemKind::Bullet,
+                12,
+                "- Use `assets/general-template.md` for:",
+            )
+            .item(
+                ItemKind::Bullet,
+                20,
+                "- Use `assets/general-template.md` for:",
+            )
+            .item(
+                ItemKind::Bullet,
+                30,
+                "- Run `cargo test --all-features` before committing",
+            )
+            .item(
+                ItemKind::Bullet,
+                40,
+                "- Run `cargo test --all-features` before committing",
+            )
+            .build();
+        let d = run(&Duplicate, &m, "");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].line, 40);
     }
 
     #[test]

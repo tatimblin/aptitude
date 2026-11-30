@@ -526,3 +526,61 @@ fn comment_lines(src: &str) -> usize {
     }
     n
 }
+
+/// Real-repo false positives of `Resolved::Missing` (hand-labeled corpus): paths relative to
+/// a folder the prose names, build output, stock placeholder names, and `bun run <file>`.
+#[test]
+fn missing_only_when_clearly_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |p: &str, s: &str| {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, s).unwrap();
+    };
+    write("roles/web/defaults/main.yml", "x");
+    write("plugin/core/result.ts", "x");
+    write("tools/cli.ts", "x");
+    write(".gitignore", "build/\n");
+    write("build/.keep", "");
+    write("package.json", r#"{"scripts":{"build":"x"}}"#);
+    write(
+        "CLAUDE.md",
+        "# R\n\n\
+         - Role secrets go in the role's own `defaults/main.yml`.\n\
+         - One result type (`core/result.ts`).\n\
+         - Output lands in `build/index.js`.\n\
+         - Import as `./x.js`, never `./x.ts`.\n\
+         - Run `bun run tools/cli.ts` or `bun tools/gone.ts`; then `bun run build`, `bun run nope`.\n\
+         - Stale: `roles/web/old.yml` and `tools/old.ts`.\n",
+    );
+    let vcs = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success());
+    let m = build(root, &SteeringConfig::default()).unwrap();
+    let res = |v: &str| find_ref(&m, "CLAUDE.md", v).resolved;
+    assert_eq!(res("defaults/main.yml"), Resolved::Unknown);
+    assert_eq!(res("core/result.ts"), Resolved::Unknown);
+    if vcs {
+        assert_eq!(res("build/index.js"), Resolved::Unknown);
+    }
+    assert_eq!(res("./x.js"), Resolved::Unknown);
+    assert_eq!(res("./x.ts"), Resolved::Unknown);
+    let cli = find_ref(&m, "CLAUDE.md", "tools/cli.ts");
+    assert_eq!(
+        (cli.kind, cli.resolved),
+        (RefKind::Script, Resolved::Exists)
+    );
+    let gone = find_ref(&m, "CLAUDE.md", "tools/gone.ts");
+    assert_eq!(
+        (gone.kind, gone.resolved),
+        (RefKind::Script, Resolved::Missing)
+    );
+    assert_eq!(res("build"), Resolved::Exists);
+    assert_eq!(find_ref(&m, "CLAUDE.md", "nope").kind, RefKind::NpmScript);
+    assert_eq!(res("nope"), Resolved::Missing);
+    assert_eq!(res("roles/web/old.yml"), Resolved::Missing);
+    assert_eq!(res("tools/old.ts"), Resolved::Missing);
+}

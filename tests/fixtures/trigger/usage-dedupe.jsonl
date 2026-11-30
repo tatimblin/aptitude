@@ -1,0 +1,6 @@
+{"type":"user","message":{"role":"user","content":"hi"}}
+{"type":"assistant","message":{"id":"msg_A","role":"assistant","content":[{"type":"thinking","thinking":""}],"usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":10}}}
+{"type":"assistant","message":{"id":"msg_A","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"x"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":10}}}
+{"type":"cost-state","whatever":1}
+not json at all
+{"type":"assistant","message":{"id":"msg_B","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":2000,"output_tokens":5}}}

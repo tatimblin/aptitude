@@ -1,0 +1,435 @@
+//! Planning, budgeting and executing trigger runs.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use anyhow::{bail, Context};
+
+use super::detect::{analyze, builtins_in, RunEvidence};
+use super::prompts::{TriggerPrompts, PROMPTS_FILE};
+use super::report::{PromptKind, PromptReport, Rate, SkillReport, TriggerReport};
+use super::skills::TriggerSkill;
+use crate::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig};
+
+/// Most agent runs executed at once.
+pub const MAX_PARALLEL: usize = 4;
+
+/// Tools the agent may not use during trigger runs: they only need to decide.
+pub const DISALLOWED_TOOLS: &[&str] = &["Bash", "Edit", "Write", "NotebookEdit"];
+
+/// The skills and prompts to run, and how many times each.
+#[derive(Debug, Clone)]
+pub struct TriggerPlan {
+    /// Skills under test with their prompts.
+    pub skills: Vec<(TriggerSkill, TriggerPrompts)>,
+    /// Runs per prompt.
+    pub runs: u32,
+}
+
+impl TriggerPlan {
+    /// Number of prompts across all skills.
+    pub fn prompt_count(&self) -> usize {
+        self.skills.iter().map(|(_, p)| p.len()).sum()
+    }
+
+    /// Total agent runs: prompts × runs, over all skills.
+    pub fn total_runs(&self) -> u64 {
+        self.prompt_count() as u64 * self.runs as u64
+    }
+
+    /// One-line plan, e.g. `Running 48 runs (16 prompts × 3) for volo-sports…`.
+    pub fn describe(&self) -> String {
+        let names: Vec<&str> = self.skills.iter().map(|(s, _)| s.name.as_str()).collect();
+        format!(
+            "Running {} runs ({} prompts × {}) for {}…",
+            self.total_runs(),
+            self.prompt_count(),
+            self.runs,
+            names.join(", ")
+        )
+    }
+
+    /// Refuse a plan over the spend cap.
+    pub fn check_budget(&self, max_runs: u32) -> anyhow::Result<()> {
+        let total = self.total_runs();
+        if total > max_runs as u64 {
+            bail!(
+                "refusing to start {total} agent runs ({} prompts × {}): the cap is {max_runs}. \
+                 Lower --runs, trim the prompts, or raise --max-runs / `trigger.max_runs` in \
+                 .aptitude.yaml.",
+                self.prompt_count(),
+                self.runs
+            );
+        }
+        Ok(())
+    }
+}
+
+/// How the runs are executed.
+#[derive(Debug, Clone, Default)]
+pub struct TriggerRunOptions {
+    /// `--max-turns` for each run.
+    pub max_turns: u32,
+    /// Model override.
+    pub model: Option<String>,
+    /// Also install these skills (siblings) in every workspace.
+    pub siblings: Vec<TriggerSkill>,
+    /// Most runs at once (0 = [`MAX_PARALLEL`]).
+    pub parallel: usize,
+}
+
+/// One run's result.
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    /// Index into [`TriggerPlan::skills`].
+    pub skill: usize,
+    /// Should or should not.
+    pub kind: PromptKind,
+    /// Index into that kind's prompt list.
+    pub prompt: usize,
+    /// What the session showed, or why the run failed.
+    pub outcome: Result<RunEvidence, String>,
+}
+
+#[derive(Debug, Clone)]
+struct Job {
+    skill: usize,
+    kind: PromptKind,
+    prompt: usize,
+}
+
+fn jobs(plan: &TriggerPlan) -> Vec<Job> {
+    let mut out = Vec::new();
+    for (si, (_, p)) in plan.skills.iter().enumerate() {
+        for (kind, list) in [(PromptKind::Should, &p.should), (PromptKind::ShouldNot, &p.should_not)] {
+            for pi in 0..list.len() {
+                for _ in 0..plan.runs {
+                    out.push(Job { skill: si, kind, prompt: pi });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn prompt_text(plan: &TriggerPlan, skill: usize, kind: PromptKind, prompt: usize) -> &str {
+    let p = &plan.skills[skill].1;
+    match kind {
+        PromptKind::Should => &p.should[prompt],
+        PromptKind::ShouldNot => &p.should_not[prompt],
+    }
+}
+
+/// Execute every run in the plan, up to `opts.parallel` at a time, and build the report.
+/// `on_done(finished, total)` is called after each run.
+pub fn execute(
+    plan: &TriggerPlan,
+    opts: &TriggerRunOptions,
+    on_done: &(dyn Fn(usize, usize) + Sync),
+) -> anyhow::Result<TriggerReport> {
+    let harness = AgentHarness::new();
+    let agent = harness.get_agent(AgentType::Claude).context("claude agent not registered")?;
+    if !agent.is_available() {
+        bail!("`claude` is not available on this system");
+    }
+
+    let jobs = jobs(plan);
+    let total = jobs.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<RunResult>>> = Mutex::new(vec![None; total]);
+    let workers = match opts.parallel {
+        0 => MAX_PARALLEL,
+        n => n,
+    }
+    .min(total.max(1));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(job) = jobs.get(i) else { break };
+                let (skill, _) = &plan.skills[job.skill];
+                let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
+                let outcome = run_once(&harness, skill, prompt, opts).map_err(|e| format!("{e:#}"));
+                results.lock().unwrap()[i] = Some(RunResult {
+                    skill: job.skill,
+                    kind: job.kind,
+                    prompt: job.prompt,
+                    outcome,
+                });
+                on_done(done.fetch_add(1, Ordering::SeqCst) + 1, total);
+            });
+        }
+    });
+
+    let results: Vec<RunResult> = results.into_inner().unwrap().into_iter().flatten().collect();
+    Ok(build_report(plan, &results, opts))
+}
+
+/// One agent run in a fresh workspace.
+fn run_once(
+    harness: &AgentHarness,
+    skill: &TriggerSkill,
+    prompt: &str,
+    opts: &TriggerRunOptions,
+) -> anyhow::Result<RunEvidence> {
+    // In $TMPDIR, never under Claude's own temp dir (CLAUDE.md does not load there).
+    let ws = tempfile::Builder::new()
+        .prefix("aptitude-trigger-")
+        .tempdir()
+        .context("Failed to create workspace")?;
+    install_skills(ws.path(), skill, &opts.siblings)?;
+
+    let options = AgentOptions {
+        disallowed_tools: DISALLOWED_TOOLS.iter().map(|s| s.to_string()).collect(),
+        model: opts.model.clone(),
+        extra_args: vec![
+            "--setting-sources".into(),
+            "project".into(),
+            "--max-turns".into(),
+            opts.max_turns.to_string(),
+        ],
+        ..Default::default()
+    };
+    let config = ExecutionConfig::new()
+        .with_working_dir(ws.path().to_path_buf())
+        .with_options(options);
+    // A max-turns stop exits 1 but still writes the log; the adapter only fails when the
+    // log is missing.
+    let out = harness.execute(Some(AgentType::Claude), prompt, config)?;
+    let log_path = out.session_log_path.context("run produced no session log")?;
+    let log = std::fs::read_to_string(&log_path)
+        .with_context(|| format!("Failed to read {}", log_path.display()))?;
+    Ok(analyze(&out.result.tool_calls, &log, &skill.name))
+}
+
+/// Copy `skill` (and `siblings`, minus itself) to `<ws>/.claude/skills/<name>/`.
+pub fn install_skills(ws: &Path, skill: &TriggerSkill, siblings: &[TriggerSkill]) -> anyhow::Result<()> {
+    let base = ws.join(".claude").join("skills");
+    copy_skill(&skill.dir, &base.join(&skill.name))?;
+    for s in siblings {
+        if s.name != skill.name && !base.join(&s.name).exists() {
+            copy_skill(&s.dir, &base.join(&s.name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy a skill directory, following symlinks, without `.git` or the prompts file.
+fn copy_skill(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let walker = walkdir::WalkDir::new(src)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".git");
+    for entry in walker {
+        let entry = entry.with_context(|| format!("Failed to walk {}", src.display()))?;
+        let rel = entry.path().strip_prefix(src).unwrap_or(entry.path());
+        if rel == Path::new(PROMPTS_FILE) {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("Failed to copy {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Aggregate run results into a report (in plan order, independent of completion order).
+pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRunOptions) -> TriggerReport {
+    let mut skills = Vec::new();
+    for (si, (skill, prompts)) in plan.skills.iter().enumerate() {
+        let mut listed: Vec<String> = Vec::new();
+        let mut tokens = 0;
+        let mut max_turns = 0;
+        let mut reports = Vec::new();
+        for (kind, list) in [(PromptKind::Should, &prompts.should), (PromptKind::ShouldNot, &prompts.should_not)] {
+            for (pi, text) in list.iter().enumerate() {
+                let mut pr = PromptReport {
+                    kind,
+                    prompt: text.clone(),
+                    rate: Rate::default(),
+                    errors: 0,
+                    error: None,
+                    competitors: BTreeMap::new(),
+                };
+                for r in results.iter().filter(|r| r.skill == si && r.kind == kind && r.prompt == pi) {
+                    match &r.outcome {
+                        Ok(ev) => {
+                            pr.rate.runs += 1;
+                            pr.rate.triggered += ev.triggered as u32;
+                            tokens += ev.tokens;
+                            max_turns += ev.max_turns_reached as u32;
+                            let mut seen: Vec<&str> = ev.competitors(&skill.name).collect();
+                            seen.sort();
+                            seen.dedup();
+                            for c in seen {
+                                *pr.competitors.entry(c.to_string()).or_default() += 1;
+                            }
+                            for n in &ev.listed {
+                                if !listed.contains(n) {
+                                    listed.push(n.clone());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            pr.errors += 1;
+                            pr.error.get_or_insert_with(|| e.clone());
+                        }
+                    }
+                }
+                reports.push(pr);
+            }
+        }
+        let mut s = SkillReport {
+            name: skill.name.clone(),
+            skill_md: skill.skill_md.clone(),
+            description_line: skill.description_line,
+            should: Rate::default(),
+            should_not: Rate::default(),
+            prompts: reports,
+            tokens,
+            builtins_listed: builtins_in(&listed),
+            listed,
+            max_turns_reached: max_turns,
+        };
+        s.recompute_totals();
+        skills.push(s);
+    }
+    TriggerReport {
+        runs_per_prompt: plan.runs,
+        model: opts.model.clone(),
+        with_siblings: !opts.siblings.is_empty(),
+        tokens: skills.iter().map(|s| s.tokens).sum(),
+        skills,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn skill(name: &str, dir: PathBuf) -> TriggerSkill {
+        TriggerSkill {
+            name: name.into(),
+            dir,
+            skill_md: format!(".claude/skills/{name}/SKILL.md").into(),
+            description: String::new(),
+            description_line: 3,
+            body: String::new(),
+        }
+    }
+
+    fn plan(n_should: usize, n_not: usize, runs: u32, skills: usize) -> TriggerPlan {
+        let p = TriggerPrompts {
+            should: (0..n_should).map(|i| format!("s{i}")).collect(),
+            should_not: (0..n_not).map(|i| format!("n{i}")).collect(),
+        };
+        TriggerPlan {
+            skills: (0..skills).map(|i| (skill(&format!("k{i}"), PathBuf::new()), p.clone())).collect(),
+            runs,
+        }
+    }
+
+    #[test]
+    fn budget_and_description() {
+        let p = plan(8, 8, 3, 1);
+        assert_eq!(p.total_runs(), 48);
+        assert_eq!(p.describe(), "Running 48 runs (16 prompts × 3) for k0…");
+        assert!(p.check_budget(60).is_ok());
+        assert!(p.check_budget(48).is_ok());
+        let two = plan(8, 8, 3, 2);
+        assert_eq!(two.total_runs(), 96);
+        let err = two.check_budget(60).unwrap_err().to_string();
+        assert!(err.contains("96") && err.contains("60") && err.contains("--max-runs"), "{err}");
+        assert_eq!(jobs(&two).len(), 96);
+    }
+
+    #[test]
+    fn report_aggregates_in_plan_order() {
+        let p = plan(2, 1, 2, 1);
+        let ev = |triggered: bool, other: Option<&str>| RunEvidence {
+            triggered,
+            skills_invoked: other.map(|o| vec![o.to_string()]).unwrap_or_default(),
+            listed: vec!["k0".into(), "dataviz".into()],
+            tokens: 10,
+            max_turns_reached: false,
+        };
+        let r = |kind, prompt, outcome| RunResult { skill: 0, kind, prompt, outcome };
+        // Completion order is shuffled on purpose.
+        let results = vec![
+            r(PromptKind::ShouldNot, 0, Ok(ev(true, None))),
+            r(PromptKind::Should, 1, Ok(ev(false, Some("rival")))),
+            r(PromptKind::Should, 0, Ok(ev(true, None))),
+            r(PromptKind::Should, 1, Err("boom".into())),
+            r(PromptKind::Should, 0, Ok(ev(true, None))),
+            r(PromptKind::ShouldNot, 0, Ok(ev(false, None))),
+        ];
+        let rep = build_report(&p, &results, &TriggerRunOptions::default());
+        let s = &rep.skills[0];
+        assert_eq!(s.should, Rate { triggered: 2, runs: 3 });
+        assert_eq!(s.should_not, Rate { triggered: 1, runs: 2 });
+        assert_eq!(s.prompts[0].prompt, "s0");
+        assert_eq!(s.prompts[1].errors, 1);
+        assert_eq!(s.prompts[1].error.as_deref(), Some("boom"));
+        assert_eq!(s.prompts[1].competitors.get("rival"), Some(&1));
+        assert_eq!(s.prompts[2].kind, PromptKind::ShouldNot);
+        assert_eq!(s.tokens, 50);
+        assert_eq!(rep.tokens, 50);
+        assert!(s.was_listed());
+        assert_eq!(s.builtins_listed, vec!["dataviz"]);
+    }
+
+    #[test]
+    fn installs_skill_without_prompts_file() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trigger/repo");
+        let all = super::super::skills::find_skills(&root).unwrap();
+        let greeter = all.iter().find(|s| s.name == "greeter").unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        install_skills(ws.path(), greeter, &all).unwrap();
+        let base = ws.path().join(".claude/skills");
+        assert!(base.join("greeter/SKILL.md").is_file());
+        assert!(!base.join("greeter").join(PROMPTS_FILE).exists());
+        assert!(base.join("dir-named/SKILL.md").is_file());
+    }
+
+    /// Live: 2 should + 2 should-not prompts × 1 run of the `skill-trigger` example skill.
+    #[test]
+    #[ignore = "runs claude"]
+    fn live_pg_migration_review_trigger() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/skill-trigger/fixture");
+        let skill = super::super::skills::load_skill(
+            &root.join(".claude/skills/pg-migration-review"),
+            &root,
+        )
+        .unwrap();
+        assert_eq!(skill.name, "pg-migration-review");
+        let prompts = TriggerPrompts {
+            should: vec![
+                "Is this migration safe to run against prod? ALTER TABLE orders ADD COLUMN status text NOT NULL DEFAULT 'new';".into(),
+                "Review my Postgres migration for locking problems before I ship it: CREATE INDEX orders_status_idx ON orders(status);".into(),
+            ],
+            should_not: vec![
+                "Write a SQL query that counts orders per status.".into(),
+                "What's the difference between a Postgres view and a materialized view?".into(),
+            ],
+        };
+        let plan = TriggerPlan { skills: vec![(skill, prompts)], runs: 1 };
+        let opts = TriggerRunOptions { max_turns: 3, model: Some("haiku".into()), ..Default::default() };
+        let report = execute(&plan, &opts, &|_, _| {}).unwrap();
+        eprintln!("{}", crate::trigger::render_text(&report));
+        let s = &report.skills[0];
+        assert_eq!(s.errors(), 0, "{:?}", s.prompts);
+        assert_eq!(s.should.runs + s.should_not.runs, 4);
+        assert!(s.was_listed(), "skill not listed: {:?}", s.listed);
+        assert!(s.should.triggered >= 1, "{s:?}");
+        assert!(report.tokens > 0);
+    }
+}

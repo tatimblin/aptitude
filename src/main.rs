@@ -208,7 +208,9 @@ fn main() -> Result<()> {
         } => {
             let agent_type = parse_agent_type(agent.as_deref())?;
 
-            if path.is_file() {
+            if path.is_file() && list_tests {
+                println!("{}", path.display());
+            } else if path.is_file() {
                 // Single file mode: discover config from the test file's directory.
                 let start = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let (config, _) = load_or_discover_config(start, config_path.as_deref())?;

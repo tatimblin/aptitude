@@ -1,4 +1,4 @@
-//! The prompts file (`<skill dir>/triggers.aptitude.yaml`) and `--generate`.
+//! The prompts file (`<skill dir>/aptitude.triggers.yaml`) and `--generate`.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use super::skills::TriggerSkill;
 use crate::agents::{AgentHarness, AgentType};
 
 /// File name of the prompts file inside a skill directory.
-pub const PROMPTS_FILE: &str = "triggers.aptitude.yaml";
+pub const PROMPTS_FILE: &str = "aptitude.triggers.yaml";
 
 /// Header written at the top of a generated prompts file.
 pub const GENERATED_HEADER: &str =

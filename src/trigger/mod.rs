@@ -2,7 +2,7 @@
 //! shouldn't trigger it.
 //!
 //! - [`skills`]: find skills and read their `SKILL.md` frontmatter.
-//! - [`prompts`]: the `triggers.aptitude.yaml` prompts file and `--generate`.
+//! - [`prompts`]: the `aptitude.triggers.yaml` prompts file and `--generate`.
 //! - [`detect`]: per-run evidence from the session log (Skill calls, listing, tokens).
 //! - [`run`]: plan, budget and parallel execution in fresh workspaces.
 //! - [`report`]: rates, text rendering and `skill-trigger` lint diagnostics.

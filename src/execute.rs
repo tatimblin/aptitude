@@ -14,7 +14,7 @@ use crate::config::{Config, RunSettings};
 use crate::parser::ToolCall;
 use crate::report::{AssertionReport, TestReport};
 use crate::streaming::StreamEvent;
-use crate::workspace::{self, PrepareOptions, Workspace};
+use crate::workspace::{self, PrepareOptions, Transform, Workspace};
 use crate::yaml::{run_yaml_test_for_agent, EvaluatedAssertion, GitMode, Test, TestOptions, TestResult};
 
 /// Warning added when the agent's workdir contains the test file.
@@ -68,6 +68,9 @@ pub struct RunOptions<'a> {
     pub needs_snapshot: bool,
     /// Live progress callback.
     pub on_event: Option<EventCallback<'a>>,
+    /// Extra workspace transforms (e.g. an experiment variant), applied after
+    /// the test's `context:` transforms. Needs a fixture when non-empty.
+    pub extra_transforms: Vec<Transform>,
 }
 
 impl<'a> RunOptions<'a> {
@@ -117,17 +120,7 @@ pub fn execute_test_with_options(
         .clone()
         .or_else(|| test_opts.fixture.as_ref().map(|f| test_dir.join(f)));
 
-    let transforms = if opts.without_context {
-        if fixture.is_none() {
-            bail!("--without-context requires a fixture (`fixture:` in the test or --fixture)");
-        }
-        if test_opts.context.is_empty() {
-            warnings.push("--without-context: the test declares no `context:`; nothing was removed".to_string());
-        }
-        test_opts.context_transforms(&test_dir)?
-    } else {
-        Vec::new()
-    };
+    let transforms = workspace_transforms(test_opts, &test_dir, fixture.is_some(), opts, &mut warnings)?;
 
     let workspace: Option<Workspace> = match &fixture {
         Some(fx) => {
@@ -222,6 +215,39 @@ pub fn execute_test_with_options(
         stdout: run.stdout,
         warnings,
     })
+}
+
+/// Every transform applied to the fixture copy, in order: `context[].from`
+/// copies, then (with `--without-context`) the context removals/replacements,
+/// then [`RunOptions::extra_transforms`].
+fn workspace_transforms(
+    test_opts: &TestOptions,
+    test_dir: &Path,
+    has_fixture: bool,
+    opts: &RunOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Transform>> {
+    if !has_fixture {
+        if opts.without_context {
+            bail!("--without-context requires a fixture (`fixture:` in the test or --fixture)");
+        }
+        if test_opts.has_copy_in() {
+            bail!("`context:` entries with `from:` require a fixture (`fixture:` in the test or --fixture)");
+        }
+        if !opts.extra_transforms.is_empty() {
+            bail!("extra workspace transforms require a fixture (`fixture:` in the test or --fixture)");
+        }
+        return Ok(Vec::new());
+    }
+    let mut transforms = test_opts.copy_in_transforms(test_dir);
+    if opts.without_context {
+        if test_opts.context.is_empty() {
+            warnings.push("--without-context: the test declares no `context:`; nothing was removed".to_string());
+        }
+        transforms.extend(test_opts.context_transforms(test_dir)?);
+    }
+    transforms.extend(opts.extra_transforms.iter().cloned());
+    Ok(transforms)
 }
 
 /// Workspace options for a fixture run. The test file itself and every
@@ -399,6 +425,60 @@ mod tests {
         assert!(ws.path().join("CLAUDE.md").is_file());
         assert!(!ws.path().join("check.yaml").exists(), "test file copied into fixture");
         assert!(!ws.path().join("CLAUDE.without.md").exists(), "without file copied");
+    }
+
+    #[test]
+    fn from_context_and_extra_transforms_applied_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("skills/x")).unwrap();
+        std::fs::write(root.join("skills/x/SKILL.md"), "real").unwrap();
+        std::fs::create_dir_all(root.join("t/fixture/.claude/skills/x")).unwrap();
+        std::fs::write(root.join("t/fixture/.claude/skills/x/SKILL.md"), "stale").unwrap();
+        std::fs::write(root.join("t/fixture/CLAUDE.md"), "c").unwrap();
+        let path = root.join("t/t.aptitude.yaml");
+        std::fs::write(
+            &path,
+            "name: t\nprompt: p\nfixture: fixture\ncontext: [{path: .claude/skills/x, from: ../skills/x}, CLAUDE.md]\nassertions: []\n",
+        )
+        .unwrap();
+        let (_, topts) = crate::yaml::load_test_with_options(&path).unwrap();
+        let test_dir = root.join("t");
+        let fx = test_dir.join("fixture");
+        let prep = |opts: &RunOptions| {
+            let mut w = Vec::new();
+            let ts = workspace_transforms(&topts, &test_dir, true, opts, &mut w).unwrap();
+            workspace::prepare(&fx, &ts, &prepare_options(&path, &topts, &test_dir, opts)).unwrap()
+        };
+
+        // With context: the repo's skill replaces the fixture's copy.
+        let ws = prep(&RunOptions::new());
+        let skill = ws.path().join(".claude/skills/x/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&skill).unwrap(), "real");
+
+        // Extra transforms run after the copy-in, so they edit the real content.
+        let opts = RunOptions {
+            extra_transforms: vec![Transform::Replace(".claude/skills/x/SKILL.md".into(), "variant".into())],
+            ..RunOptions::new()
+        };
+        let ws = prep(&opts);
+        assert_eq!(std::fs::read_to_string(ws.path().join(".claude/skills/x/SKILL.md")).unwrap(), "variant");
+        assert!(ws.path().join("CLAUDE.md").is_file());
+
+        // Without context: the copied-in skill and CLAUDE.md are removed.
+        let opts = RunOptions { without_context: true, ..RunOptions::new() };
+        let ws = prep(&opts);
+        assert!(!ws.path().join(".claude/skills/x").exists());
+        assert!(!ws.path().join("CLAUDE.md").exists());
+
+        // No fixture: from: and extra transforms are errors.
+        let mut w = Vec::new();
+        assert!(workspace_transforms(&topts, &test_dir, false, &RunOptions::new(), &mut w).is_err());
+        let opts = RunOptions {
+            extra_transforms: vec![Transform::Remove("x".into())],
+            ..RunOptions::new()
+        };
+        assert!(workspace_transforms(&TestOptions::default(), &test_dir, false, &opts, &mut w).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::Test;
 use crate::config::RunSettings;
@@ -21,6 +21,7 @@ use crate::workspace::Transform;
 /// context:
 ///   - CLAUDE.md                                      # removed by --without-context
 ///   - { path: CLAUDE.md, without: CLAUDE.without.md } # replaced by --without-context
+///   - { path: .claude/skills/x, from: ../skills/x }  # copied in; removed by --without-context
 /// git: init
 /// permission_mode: acceptEdits
 /// allowed_tools: ["Bash(make *)"]
@@ -52,12 +53,67 @@ pub struct TestOptions {
 
 /// One entry of a test's `context:` list.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[serde(try_from = "RawContextEntry")]
 pub enum ContextEntry {
     /// A path (relative to the fixture root) removed when running without context.
     Path(PathBuf),
     /// A path replaced with the contents of `without` (relative to the test file).
     Replace { path: PathBuf, without: PathBuf },
+    /// `from` (a file or directory, relative to the test file) is copied into
+    /// the workspace at `path` before every run, overwriting fixture content
+    /// there. Removed when running without context.
+    From { path: PathBuf, from: PathBuf },
+}
+
+/// The YAML shape of a [`ContextEntry`], before validation.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawContextEntry {
+    Path(PathBuf),
+    Map(RawContextMap),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContextMap {
+    path: PathBuf,
+    without: Option<PathBuf>,
+    from: Option<PathBuf>,
+}
+
+impl TryFrom<RawContextEntry> for ContextEntry {
+    type Error = String;
+
+    fn try_from(raw: RawContextEntry) -> std::result::Result<Self, String> {
+        let RawContextMap { path, without, from } = match raw {
+            RawContextEntry::Path(p) => return Ok(ContextEntry::Path(p)),
+            RawContextEntry::Map(m) => m,
+        };
+        match (without, from) {
+            (Some(without), None) => Ok(ContextEntry::Replace { path, without }),
+            (None, Some(from)) => {
+                let inside = !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+                if !inside {
+                    return Err(format!(
+                        "context `path` must be relative and inside the workspace (no `..`): {}",
+                        path.display()
+                    ));
+                }
+                Ok(ContextEntry::From { path, from })
+            }
+            (Some(_), Some(_)) => Err(format!(
+                "context entry `{}`: use either `without` or `from`, not both",
+                path.display()
+            )),
+            (None, None) => Err(format!(
+                "context entry `{}`: a map needs `without` or `from` (or write the bare path)",
+                path.display()
+            )),
+        }
+    }
 }
 
 impl ContextEntry {
@@ -66,6 +122,7 @@ impl ContextEntry {
         match self {
             ContextEntry::Path(p) => p,
             ContextEntry::Replace { path, .. } => path,
+            ContextEntry::From { path, .. } => path,
         }
     }
 }
@@ -84,10 +141,46 @@ impl TestOptions {
         serde_yaml::from_str(content).context("Failed to parse test run options")
     }
 
-    /// Load the run options from a test file.
+    /// Load the run options from a test file (and check that every
+    /// `context[].from` source exists).
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).context("Failed to read test file")?;
-        Self::from_yaml(&content)
+        let opts = Self::from_yaml(&content)?;
+        opts.validate_paths(path.parent().unwrap_or(Path::new(".")))?;
+        Ok(opts)
+    }
+
+    /// Check that every `context[].from` source exists (relative to `test_dir`).
+    pub fn validate_paths(&self, test_dir: &Path) -> Result<()> {
+        for entry in &self.context {
+            if let ContextEntry::From { from, .. } = entry {
+                let src = test_dir.join(from);
+                if !src.exists() {
+                    anyhow::bail!("context `from` source not found: {}", src.display());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any `context:` entry uses the `from:` form.
+    pub fn has_copy_in(&self) -> bool {
+        self.context.iter().any(|e| matches!(e, ContextEntry::From { .. }))
+    }
+
+    /// A [`Transform::CopyIn`] for every `context[].from` entry, in order.
+    /// Applied on every run, before any other transform.
+    pub fn copy_in_transforms(&self, test_dir: &Path) -> Vec<Transform> {
+        self.context
+            .iter()
+            .filter_map(|entry| match entry {
+                ContextEntry::From { path, from } => Some(Transform::CopyIn {
+                    from: absolute(&test_dir.join(from)),
+                    to: path.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The agent run options, as one precedence layer.
@@ -101,10 +194,6 @@ impl TestOptions {
         }
     }
 
-    /// Transforms that strip `context:` from a workspace.
-    ///
-    /// `test_dir` is the directory containing the test file; `without` files
-    /// are read relative to it.
     /// Absolute paths of every `context[].without` file (resolved against
     /// `test_dir`). These are never copied into a fixture workspace.
     pub fn without_files(&self, test_dir: &Path) -> Vec<std::path::PathBuf> {
@@ -112,16 +201,22 @@ impl TestOptions {
             .iter()
             .filter_map(|entry| match entry {
                 ContextEntry::Replace { without, .. } => Some(test_dir.join(without)),
-                ContextEntry::Path(_) => None,
+                ContextEntry::Path(_) | ContextEntry::From { .. } => None,
             })
             .collect()
     }
 
+    /// Transforms that strip `context:` from a workspace (the without-context
+    /// arm). `test_dir` is the directory containing the test file; `without`
+    /// files are read relative to it. `from:` entries are removed, so apply
+    /// these after [`Self::copy_in_transforms`].
     pub fn context_transforms(&self, test_dir: &Path) -> Result<Vec<Transform>> {
         self.context
             .iter()
             .map(|entry| match entry {
-                ContextEntry::Path(p) => Ok(Transform::Remove(p.clone())),
+                ContextEntry::Path(p) | ContextEntry::From { path: p, .. } => {
+                    Ok(Transform::Remove(p.clone()))
+                }
                 ContextEntry::Replace { path, without } => {
                     let src = test_dir.join(without);
                     let contents = std::fs::read_to_string(&src).with_context(|| {
@@ -216,7 +311,15 @@ pub fn load_test_with_options(path: &Path) -> Result<(Test, TestOptions)> {
     let test: Test = serde_yaml::from_str(&content).context("Failed to parse YAML")?;
     test.validate()?;
     let options = TestOptions::from_yaml(&content)?;
+    options.validate_paths(path.parent().unwrap_or(Path::new(".")))?;
     Ok((test, options))
+}
+
+/// `p` canonicalized, or made absolute against the cwd if it can't be.
+fn absolute(p: &Path) -> PathBuf {
+    p.canonicalize()
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
 }
 
 #[cfg(test)]
@@ -301,6 +404,71 @@ assertions:
     }
 
     #[test]
+    fn from_context_entries_parse_and_build_transforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("skills/x")).unwrap();
+        std::fs::write(root.join("skills/x/SKILL.md"), "s").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "c").unwrap();
+        std::fs::create_dir_all(root.join("tests/a")).unwrap();
+        let test_dir = root.join("tests/a");
+
+        let o = TestOptions::from_yaml(
+            "context:\n  - {path: .claude/skills/x, from: ../../skills/x}\n  - a.md\n  - {path: CLAUDE.md, from: ../../CLAUDE.md}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            o.context[0],
+            ContextEntry::From { path: ".claude/skills/x".into(), from: "../../skills/x".into() }
+        );
+        assert!(o.has_copy_in());
+        o.validate_paths(&test_dir).unwrap();
+        assert_eq!(
+            o.copy_in_transforms(&test_dir),
+            vec![
+                Transform::CopyIn { from: root.join("skills/x"), to: ".claude/skills/x".into() },
+                Transform::CopyIn { from: root.join("CLAUDE.md"), to: "CLAUDE.md".into() },
+            ]
+        );
+        // Without-context removes the copied-in paths.
+        assert_eq!(
+            o.context_transforms(&test_dir).unwrap(),
+            vec![
+                Transform::Remove(".claude/skills/x".into()),
+                Transform::Remove("a.md".into()),
+                Transform::Remove("CLAUDE.md".into()),
+            ]
+        );
+        assert!(o.without_files(&test_dir).is_empty());
+
+        // Missing source: error at load.
+        let missing = TestOptions::from_yaml("context: [{path: x, from: ../nope}]\n").unwrap();
+        assert!(missing.validate_paths(&test_dir).is_err());
+        let p = test_dir.join("t.aptitude.yaml");
+        std::fs::write(&p, "name: t\nprompt: p\ncontext: [{path: x, from: ../nope}]\nassertions: []\n")
+            .unwrap();
+        let err = load_test_with_options(&p).unwrap_err().to_string();
+        assert!(err.contains("not found"), "{err}");
+        assert!(TestOptions::load(&p).is_err());
+    }
+
+    #[test]
+    fn bad_context_maps_rejected() {
+        for yaml in [
+            "context: [{path: ../x, from: a}]\n",
+            "context: [{path: /abs, from: a}]\n",
+            "context: [{path: a/../../b, from: a}]\n",
+            "context: [{path: x, from: a, without: b}]\n",
+            "context: [{path: x}]\n",
+            "context: [{path: x, form: a}]\n",
+        ] {
+            assert!(TestOptions::from_yaml(yaml).is_err(), "{yaml}");
+        }
+        // `..` is fine in `from` (it is relative to the test file).
+        assert!(TestOptions::from_yaml("context: [{path: x, from: ../../a}]\n").is_ok());
+    }
+
+    #[test]
     fn top_level_keys_match_structs() {
         let mut keys = top_level_keys();
         keys.sort_unstable();
@@ -363,7 +531,10 @@ assertions: []
                 let fx = test_dir.join(fx);
                 assert!(fx.is_dir(), "{}: fixture {} missing", path.display(), fx.display());
                 for entry in &opts.context {
-                    let p = fx.join(entry.path());
+                    let p = match entry {
+                        ContextEntry::From { from, .. } => test_dir.join(from),
+                        _ => fx.join(entry.path()),
+                    };
                     assert!(p.exists(), "{}: context {} missing", path.display(), p.display());
                 }
                 opts.context_transforms(test_dir)

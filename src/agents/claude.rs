@@ -92,12 +92,13 @@ impl Agent for ClaudeAdapter {
     }
 
     fn grade(&self, prompt: &str, model: Option<&str>) -> Result<String> {
-        let mut cmd = Command::new("claude");
-        cmd.arg("--print").arg(prompt).stdin(Stdio::null());
-
-        if let Some(m) = model {
-            cmd.arg("--model").arg(m);
-        }
+        // Grade from an empty temp dir so the grader neither loads the caller's
+        // CLAUDE.md nor sees its files, and never writes a session log.
+        let grader_dir = tempfile::Builder::new()
+            .prefix("aptitude-grader-")
+            .tempdir()
+            .context("Failed to create grader working directory")?;
+        let mut cmd = build_grader_command(prompt, model, grader_dir.path());
 
         let output = cmd.output().context("Failed to execute claude command for grading")?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -109,6 +110,24 @@ impl Agent for ClaudeAdapter {
         Ok(stdout)
     }
 
+}
+
+/// Build the `claude` command used for LLM grading.
+///
+/// `--no-session-persistence` keeps grader runs out of `~/.claude/projects`,
+/// where they would otherwise be mistaken for real sessions of the repo.
+fn build_grader_command(prompt: &str, model: Option<&str>, cwd: &Path) -> Command {
+    let mut cmd = Command::new("claude");
+    cmd.arg("--print")
+        .arg("--no-session-persistence")
+        .arg(prompt)
+        .current_dir(cwd)
+        .stdin(Stdio::null());
+
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+    cmd
 }
 
 // =========================================================================
@@ -468,6 +487,21 @@ mod tests {
     use tempfile::TempDir;
 
     const ID: &str = "0b7c1f4e-2d5a-4c8e-9f1a-3b6d8e2c4a10";
+
+    #[test]
+    fn grader_command_does_not_persist_and_runs_in_given_dir() {
+        let dir = TempDir::new().unwrap();
+        let cmd = build_grader_command("grade this", Some("haiku"), dir.path());
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["--print", "--no-session-persistence", "grade this", "--model", "haiku"]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

@@ -1,5 +1,7 @@
 //! `aptitude prune`: check whether removing a steering item changes agent behavior.
 
+use std::path::{Path, PathBuf};
+
 /// Arguments of `aptitude prune`.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct PruneArgs {
@@ -23,8 +25,90 @@ pub struct PruneArgs {
     pub json: bool,
 }
 
+/// The repo root for `cwd`: the directory of the nearest `.aptitude.yaml` inside the git
+/// repo (so a sub-project with its own config is its own root), else the git root, else
+/// `cwd`.
+pub fn prune_root(cwd: &Path) -> PathBuf {
+    let git = super::lint::repo_root(cwd);
+    let root = crate::config::find_config_file(cwd)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| {
+            let g = git.canonicalize().unwrap_or_else(|_| git.clone());
+            d.starts_with(&g)
+        })
+        .unwrap_or(git);
+    root.canonicalize().unwrap_or(root)
+}
+
 /// Run `aptitude prune`; returns the exit code.
+#[cfg(feature = "yaml")]
+pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
+    use std::io::IsTerminal;
+
+    use crate::experiment::prune::{self, ApplyOutcome, LiveRunner, PruneOptions};
+    use crate::lint::LintConfig;
+
+    let cwd = std::env::current_dir()?;
+    let root = prune_root(&cwd);
+    let (cfg, _) = LintConfig::discover(&root)?;
+    let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
+    let model = crate::steering::build(&root, &cfg.steering)?;
+    let item = prune::resolve_target(&model, &root, &args.target)?;
+
+    let opts = PruneOptions {
+        runs: args.runs.unwrap_or(cfg.prune.runs),
+        model: args.model.clone(),
+        config: config.clone(),
+        cache_path: Some(root.join(prune::CACHE_PATH)),
+    };
+    let runner = LiveRunner { config };
+    let report = prune::prune(&model, &root, &item.id, &opts, &runner, &|line| eprintln!("  {line}"))?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", prune::render_text(&report));
+    }
+
+    if !args.apply {
+        return Ok(0);
+    }
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let mut err = std::io::stderr();
+    match prune::apply(&report, &model, &root, interactive, &mut input, &mut err)? {
+        ApplyOutcome::Applied | ApplyOutcome::Declined => Ok(0),
+        ApplyOutcome::NotApplicable(msg) => {
+            eprintln!("{msg}");
+            Ok(0)
+        }
+        ApplyOutcome::Refused(msg) => {
+            eprintln!("{msg}");
+            Ok(1)
+        }
+    }
+}
+
+/// Run `aptitude prune`; needs the `yaml` feature (the tests are YAML files).
+#[cfg(not(feature = "yaml"))]
 pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
     let _ = args;
-    super::not_implemented("prune")
+    anyhow::bail!("aptitude prune needs the `yaml` feature")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_prefers_nested_config_inside_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        assert_eq!(prune_root(&repo.join("sub/deep")), repo);
+        std::fs::write(repo.join("sub/.aptitude.yaml"), "").unwrap();
+        assert_eq!(prune_root(&repo.join("sub/deep")), repo.join("sub"));
+    }
 }

@@ -5,9 +5,13 @@
 //! See `docs/design/steering-lint.md` section 5.1. [`build`] is the single entry point that
 //! produces a [`SteeringModel`]; lint rules, `aptitude model` and `aptitude prune` all read it.
 
+pub mod cost;
 pub mod coverage;
 pub mod discover;
+pub mod load;
+pub mod markdown;
 pub mod model;
+pub mod refs;
 
 use std::path::Path;
 
@@ -45,13 +49,11 @@ impl Default for SteeringConfig {
 /// Build the steering model for the repo rooted at `root` (an absolute or cwd-relative
 /// directory). All paths in the returned model are relative to `root`.
 ///
-/// Stub: currently returns an empty model (version 1, no sources, no items).
+/// Sources are sorted by path, except that always-loaded root files (`CLAUDE.md`,
+/// `CLAUDE.local.md`, `.claude/CLAUDE.md`) come first.
 pub fn build(root: &Path, cfg: &SteeringConfig) -> anyhow::Result<SteeringModel> {
-    let _ = cfg;
-    Ok(SteeringModel {
-        version: SteeringModel::VERSION,
-        root: root.to_path_buf(),
-        sources: Vec::new(),
-        items: Vec::new(),
-    })
+    load::build(root, cfg)
 }
+
+#[cfg(test)]
+mod tests;

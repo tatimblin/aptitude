@@ -6,6 +6,7 @@
 
 pub mod hook;
 pub mod lint;
+pub mod lint_hook;
 pub mod model;
 pub mod prune;
 pub mod trigger;

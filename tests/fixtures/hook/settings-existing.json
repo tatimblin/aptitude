@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": ["Bash(make *)"],
+    "deny": ["Read(.env)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "./scripts/guard.sh" }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write",
+        "hooks": [{ "type": "command", "command": "prettier --write \"$FILE\"" }]
+      }
+    ]
+  },
+  "model": "sonnet"
+}

@@ -1,0 +1,3 @@
+{"type": "attachment", "cwd": "/private/var/folders/xx/T/aptitude-run", "attachment": {"type": "skill_listing", "names": ["league-tracker"], "skillCount": 1, "isInitial": true}}
+{"type": "user", "cwd": "/private/var/folders/xx/T/aptitude-run", "isSidechain": false, "message": {"role": "user", "content": "generated prompt about league schedules"}}
+{"type": "assistant", "cwd": "/private/var/folders/xx/T/aptitude-run", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "league-tracker"}}]}}

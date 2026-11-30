@@ -1,0 +1,2 @@
+{"type": "user", "cwd": "/w/beta", "isSidechain": false, "message": {"role": "user", "content": "beta league standings question for this week"}}
+{"type": "assistant", "cwd": "/w/beta", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "other-skill"}}]}}

@@ -9,6 +9,9 @@ use aptitude::discovery::discover_tests;
 use aptitude::output::{OutputConfig, OutputFormatter};
 use aptitude::parser::ToolCall;
 use aptitude::agents::ToolNameMapping;
+use aptitude::cli::{
+    self, hook::HookArgs, lint::LintArgs, model::ModelArgs, prune::PruneArgs, trigger::TriggerArgs,
+};
 use aptitude::report::{AssertionReport, TestReport};
 use aptitude::streaming::{StreamEvent, StreamHandle};
 
@@ -160,6 +163,21 @@ enum Commands {
         #[arg(short, long)]
         model: Option<String>,
     },
+
+    /// Print the steering model (sources, items, load rules, costs, refs)
+    Model(ModelArgs),
+
+    /// Lint steering files with static and cost rules (no agent runs)
+    Lint(LintArgs),
+
+    /// Check whether removing a steering item changes agent behavior
+    Prune(PruneArgs),
+
+    /// Measure how reliably a skill triggers on should / shouldn't prompts
+    Trigger(TriggerArgs),
+
+    /// Install or remove the PostToolUse hook that lints steering on write
+    Hook(HookArgs),
 }
 
 /// Everything `run` needs to execute and render tests.
@@ -235,9 +253,21 @@ fn main() -> Result<()> {
             let agent_type = parse_agent_type(agent.as_deref())?;
             log_command(&harness, &prompt, workdir.as_deref(), agent_type, model.as_deref())?;
         }
+        Commands::Model(args) => exit_with(cli::model::run(&args)?),
+        Commands::Lint(args) => exit_with(cli::lint::run(&args)?),
+        Commands::Prune(args) => exit_with(cli::prune::run(&args)?),
+        Commands::Trigger(args) => exit_with(cli::trigger::run(&args)?),
+        Commands::Hook(args) => exit_with(cli::hook::run(&args)?),
     }
 
     Ok(())
+}
+
+/// Exit the process with `code` unless it is 0.
+fn exit_with(code: i32) {
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 fn parse_agent_type(agent: Option<&str>) -> Result<Option<AgentType>> {

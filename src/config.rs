@@ -178,7 +178,7 @@ impl Config {
 }
 
 /// Search for a config file starting from start_dir and walking up to root.
-fn find_config_file(start: &Path) -> Option<PathBuf> {
+pub fn find_config_file(start: &Path) -> Option<PathBuf> {
     let mut current = start.canonicalize().ok()?;
 
     loop {

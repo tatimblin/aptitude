@@ -58,17 +58,20 @@
 //! ```
 
 pub mod agents;
+pub mod cli;
 pub mod config;
 pub mod discovery;
 #[cfg(feature = "yaml")]
 pub mod execute;
 pub mod fluent;
+pub mod lint;
 pub mod output;
 pub mod parser;
 pub mod paths;
 pub mod prompt;
 pub mod report;
 pub mod review;
+pub mod steering;
 pub mod streaming;
 pub mod workspace;
 

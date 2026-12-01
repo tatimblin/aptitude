@@ -186,11 +186,15 @@ pub fn execute_test_with_options(
         .map(|_| format!("{:08x}", crate::run::variant::steering_hash(&test_path_abs, test_opts, &options)));
 
     let harness = AgentHarness::new();
+    // `run.cache_ttl` (default 5m): repeat runs land within minutes, so the cheaper 5m
+    // cache write pays off; the 1h default costs 2× input per written token.
     let config = ExecutionConfig::new()
         .with_working_dir(workdir.clone())
-        .with_options(options);
+        .with_options(options)
+        .with_env(crate::agents::CacheTtl::discover(&test_dir)?.env());
 
     let run = run_agent(&harness, agent_type, &prompt, config, &workdir, workspace.is_some(), opts)?;
+    let usage = run.session_log_path.as_deref().and_then(crate::ledger::Usage::from_session);
 
     let change_set = match &before {
         Some(before) => {
@@ -251,6 +255,7 @@ pub fn execute_test_with_options(
             skill_invoked: (!evidence.skills_installed.is_empty()).then_some(!evidence.skill_not_invoked),
             skills_invoked: evidence.skills_invoked.clone(),
             tokens: evidence.tokens,
+            usage,
         };
         if let Some(w) = crate::ledger::append_record(&target.root, &record) {
             warnings.push(w);
@@ -276,6 +281,7 @@ pub fn execute_test_with_options(
         stdout: run.stdout,
         warnings,
         evidence: Some(evidence),
+        usage,
     })
 }
 
@@ -330,7 +336,16 @@ fn prepare_options(
         git_init: test_opts.git == Some(GitMode::Init),
         keep: opts.keep_workdir,
         template: None,
+        slot: Some(slot_name(test_path_abs)),
     }
+}
+
+/// The deterministic workspace name of a test: `aptitude-t-<hash of its path>`. Repeat runs
+/// of the test get the same cwd, so Claude Code's prompt cache (which includes the cwd)
+/// carries over between them; concurrent runs get `-2`, `-3`, ... (see
+/// [`workspace::SlotDir`]).
+pub fn slot_name(test_path_abs: &Path) -> String {
+    format!("aptitude-t-{}", crate::ledger::content_hash(&[&test_path_abs.to_string_lossy()], &[]))
 }
 
 /// Convert runner results into report entries. The id is the assertion's
@@ -584,6 +599,7 @@ mod tests {
             stdout: None,
             warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
             evidence: Some(Default::default()),
+            usage: Some(crate::ledger::Usage { input: 1, ..Default::default() }),
         };
         let reports = vec![report.clone(), report];
         let json = serde_json::to_string_pretty(&reports).unwrap();

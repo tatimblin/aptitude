@@ -81,11 +81,19 @@ pub struct LiveTriggerRunner;
 
 impl TriggerRunner for LiveTriggerRunner {
     fn run(&self, plan: &TriggerPlan, opts: &TriggerRunOptions) -> anyhow::Result<TriggerReport> {
-        let progress = |done: usize, total: usize| {
-            eprint!("\r  {done}/{total} trigger runs done");
-            if done == total {
-                eprintln!();
+        use std::io::IsTerminal;
+        let tty = std::io::stderr().is_terminal();
+        // On a terminal, one line rewritten in place; otherwise only the final count, so
+        // logs and CI output get no `\r`.
+        let progress = |done: usize, total: usize| match (tty, done == total) {
+            (true, last) => {
+                eprint!("\r  {done}/{total} trigger runs done");
+                if last {
+                    eprintln!();
+                }
             }
+            (false, true) => eprintln!("  {done}/{total} trigger runs done"),
+            (false, false) => {}
         };
         trigger::execute(plan, opts, &progress)
     }
@@ -129,6 +137,24 @@ pub fn plan(ctx: &TriggerContext, files: &[TriggerFile], settings: &TriggerSetti
     Ok(TriggerPlan { skills, runs })
 }
 
+/// How the trigger runs execute: `trigger:` config, CLI settings, and the prompt-cache TTL
+/// env (`run.cache_ttl`). [`trigger::run::Reuse::find`] with these options gives the runs a
+/// plan reuses from the ledger.
+pub fn run_options(ctx: &TriggerContext, settings: &TriggerSettings) -> anyhow::Result<TriggerRunOptions> {
+    Ok(TriggerRunOptions {
+        max_turns: ctx.cfg.max_turns,
+        model: settings.model.clone(),
+        siblings: if ctx.cfg.siblings { ctx.skills.clone() } else { Vec::new() },
+        parallel: 0,
+        allow_mcp: settings.allow_mcp,
+        confirm_runs: ctx.cfg.confirm_runs,
+        max_runs: ctx.cfg.max_runs,
+        ledger: settings.ledger.clone(),
+        reuse: ctx.cfg.reuse,
+        env: crate::agents::CacheTtl::discover(&ctx.root)?.env(),
+    })
+}
+
 /// Run the trigger files and judge their rates against the thresholds.
 pub fn run(
     ctx: &TriggerContext,
@@ -138,18 +164,10 @@ pub fn run(
 ) -> anyhow::Result<TriggerOutcome> {
     let thresholds = ctx.cfg.thresholds()?;
     let plan = plan(ctx, files, settings)?;
-    eprintln!("{}", plan.describe());
-    plan.check_budget(ctx.cfg.max_runs)?;
-    let opts = TriggerRunOptions {
-        max_turns: ctx.cfg.max_turns,
-        model: settings.model.clone(),
-        siblings: if ctx.cfg.siblings { ctx.skills.clone() } else { Vec::new() },
-        parallel: 0,
-        allow_mcp: settings.allow_mcp,
-        confirm_runs: ctx.cfg.confirm_runs,
-        max_runs: ctx.cfg.max_runs,
-        ledger: settings.ledger.clone(),
-    };
+    let opts = run_options(ctx, settings)?;
+    let reuse = trigger::run::Reuse::find(&plan, &opts);
+    eprintln!("{}", plan.describe_with(&reuse));
+    plan.check_budget_with(ctx.cfg.max_runs, &reuse)?;
     let report = runner.run(&plan, &opts)?;
     let passed = report
         .skills
@@ -241,6 +259,8 @@ mod tests {
                         should_not: self.should_not,
                         prompts: vec![prompt(PromptKind::Should, self.should), prompt(PromptKind::ShouldNot, self.should_not)],
                         tokens: 0,
+                        usage: Default::default(),
+                        reused: 0,
                         listed: vec![s.name.clone()],
                         builtins_listed: vec![],
                         max_turns_reached: 0,
@@ -255,6 +275,8 @@ mod tests {
                 with_siblings: !opts.siblings.is_empty(),
                 skills,
                 tokens: 0,
+                usage: Default::default(),
+                reused: 0,
             })
         }
     }

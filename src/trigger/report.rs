@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ledger::Usage;
+
 /// `trigger.min_should` / `trigger.max_should_not`: the rates a skill must stay within.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
@@ -118,8 +120,14 @@ pub struct SkillReport {
     pub should_not: Rate,
     /// Per-prompt results, should prompts first, in file order.
     pub prompts: Vec<PromptReport>,
-    /// Tokens used by this skill's runs.
+    /// Raw tokens (all kinds summed) of this skill's new runs; reused runs cost nothing.
     pub tokens: u64,
+    /// Token usage of this skill's new runs, by kind.
+    #[serde(default)]
+    pub usage: Usage,
+    /// Runs taken from the ledger instead of run (unchanged prompts).
+    #[serde(default)]
+    pub reused: u32,
     /// Skill names seen in `skill_listing` attachments across runs.
     pub listed: Vec<String>,
     /// Which of `listed` are Claude Code built-ins.
@@ -142,6 +150,11 @@ impl SkillReport {
     /// Runs that failed to execute.
     pub fn errors(&self) -> u32 {
         self.prompts.iter().map(|p| p.errors).sum()
+    }
+
+    /// Runs made this time: completed and failed runs minus reused ones.
+    pub fn new_runs(&self) -> u32 {
+        (self.should.runs + self.should_not.runs + self.errors()).saturating_sub(self.reused)
     }
 
     /// The thresholds this skill's rates are outside of, as sentences.
@@ -186,8 +199,14 @@ pub struct TriggerReport {
     pub with_siblings: bool,
     /// Per-skill results.
     pub skills: Vec<SkillReport>,
-    /// Total tokens across all runs.
+    /// Raw tokens (all kinds summed) across all new runs.
     pub tokens: u64,
+    /// Token usage across all new runs, by kind.
+    #[serde(default)]
+    pub usage: Usage,
+    /// Runs taken from the ledger instead of run.
+    #[serde(default)]
+    pub reused: u32,
 }
 
 fn competitors_suffix(p: &PromptReport) -> String {
@@ -207,17 +226,16 @@ fn confirmed_suffix(n: usize) -> String {
     }
 }
 
-/// Group digits: 1234567 -> "1,234,567".
-fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
+/// `tokens: <weighted and split>`, the reused runs, and the per-run average.
+fn tokens_line(usage: &Usage, new_runs: u32, reused: u32) -> String {
+    let mut s = format!("tokens: {}", usage.describe());
+    if new_runs > 0 {
+        s.push_str(&format!("; {}/run over {new_runs} new run(s)", crate::ledger::thousands(usage.weighted() / new_runs as u64)));
     }
-    out
+    if reused > 0 {
+        s.push_str(&format!("; {reused} run(s) reused from the ledger"));
+    }
+    s
 }
 
 /// Render the report as text, with each skill's breaches of `thresholds`.
@@ -256,7 +274,7 @@ pub fn render_text(report: &TriggerReport, thresholds: &Thresholds) -> String {
         for b in &breaches {
             let _ = writeln!(o, "  {}:{}  {b}", s.skill_md.display(), s.description_line);
         }
-        let _ = writeln!(o, "  tokens: {}", thousands(s.tokens));
+        let _ = writeln!(o, "  {}", tokens_line(&s.usage, s.new_runs(), s.reused));
         let _ = writeln!(o);
     }
     if report.confirm_skipped > 0 {
@@ -266,7 +284,8 @@ pub fn render_text(report: &TriggerReport, thresholds: &Thresholds) -> String {
             report.confirm_skipped
         );
     }
-    let _ = writeln!(o, "total tokens: {}", thousands(report.tokens));
+    let new_runs = report.skills.iter().map(SkillReport::new_runs).sum();
+    let _ = writeln!(o, "total {}", tokens_line(&report.usage, new_runs, report.reused));
     o
 }
 
@@ -295,6 +314,8 @@ mod tests {
             should_not: Rate::default(),
             prompts,
             tokens: 1234567,
+            usage: Usage { input: 7, cache_read: 1_000_000, cache_write_5m: 200_000, cache_write_1h: 0, output: 34_560 },
+            reused: 2,
             listed: vec!["greeter".into()],
             builtins_listed: vec![],
             max_turns_reached: 0,
@@ -311,6 +332,8 @@ mod tests {
             model: None,
             with_siblings: false,
             tokens: s.tokens,
+            usage: s.usage,
+            reused: s.reused,
             skills: vec![s],
         }
     }
@@ -359,7 +382,16 @@ mod tests {
         assert!(text.contains("should trigger: 2/3 (67%)"), "{text}");
         assert!(text.contains("should not:     0/3 (0%)"));
         assert!(text.contains("invoked instead: rival ×1"));
-        assert!(text.contains("tokens: 1,234,567"));
+        // 7 + 100,000 + 250,000 + 172,800 = 522,807 weighted over 6 - 2 reused = 4 new runs.
+        assert!(
+            text.contains(
+                "  tokens: 522,807 weighted (input 7, cache read 1,000,000, cache write 200,000 5m + 0 1h, \
+                 output 34,560); 130,701/run over 4 new run(s); 2 run(s) reused from the ledger"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("total tokens: 522,807 weighted"), "{text}");
+        assert!(!text.contains("1,234,567"), "raw sums only in --json");
         assert!(text.contains(".claude/skills/greeter/SKILL.md:3  should rate 2/3 (67%) is below trigger.min_should 0.8"), "{text}");
         assert!(!text.contains("confirmed"), "{text}");
         let lax = Thresholds { min_should: 0.5, max_should_not: 0.2 };

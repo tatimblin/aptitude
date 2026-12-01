@@ -33,9 +33,126 @@ use crate::report::ChangeSet;
 /// A prepared, isolated working directory for one test run.
 #[derive(Debug)]
 pub struct Workspace {
-    dir: Option<tempfile::TempDir>,
+    dir: Option<Holder>,
     path: PathBuf,
     keep: bool,
+}
+
+#[derive(Debug)]
+enum Holder {
+    Temp(tempfile::TempDir),
+    Slot(SlotDir),
+}
+
+/// A deterministic directory `<base>/<name>` held by one run at a time.
+///
+/// Claude Code caches prompts per working directory (the cwd is part of the system
+/// prompt), so repeat runs in the same path can read each other's cache; a fresh random
+/// temp dir per run never can. Exclusivity comes from a `<dir>.lock` file created with
+/// `create_new` and holding the owner's pid. When the path is held (by a live process, this
+/// one included), the next candidate `<name>-2`, `<name>-3`, ... is tried, so concurrent
+/// runs never share a directory. A lock whose pid is gone is stale and is taken over.
+/// The directory is emptied on acquire and removed on drop (unless kept), with its lock.
+#[derive(Debug)]
+pub struct SlotDir {
+    path: PathBuf,
+    lock: PathBuf,
+    keep: bool,
+}
+
+/// Most candidates [`SlotDir::acquire_in`] tries before giving up.
+const SLOT_CANDIDATES: usize = 64;
+
+impl SlotDir {
+    /// Acquire `<temp dir>/<name>` (or the first free `<name>-N`).
+    pub fn acquire(name: &str) -> Result<SlotDir> {
+        Self::acquire_in(&std::env::temp_dir(), name)
+    }
+
+    /// Acquire `<base>/<name>` (or the first free `<name>-N`), empty.
+    pub fn acquire_in(base: &Path, name: &str) -> Result<SlotDir> {
+        fs::create_dir_all(base).with_context(|| format!("Failed to create {}", base.display()))?;
+        let base = base.canonicalize().context("Failed to canonicalize temp dir")?;
+        for i in 1..=SLOT_CANDIDATES {
+            let dir_name = if i == 1 { name.to_string() } else { format!("{name}-{i}") };
+            let path = base.join(&dir_name);
+            let lock = base.join(format!("{dir_name}.lock"));
+            if !take_lock(&lock)? {
+                continue;
+            }
+            let slot = SlotDir { path, lock, keep: false };
+            remove_any(&slot.path).with_context(|| format!("Failed to clear {}", slot.path.display()))?;
+            fs::create_dir_all(&slot.path).with_context(|| format!("Failed to create {}", slot.path.display()))?;
+            return Ok(slot);
+        }
+        bail!("no free workspace slot for {name} under {} ({SLOT_CANDIDATES} in use)", base.display())
+    }
+
+    /// The directory (canonical).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Leave the directory in place on drop (the lock is still released).
+    pub fn set_keep(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+}
+
+impl Drop for SlotDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = remove_any(&self.path);
+        }
+        let _ = fs::remove_file(&self.lock);
+    }
+}
+
+/// Create `lock` holding our pid. False when a live process holds it; a stale lock (its
+/// pid is gone, or unreadable and older than a day) is replaced.
+fn take_lock(lock: &Path) -> Result<bool> {
+    use std::io::Write as _;
+    for _ in 0..2 {
+        match fs::OpenOptions::new().write(true).create_new(true).open(lock) {
+            Ok(mut f) => {
+                write!(f, "{}", std::process::id())?;
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let pid = fs::read_to_string(lock).ok().and_then(|s| s.trim().parse::<u32>().ok());
+                let stale = match pid {
+                    Some(pid) => !pid_alive(pid),
+                    None => fs::metadata(lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 86_400),
+                };
+                if !stale {
+                    return Ok(false);
+                }
+                let _ = fs::remove_file(lock);
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed to create {}", lock.display())),
+        }
+    }
+    Ok(false)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    if cfg!(unix) {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true)
+    } else {
+        true
+    }
 }
 
 impl Workspace {
@@ -63,11 +180,13 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            if self.keep {
+        match self.dir.take() {
+            Some(Holder::Temp(dir)) if self.keep => {
                 let _ = dir.keep();
             }
-            // Otherwise TempDir's own drop removes the directory.
+            Some(Holder::Slot(mut slot)) => slot.set_keep(self.keep),
+            // Otherwise the holder's own drop removes the directory.
+            _ => {}
         }
     }
 }
@@ -118,9 +237,14 @@ pub struct PrepareOptions {
     /// Render date placeholders (see [`crate::template`]) in the copied files, after the
     /// transforms and before `git init`.
     pub template: Option<TemplateRender>,
+    /// Use the deterministic [`SlotDir`] `<temp dir>/<slot>` instead of a random temp dir,
+    /// so repeat runs of one test share a cwd (and Claude Code's prompt cache). Ignored with
+    /// `keep`.
+    pub slot: Option<String>,
 }
 
-/// Copy `fixture` into a fresh temp directory and apply `transforms`.
+/// Copy `fixture` into a fresh temp directory (or the [`PrepareOptions::slot`] directory)
+/// and apply `transforms`.
 pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) -> Result<Workspace> {
     let fixture = fixture
         .canonicalize()
@@ -129,14 +253,25 @@ pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) 
         bail!("Fixture is not a directory: {}", fixture.display());
     }
 
-    let dir = tempfile::Builder::new()
-        .prefix("aptitude-")
-        .tempdir()
-        .context("Failed to create temp workspace")?;
-    let path = dir
-        .path()
-        .canonicalize()
-        .context("Failed to canonicalize temp workspace")?;
+    let (dir, path) = match &opts.slot {
+        // A kept workspace gets its own random dir: a later run would clear a slot.
+        Some(name) if !opts.keep => {
+            let slot = SlotDir::acquire(name)?;
+            let path = slot.path().to_path_buf();
+            (Holder::Slot(slot), path)
+        }
+        _ => {
+            let dir = tempfile::Builder::new()
+                .prefix("aptitude-")
+                .tempdir()
+                .context("Failed to create temp workspace")?;
+            let path = dir
+                .path()
+                .canonicalize()
+                .context("Failed to canonicalize temp workspace")?;
+            (Holder::Temp(dir), path)
+        }
+    };
     let workspace = Workspace {
         dir: Some(dir),
         path,
@@ -705,6 +840,52 @@ mod tests {
         drop(c);
         assert!(c_path.exists());
         fs::remove_dir_all(&c_path).unwrap();
+    }
+
+    #[test]
+    fn slot_dirs_are_deterministic_exclusive_and_cleared() {
+        let base = tempfile::tempdir().unwrap();
+        let b = base.path().canonicalize().unwrap();
+        let a = SlotDir::acquire_in(&b, "s").unwrap();
+        assert_eq!(a.path(), b.join("s"));
+        fs::write(a.path().join("junk"), "x").unwrap();
+        // Held: the next candidate, never the same dir.
+        let second = SlotDir::acquire_in(&b, "s").unwrap();
+        assert_eq!(second.path(), b.join("s-2"));
+        drop(a);
+        assert!(!b.join("s").exists() && !b.join("s.lock").exists());
+        // Released: the same path again, empty.
+        fs::create_dir_all(b.join("s")).unwrap();
+        fs::write(b.join("s/stale"), "x").unwrap();
+        let again = SlotDir::acquire_in(&b, "s").unwrap();
+        assert_eq!(again.path(), b.join("s"));
+        assert!(fs::read_dir(again.path()).unwrap().next().is_none(), "slot is emptied on acquire");
+        drop(again);
+        // A lock left by a dead process is taken over.
+        fs::write(b.join("t.lock"), "999999999").unwrap();
+        assert_eq!(SlotDir::acquire_in(&b, "t").unwrap().path(), b.join("t"));
+    }
+
+    #[test]
+    fn slot_workspace_reuses_its_path() {
+        let fx = fixture();
+        let name = format!("aptitude-slot-test-{}", std::process::id());
+        let o = PrepareOptions { slot: Some(name.clone()), ..opts() };
+        let a = prepare(fx.path(), &[], &o).unwrap();
+        let a_path = a.path().to_path_buf();
+        assert!(a_path.ends_with(&name));
+        let b = prepare(fx.path(), &[], &o).unwrap();
+        assert_ne!(b.path(), a_path, "concurrent runs never share a dir");
+        drop(a);
+        drop(b);
+        assert!(!a_path.exists());
+        let c = prepare(fx.path(), &[], &o).unwrap();
+        assert_eq!(c.path(), a_path, "a repeat run gets the same cwd");
+        drop(c);
+        // keep: a random dir, so a later run cannot clear it.
+        let k = prepare(fx.path(), &[], &PrepareOptions { keep: true, ..o }).unwrap();
+        assert!(!k.path().ends_with(&name));
+        fs::remove_dir_all(k.keep()).unwrap();
     }
 
     #[test]

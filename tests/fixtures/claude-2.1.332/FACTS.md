@@ -112,6 +112,29 @@ No live runs: scanned every `~/.claude/projects/**/*.jsonl` with an `instruction
 - The steering model follows this: root `AGENTS.md` is `always` without a root `CLAUDE.md`,
   `on_demand` with one, `unknown` otherwise (including every nested `AGENTS.md`).
 
+## 7. Cost of trigger runs (2.1.333, live, 2026-11-30 and 2026-12-01)
+
+Token research (`claude -p ... --setting-sources project --strict-mcp-config --model sonnet
+--disallowedTools Bash Edit Write NotebookEdit`), then 12 aptitude runs of
+`tests/fixtures/trigger/repo` (2 should + 1 should-not prompt), weighted in Sonnet input
+equivalents (input 1, cache read 0.1, 5m cache write 1.25, 1h cache write 2, output 5).
+- **The skill fires on the first API call.** In 14/14 runs of should-trigger prompts the
+  first assistant message was the `Skill` tool_use. A second turn only does the skill's work,
+  so `--max-turns 1` loses no trigger evidence (exit 1 + `max_turns_reached`, section 1).
+- **Claude Code writes its prompt cache with the 1-hour TTL by default**:
+  `usage.cache_creation.ephemeral_1h_input_tokens` carries every write. The binary reads
+  `CLAUDE_CODE_PROMPT_CACHE_TTL` and `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL` (also
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`; names from `strings $(which claude)`). With both set
+  to `5m`, writes move to `ephemeral_5m_input_tokens` (seen in all 9 runs below).
+- **The prompt cache is per cwd.** A first run in a fresh random dir writes ~6.8k tokens; a
+  repeat in the same dir reads ~18.3k and writes 0.
+- Measured, mean weighted tokens per run:
+  - aptitude 419824c (`--max-turns 3`, random workspace per run, 1h TTL), 3 runs: **16,714**
+    (should runs took 2 API calls).
+  - This change (`--max-turns 1`, slot workspaces, 5m TTL), 6 runs (`--runs 2`): **7,846**.
+  - Same, `--runs 3` right after (6 runs reused from the ledger, 3 new in the warm slots):
+    **3,953**; a should run in a warm slot costs ~2,100.
+
 ## Implications for implementers
 
 - The skill trigger detector should match a `tool_use` with `name=="Skill"` on `input.skill`
@@ -121,6 +144,8 @@ No live runs: scanned every `~/.claude/projects/**/*.jsonl` with an `instruction
 - Never place workspaces under Claude's temp dir, or CLAUDE.md will silently not load. Use `$TMPDIR`.
 - A lint hook must exit 2 with its findings on stderr to reach the model, and must read `tool_input.file_path` as absolute. Expect no blocking.
 - Detect hook feedback through an `attachment.type=="hook_blocking_error"` line keyed by `toolUseID`. ToolOutcome stays `Success`.
-- Deduplicate usage by `message.id` before summing tokens.
+- Deduplicate usage by `message.id` before summing tokens. Split cache writes by
+  `cache_creation.ephemeral_{5m,1h}_input_tokens`: they cost 1.25× and 2× input.
+- Reuse a workspace path across repeat runs and set a 5m cache TTL (section 7).
 - A max-turns hit means exit code 1 plus a `max_turns_reached` attachment. That is not an agent crash.
 - Isolate test runs from the user's accounts with `--strict-mcp-config` (section 5); `--setting-sources project` is not enough.

@@ -376,9 +376,23 @@ pub(crate) fn build_claude_command(
     cmd.args(claude_option_args(&config.options))
         .args(mcp_isolation_args(&config.options, &locator.workdir, &extra_args))
         .args(&extra_args)
-        .args(&session_args);
+        .args(&session_args)
+        .envs(config.env.iter().map(|(k, v)| (k, v)));
 
     Ok((cmd, locator))
+}
+
+/// `claude --version` (e.g. `2.1.333 (Claude Code)`), read once per process; `None` when
+/// `claude` does not run.
+pub fn claude_version() -> Option<String> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let out = Command::new("claude").arg("--version").stdin(Stdio::null()).output().ok()?;
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && !v.is_empty()).then_some(v)
+        })
+        .clone()
 }
 
 /// The flags that keep the user's own MCP servers out of a run (see
@@ -537,6 +551,14 @@ mod tests {
         cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn env_reaches_the_command() {
+        let config = ExecutionConfig::new().with_env([("CLAUDE_CODE_PROMPT_CACHE_TTL".to_string(), "5m".to_string())]);
+        let (cmd, _) = build_claude_command("hi", &config).unwrap();
+        let env: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        assert_eq!(env, [("CLAUDE_CODE_PROMPT_CACHE_TTL".into(), Some("5m".into()))]);
     }
 
     #[test]

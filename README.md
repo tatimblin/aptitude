@@ -129,12 +129,13 @@ Three verbs, each modeled on a tool you already know:
 
 ```bash
 aptitude lint [paths] [--base <ref>] [--json]          # static checks on CLAUDE.md, rules, skills
-aptitude run [test.yaml | triggers.yaml | dir/]        # run tests and trigger files (default: .)
+aptitude lint --install-hook [--user]                  # Claude sees new findings in files it edits
+aptitude run [PATH]...                                 # tests and trigger files (default: .)
 aptitude run --without-context                         # the same tests with their steering removed
 aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item change the results?
 aptitude run --changed[=<ref>]                         # only what covers steering changed since <ref>
 aptitude run --stats                                   # assertion discrimination from the run ledger
-aptitude run ... --list-tests                          # what would run (with --without: the plan)
+aptitude run ... --list-tests                          # the plan: runs, reused runs, est. tokens
 aptitude profile [path]                                # sources, load mode, cost; usage from logs
 aptitude profile --pprof profile.pb.gz                 # flame graph: skill › file › heading › item
 aptitude profile --installed                           # + this repo's skills used in other projects
@@ -144,7 +145,9 @@ aptitude log "<prompt>" [-w DIR] [--model M]           # just print the tool cal
 aptitude agents                                        # which agents are installed
 ```
 
-CI runs `aptitude lint --base main && aptitude run --changed`.
+CI runs `aptitude lint --base main && aptitude run --changed`. With `--base`, lint shows only
+the findings the change introduced (`--all` shows every finding); the exit code counts only
+what is shown.
 
 `aptitude profile --pprof profile.pb.gz` writes a real pprof profile: open it with
 `go tool pprof -http=: profile.pb.gz` from the repo root and the flame graph goes from each
@@ -173,8 +176,10 @@ invocations, opens, loads). The source view shows the values on the markdown lin
   skill. A should rate below `trigger.min_should` (0.8) or a should-not rate above
   `trigger.max_should_not` (0.2) fails the run. A prompt whose first runs disagree with its
   expectation is rerun `trigger.confirm_runs` more times (default 2) and counts as a
-  *confirmed miss* only if it misbehaved in most of its runs. `trigger.max_runs` (60) caps
-  the spend.
+  *confirmed miss* only if it misbehaved in most of its runs. Trigger runs stop after the
+  first turn (`trigger.max_turns`, 1: the skill fires on the first call or not at all), and a
+  prompt whose skill, siblings, text and model are unchanged reuses its ledger runs
+  (`trigger.reuse`, default true).
 - **`--without <file:line | item-id>`** measures one steering item. With no path it selects
   the tests that cover the item's source and have an assertion that discriminates or lacks
   data; with a path, the tests there. Each runs as-is, without its context, and without the
@@ -188,12 +193,23 @@ invocations, opens, loads). The source view shows the values on the markdown lin
   data to `--runs`, and says how many it reused and from which models. The model is resolved
   as for any run (CLI, then test, then `defaults:`); when none is set, runs of any model are
   reused. `ledger: false` in `.aptitude.yaml` turns recording and reuse off.
-- **`--stats`** prints, per assertion, the as-is vs without-context pass rates with a label:
-  *discriminates*, *guard*, *fails in both*, *no gap* or *insufficient data*.
+- **`--stats`** prints, per assertion, the as-is vs without-context pass rates with a label
+  (*discriminates*, *guard*, *fails in both*, *no gap*, *insufficient data*; a legend under
+  the table explains the ones shown), the runs per arm (`n=3/arm`, *low n* below 5) and the
+  Fisher exact p. By default a gap needs `stats.min_runs` (3) runs per arm and more than a
+  single flipped run, or p ≤ `stats.max_p` (0.2). Results on earlier versions of the steering
+  are shown beside the current ones, never merged into the label.
 - **`--changed[=<ref>]`** runs the tests whose coverage includes a steering file changed
   since `<ref>` (default: the merge-base with `origin/HEAD`, `main` or `master`; committed,
   staged, unstaged and untracked changes count), tests whose own file changed, and the
   trigger files of changed skills.
+- **Cost.** Every run starts by printing its plan: new runs, runs reused from the ledger and
+  estimated tokens (median of earlier runs, else `run.default_tokens_per_run`). Tokens are
+  *weighted* (Sonnet-input equivalents: cache reads 0.1, 5-minute cache writes 1.25, 1-hour
+  writes 2, output 5), since raw sums are mostly cheap cache reads. A plan over `run.max_runs`
+  (60; `--max-runs N` for one run) or `run.max_tokens` runs nothing and exits 2. Agent runs
+  use a 5-minute prompt cache (`run.cache_ttl`: `5m` | `1h` | `default`) and reuse a fixed
+  workspace path per test, so repeats hit the cache.
 - Test and trigger runs keep your claude.ai connectors and other user MCP servers out
   (`--strict-mcp-config`; the workspace's `.mcp.json` still loads). Opt out with
   `mcp: allow` in a test or under `defaults:`.

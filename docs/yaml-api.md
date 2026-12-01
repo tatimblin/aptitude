@@ -683,7 +683,7 @@ aptitude agents
 | `--fixture <dir>` | Use this fixture instead of the test's `fixture:` (relative to the cwd). |
 | `--without-context` | Remove or replace the test's `context:` before running. Needs a fixture. |
 | `--keep-workdir` | Keep the temp workdir after the run. |
-| `--json` | Print the report (an array for a directory) as JSON, and nothing else. |
+| `--json` | Print the report as JSON, and nothing else: one test's report (with a `plan` key), or `{plan, tests, triggers?}` for several. |
 | `--stats` | Don't run: print assertion discrimination for these tests from the run ledger (with `--json`, as JSON). |
 | `--permission-mode <mode>` | Agent permission mode. |
 | `--allowed-tools <t>` | Allowed tools (comma-separated or repeatable). |

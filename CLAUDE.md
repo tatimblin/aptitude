@@ -35,15 +35,16 @@ The `aptitude` binary has three verbs (lint / run / profile) plus three helpers:
 
 ```bash
 # lint: is my steering broken? (static; --base <ref> adds the diff rules)
-cargo run -- lint [paths] [--base <ref>] [--json] [--max-warnings N] [--rule R] [--hook]
+cargo run -- lint [paths] [--base <ref> [--all]] [--json] [--max-warnings N] [--rule R] [--hook]   # --base: new findings only
 cargo run -- lint --install-hook [--user]    # PostToolUse hook: new findings in an edited file reach Claude
 cargo run -- lint --uninstall-hook [--user]
 
 # run: does my steering work? Tests (*.aptitude.yaml) and trigger files (tests/<skill>/triggers.yaml)
-cargo run -- run [test.yaml | triggers.yaml | dir/]   # default path: .
+cargo run -- run [PATH]...   # tests and trigger files; default path: .
 #   Test selection:    --pattern <glob> --root <dir> --no-recursive --config <file>
 #                      --changed[=<ref>]  tests + trigger files covering steering changed since ref
-#                      --list-tests       what would run (with --without: the plan, cached + planned runs)
+#                      --list-tests       the plan: new + reused runs, est. weighted tokens (nothing runs)
+#                      --max-runs N       cap for this run (config run.max_runs, 60; over it: exit 2)
 #   Steering variants: --without-context
 #                      --without <file:line | item-id>  as-is vs without context vs without the item
 #                      --runs N  (default 1; prune.runs with --without; trigger.runs for trigger files)
@@ -57,6 +58,9 @@ cargo run -- run [test.yaml | triggers.yaml | dir/]   # default path: .
 cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files] [--json]
 #   [--installed [--show-projects]]  + this repo's skills used in other projects (symlinks, plugin cache)
 #   [--pprof <out.pb.gz>]            pprof profile: skill › file › headings › item (go tool pprof -http=:)
+
+# Version
+cargo run -- --version
 
 # Analyze an existing session log against a test (no execution; workdir from the log's cwd)
 cargo run -- analyze <test.yaml> <session.jsonl> [--agent <name>]

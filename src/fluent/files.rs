@@ -27,6 +27,10 @@
 //!   does not satisfy `file_read: STYLE.md`, and neither does
 //!   `Glob{pattern: "*.md"}`.
 //!
+//! A denied call read nothing, so it never satisfies `file_read`; `file_not_read` still
+//! counts it (the agent attempted the read). A call that ran and ended in an error
+//! counts for both (`grep` exits 1 after reading).
+//!
 //! Paths are lexically normalized (`.` / `..`) before matching.
 
 use std::path::{Path, PathBuf};
@@ -209,7 +213,7 @@ impl FileAssertion {
                 let hit = self.first_read_matching(&pattern, mode);
                 match (&self.check, hit) {
                     (FileCheck::Read(_), None) => Some(format!(
-                        "no Read/Grep/Glob/NotebookRead call or Bash read touched a path matching '{glob}'"
+                        "no Read/Grep/Glob/NotebookRead call or Bash read (not denied) touched a path matching '{glob}'"
                     )),
                     (FileCheck::NotRead(_), Some((i, path))) => Some(format!(
                         "'{path}' was read by {} (call #{})",
@@ -253,7 +257,7 @@ impl FileAssertion {
             .unwrap_or_default();
         let scope = self.effective_scope();
         for (i, call) in self.tool_calls.iter().enumerate() {
-            if !scope.matches(call.agent.as_ref()) {
+            if !scope.matches(call.agent.as_ref()) || (mode == ReadMode::Strict && call.is_denied()) {
                 continue;
             }
             let candidates = if call.name == "Bash" {

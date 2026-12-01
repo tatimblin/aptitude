@@ -874,6 +874,27 @@ fn test_file_read_via_bash_readers() {
 }
 
 #[test]
+fn test_denied_read_is_not_a_read_but_still_an_attempt() {
+    let wd = std::path::Path::new("/w");
+    for (name, params) in [
+        ("Read", json!({"file_path": "/w/.env"})),
+        ("Bash", json!({"command": "cat .env"})),
+    ] {
+        let mut c = make_call(name, params);
+        c.outcome = Some(crate::parser::ToolOutcome::Denied);
+        let calls = vec![c.clone()];
+        let e = expect_tools(&calls).in_workdir(wd);
+        assert!(!e.file_read(".env").evaluate().passed, "{name}: a denied call read nothing");
+        assert!(!e.file_not_read(".env").evaluate().passed, "{name}: a denied read is still an attempt");
+
+        // An error outcome ran (grep exits 1 after reading): it counts as a read.
+        c.outcome = Some(crate::parser::ToolOutcome::Error);
+        let calls = vec![c];
+        assert!(expect_tools(&calls).in_workdir(wd).file_read(".env").evaluate().passed, "{name}");
+    }
+}
+
+#[test]
 fn test_file_read_via_bash_private_var_alias() {
     // The agent may print either form of a macOS temp path.
     let calls = vec![make_call("Bash", json!({"command": "cat /private/var/folders/x/ws/a.txt"}))];

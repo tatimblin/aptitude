@@ -9,7 +9,11 @@
 //!   skill script that the skill's own docs prescribe in a fenced block, the prescribing
 //!   line is named.
 //! - `outside_reads`: Read / Grep / Glob / Bash reads of paths outside the workspace.
-//! - `unused_allow_rules`: `allowed_tools` entries that matched no call in the run.
+//! - `unused_allow_rules`: `allowed_tools` entries that matched no call that ran; those
+//!   that matched only denied calls are also in `allow_rules_only_denied`.
+//!
+//! A fact computed from a tool call checks its outcome: a denied call is not a read, a
+//! skill invocation, or a use of an allow rule.
 //!
 //! These are facts (design doc §6.2), never pass/fail inputs. They are attached to the
 //! [`TestReport`](crate::report::TestReport) and summarized into the run ledger.
@@ -197,6 +201,9 @@ pub struct Prescribed {
     pub text: String,
     /// Both use (or both avoid) shell variables / substitutions: the agent copied the form.
     pub same_shape: bool,
+    /// What the match rests on: `script`, ``subcommand `add` ``, `` `--at` ``, `same shape`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub basis: Vec<String>,
 }
 
 /// A denied tool call.
@@ -214,7 +221,8 @@ pub struct Denial {
     pub prescribed: Option<Prescribed>,
 }
 
-/// A read of a path outside the workspace.
+/// A read of a path outside the workspace. Denied calls are not reads (the isolation
+/// held); a call that ran and ended in an error is (grep exits 1 after reading).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutsideRead {
     pub tool: String,
@@ -228,15 +236,18 @@ pub struct OutsideRead {
 pub struct Evidence {
     /// Skills the test installed (empty when it installs none, or runs without context).
     pub skills_installed: Vec<String>,
-    /// `skill` params of Skill tool calls, in order.
+    /// `skill` params of Skill tool calls that were not denied, in order.
     pub skills_invoked: Vec<String>,
     /// The test installs skills and none of them was invoked.
     pub skill_not_invoked: bool,
     pub script_errors: Vec<ScriptError>,
     pub denials: Vec<Denial>,
     pub outside_reads: Vec<OutsideRead>,
-    /// `allowed_tools` entries that matched no call.
+    /// `allowed_tools` entries that matched no call that ran (denied calls not counted).
     pub unused_allow_rules: Vec<String>,
+    /// Of `unused_allow_rules`, the ones that matched only denied calls.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_rules_only_denied: Vec<String>,
     /// Total tokens, deduplicated by message id (main session and subagents).
     pub tokens: Option<u64>,
 }
@@ -321,13 +332,9 @@ fn str_param<'a>(call: &'a ToolCall, key: &str) -> Option<&'a str> {
     call.params.get(key).and_then(Value::as_str)
 }
 
-/// The command or path a call targets, for display.
+/// The skill, command or path a call targets, for display.
 fn target_of(call: &ToolCall) -> String {
-    ["command", "file_path", "notebook_path", "path", "url", "pattern"]
-        .iter()
-        .find_map(|k| str_param(call, k))
-        .unwrap_or("")
-        .to_string()
+    call.target().to_string()
 }
 
 /// Whether `text` mentions `script` (`scripts/x.py`) as a whole path segment.
@@ -338,6 +345,11 @@ pub(crate) fn mentions_script(text: &str, script: &str) -> bool {
 /// Whether `text` contains `name` not glued to a longer name. With `strict`, a following
 /// `.` also counts as glued (`x.py.bak`); without, it does not (a regex `x.py.*`).
 pub(crate) fn mentions(text: &str, script: &str, strict: bool) -> bool {
+    mention_end(text, script, strict).is_some()
+}
+
+/// The end (byte index) of the first mention of `script` in `text` per [`mentions`].
+fn mention_end(text: &str, script: &str, strict: bool) -> Option<usize> {
     let mut from = 0;
     while let Some(i) = text[from..].find(script) {
         let start = from + i;
@@ -346,11 +358,84 @@ pub(crate) fn mentions(text: &str, script: &str, strict: bool) -> bool {
         let after_ok =
             !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-' || (strict && c == '.'));
         if before_ok && after_ok {
-            return true;
+            return Some(end);
         }
         from = start + 1;
     }
-    false
+    None
+}
+
+/// The subcommand right after `script` in `text`: the next word when it is a plain name
+/// (`x.py add --at 3` gives `add`). None when a flag, path, variable, shell operator or
+/// nothing follows.
+pub(crate) fn subcommand_after(text: &str, script: &str) -> Option<String> {
+    let end = mention_end(text, script, true)?;
+    let rest = text[end..].trim_start_matches(['"', '\'', '`']);
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let word = rest.split_whitespace().next()?;
+    let word = word.trim_end_matches([';', ')']);
+    let mut chars = word.chars();
+    let ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| word.to_string())
+}
+
+/// The `--flag` names after `script` in `text` (values after `=` dropped).
+fn flags_after(text: &str, script: &str) -> HashSet<String> {
+    let Some(end) = mention_end(text, script, true) else { return HashSet::new() };
+    text[end..]
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .filter(|w| w.len() > 2 && w.starts_with("--") && w[2..].starts_with(|c: char| c.is_ascii_alphanumeric()))
+        .map(|w| w.split('=').next().unwrap_or(w).to_string())
+        .collect()
+}
+
+/// A fenced doc line: `(file relative to the skill, 1-based line, text)`.
+type FencedLine = (String, usize, String);
+
+/// The fenced doc line that best matches a command running `script`, with the basis of
+/// the match. Every candidate mentions the script; an equal subcommand scores 4, each
+/// shared `--flag` 1, the same shape (shell variables or not) 1 as a tiebreak. A command
+/// whose subcommand no candidate shares has no prescribing line. Ties go to the first
+/// candidate (SKILL.md before references).
+fn best_prescription<'a>(cmd: &str, script: &str, lines: &'a [FencedLine]) -> Option<(&'a FencedLine, Vec<String>)> {
+    let cands: Vec<&FencedLine> = lines.iter().filter(|(_, _, t)| mentions_script(t, script)).collect();
+    let sub = subcommand_after(cmd, script);
+    if let Some(sub) = &sub {
+        if !cands.iter().any(|(_, _, t)| subcommand_after(t, script).as_ref() == Some(sub)) {
+            return None;
+        }
+    }
+    let flags = flags_after(cmd, script);
+    let shape = uses_shell_vars(cmd);
+    let mut best: Option<(u32, &FencedLine, Vec<String>)> = None;
+    for c in cands {
+        let t = &c.2;
+        let mut basis = vec!["script".to_string()];
+        let mut score = 0;
+        if let Some(s) = sub.as_ref().filter(|s| subcommand_after(t, script).as_ref() == Some(*s)) {
+            score += 4;
+            basis.push(format!("subcommand `{s}`"));
+        }
+        let theirs = flags_after(t, script);
+        let mut shared: Vec<&String> = flags.intersection(&theirs).collect();
+        shared.sort();
+        for f in shared {
+            score += 1;
+            basis.push(format!("`{f}`"));
+        }
+        if uses_shell_vars(t) == shape {
+            score += 1;
+            basis.push("same shape".to_string());
+        }
+        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+            best = Some((score, c, basis));
+        }
+    }
+    best.map(|(_, c, basis)| (c, basis))
 }
 
 /// Uses a shell variable, assignment prefix or command substitution.
@@ -501,7 +586,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
         ..Default::default()
     };
     for call in input.calls {
-        if call.name == "Skill" {
+        if call.name == "Skill" && !call.is_denied() {
             if let Some(s) = str_param(call, "skill") {
                 ev.skills_invoked.push(s.to_string());
             }
@@ -538,20 +623,14 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                     for (skill, script) in scripts_in(cmd, &skill_scripts) {
                         let Some(s) = input.skills.iter().find(|s| s.name == skill) else { continue };
                         let lines = fenced_cache.entry(skill.clone()).or_insert_with(|| s.fenced_lines());
-                        let shape = uses_shell_vars(cmd);
-                        let mut cands = lines.iter().filter(|(_, _, t)| mentions_script(t, &script));
-                        let all: Vec<_> = cands.by_ref().collect();
-                        let pick = all
-                            .iter()
-                            .find(|(_, _, t)| uses_shell_vars(t) == shape)
-                            .or_else(|| all.first());
-                        if let Some((file, line, text)) = pick {
+                        if let Some(((file, line, text), basis)) = best_prescription(cmd, &script, lines) {
                             prescribed = Some(Prescribed {
                                 skill: skill.clone(),
                                 file: file.clone(),
                                 line: *line,
                                 text: text.clone(),
-                                same_shape: uses_shell_vars(text) == shape,
+                                same_shape: uses_shell_vars(text) == uses_shell_vars(cmd),
+                                basis,
                             });
                             break;
                         }
@@ -561,7 +640,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
             }
             _ => {}
         }
-        if let Some(w) = input.workdir {
+        if let (Some(w), false) = (input.workdir, call.is_denied()) {
             for p in read_paths(call, home.as_deref()) {
                 if let Some(abs) = outside(&p, &forms, w) {
                     let shown = tilde(&abs, home.as_deref());
@@ -572,12 +651,19 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
             }
         }
     }
-    ev.unused_allow_rules = input
-        .allowed_tools
-        .iter()
-        .filter(|r| !input.calls.iter().any(|c| rule_matches(r, c, input.workdir)))
-        .cloned()
-        .collect();
+    for r in input.allowed_tools {
+        let (mut any, mut ran) = (false, false);
+        for c in input.calls.iter().filter(|c| rule_matches(r, c, input.workdir)) {
+            any = true;
+            ran |= !c.is_denied();
+        }
+        if !ran {
+            ev.unused_allow_rules.push(r.clone());
+            if any {
+                ev.allow_rules_only_denied.push(r.clone());
+            }
+        }
+    }
     ev
 }
 
@@ -633,6 +719,9 @@ impl Evidence {
                 )),
                 None => {}
             }
+            if let Some(p) = d.prescribed.as_ref().filter(|p| !p.basis.is_empty()) {
+                line.push_str(&format!(", matched by {}", p.basis.join(" + ")));
+            }
             if !d.reason.is_empty() {
                 line.push_str(&format!(" [{}]", short(&d.reason, 90)));
             }
@@ -642,7 +731,11 @@ impl Evidence {
             out.push(format!("read outside the workspace: {} ({}, isolation leak)", r.path, r.tool));
         }
         for r in &self.unused_allow_rules {
-            out.push(format!("allow rule matched no call: {r}"));
+            if self.allow_rules_only_denied.contains(r) {
+                out.push(format!("allow rule matched only denied calls: {r}"));
+            } else {
+                out.push(format!("allow rule matched no call: {r}"));
+            }
         }
         out
     }
@@ -788,6 +881,92 @@ mod tests {
         assert_eq!(paths, ["~/.claude/settings.json", "~/.zshrc", &tilde(&parent.to_string_lossy(), Some(&home))]);
         assert_eq!(ev.unused_allow_rules, ["Bash(npm test:*)", "WebFetch(domain:x.com)"]);
         assert!(ev.notes(true).iter().any(|n| n == "read outside the workspace: ~/.claude/settings.json (Read, isolation leak)"));
+    }
+
+    #[test]
+    fn denied_calls_feed_no_fact_but_the_denial() {
+        let d = tempfile::tempdir().unwrap();
+        let s = skill_dir(d.path());
+        let ws = d.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = home_dir().unwrap();
+        let denied = Some(ToolOutcome::Denied);
+        let calls = vec![
+            call("Skill", json!({"skill": "planner"}), denied, "a"),
+            call("Read", json!({"file_path": format!("{home}/.ssh/id_rsa")}), denied, "b"),
+            call("Bash", json!({"command": "cat ~/.zshrc"}), denied, "c"),
+            call("Bash", json!({"command": "python3 scripts/plan.py --plain"}), denied, "d"),
+            // Error outcomes ran: grep exits 1 after reading.
+            call("Bash", json!({"command": "grep x ~/.gitconfig"}), Some(ToolOutcome::Error), "e"),
+        ];
+        let allowed: Vec<String> = ["Skill", "Read", "Bash(grep *)"].iter().map(|s| s.to_string()).collect();
+        let skills = [s];
+        let ev = analyze(EvidenceInput {
+            calls: &calls,
+            workdir: Some(&ws),
+            skills: &skills,
+            allowed_tools: &allowed,
+            ..Default::default()
+        });
+        // Not an invocation.
+        assert!(ev.skills_invoked.is_empty());
+        assert!(ev.skill_not_invoked);
+        // Not a read: only the errored grep is.
+        let paths: Vec<&str> = ev.outside_reads.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["~/.gitconfig"]);
+        // Not a script error.
+        assert!(ev.script_errors.is_empty());
+        // Not a use of an allow rule.
+        assert_eq!(ev.unused_allow_rules, ["Skill", "Read"]);
+        assert_eq!(ev.allow_rules_only_denied, ["Skill", "Read"]);
+        let notes = ev.notes(false);
+        assert!(notes.iter().any(|n| n == "allow rule matched only denied calls: Skill"), "{notes:?}");
+        // Each is a denial, and a denied Skill shows its skill as the target.
+        assert_eq!(ev.denials.len(), 4);
+        assert_eq!(ev.denials[0].target, "planner");
+    }
+
+    #[test]
+    fn denial_attribution_scores_subcommand_and_flags() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("skills/tasks");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::write(
+            root.join("SKILL.md"),
+            "# Tasks\n\n```bash\npython3 scripts/x.py list\npython3 scripts/x.py add --at 9am \"title\"\n```\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("references/hooks.md"), "```\n/abs/path/tasks/scripts/x.py check\n```\n").unwrap();
+        std::fs::write(root.join("scripts/x.py"), "").unwrap();
+        let skills = [InstalledSkill { name: "tasks".into(), source: root }];
+        let prescribed = |cmd: &str| {
+            let calls = [call("Bash", json!({ "command": cmd }), Some(ToolOutcome::Denied), "t")];
+            analyze(EvidenceInput { calls: &calls, skills: &skills, ..Default::default() }).denials[0].prescribed.clone()
+        };
+
+        let p = prescribed("python3 .claude/skills/tasks/scripts/x.py add --at 10am 'call bob'").unwrap();
+        assert_eq!((p.file.as_str(), p.line), ("SKILL.md", 5));
+        assert_eq!(p.basis, ["script", "subcommand `add`", "`--at`", "same shape"]);
+        let p = prescribed("python3 .claude/skills/tasks/scripts/x.py list").unwrap();
+        assert_eq!((p.file.as_str(), p.line), ("SKILL.md", 4));
+        let p = prescribed("python3 scripts/x.py check").unwrap();
+        assert_eq!((p.file.as_str(), p.line), ("references/hooks.md", 2));
+        // A subcommand no doc line shares: no prescribing line.
+        assert_eq!(prescribed("python3 scripts/x.py audit"), None);
+        // No subcommand: the first line (by shape) still applies.
+        let p = prescribed("python3 scripts/x.py --help").unwrap();
+        assert_eq!(p.basis, ["script", "same shape"]);
+
+        let calls = [call("Bash", json!({"command": "python3 scripts/x.py add --at 1"}), Some(ToolOutcome::Denied), "t")];
+        let notes = analyze(EvidenceInput { calls: &calls, skills: &skills, ..Default::default() }).notes(false);
+        assert!(notes[1].contains("matched by script + subcommand `add` + `--at` + same shape"), "{notes:?}");
+
+        assert_eq!(subcommand_after("\"$D\"/scripts/x.py add --at", "scripts/x.py").as_deref(), Some("add"));
+        assert_eq!(subcommand_after("scripts/x.py --at 1", "scripts/x.py"), None);
+        assert_eq!(subcommand_after("scripts/x.py input.json", "scripts/x.py"), None);
+        assert_eq!(subcommand_after("scripts/x.py | jq", "scripts/x.py"), None);
+        assert_eq!(subcommand_after("scripts/x.py", "scripts/x.py"), None);
     }
 
     #[test]

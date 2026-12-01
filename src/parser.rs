@@ -34,6 +34,19 @@ impl ToolCall {
             ..Default::default()
         }
     }
+
+    /// What the call targets, for display: the skill (Skill), subagent type (Agent/Task),
+    /// command (Bash), or path / pattern / URL; empty when it has none of these.
+    pub fn target(&self) -> &str {
+        const KEYS: [&str; 8] =
+            ["skill", "subagent_type", "command", "file_path", "notebook_path", "path", "url", "pattern"];
+        KEYS.iter().find_map(|k| self.params.get(*k).and_then(Value::as_str)).unwrap_or("")
+    }
+
+    /// The call was denied (by permissions or the user): it did not run.
+    pub fn is_denied(&self) -> bool {
+        self.outcome == Some(ToolOutcome::Denied)
+    }
 }
 
 /// How a tool call resolved.
@@ -369,6 +382,16 @@ fn extract_tool_calls(entry: &LogEntry) -> Option<Vec<ToolCall>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_shows_skill_and_falls_back_to_paths() {
+        let t = |name: &str, p: Value| ToolCall::new(name, p, "").target().to_string();
+        assert_eq!(t("Skill", serde_json::json!({"skill": "planner", "args": "x"})), "planner");
+        assert_eq!(t("Agent", serde_json::json!({"subagent_type": "reviewer", "prompt": "p"})), "reviewer");
+        assert_eq!(t("Bash", serde_json::json!({"command": "ls"})), "ls");
+        assert_eq!(t("Read", serde_json::json!({"file_path": "/a"})), "/a");
+        assert_eq!(t("TodoWrite", serde_json::json!({"todos": []})), "");
+    }
 
     #[test]
     fn test_parse_tool_use() {

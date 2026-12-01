@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::parser::ToolCall;
+use crate::parser::{ToolCall, ToolOutcome};
 
 /// The 15 bundled built-in skills Claude Code 2.1.332 lists under
 /// `--setting-sources project` (FACTS.md section 1).
@@ -36,9 +36,10 @@ pub fn skill_matches(param: &str, name: &str) -> bool {
 /// What one run's session shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunEvidence {
-    /// The skill under test was invoked (Skill tool call, or a Read of its SKILL.md).
+    /// The skill under test was invoked: a Skill tool call that was not denied, or a Read
+    /// of its SKILL.md that succeeded (or whose outcome is unknown).
     pub triggered: bool,
-    /// Every `skill` param of `Skill` tool calls, in order.
+    /// Every `skill` param of `Skill` tool calls that were not denied, in order.
     pub skills_invoked: Vec<String>,
     /// Skill names from the `skill_listing` attachments, in order, deduplicated.
     pub listed: Vec<String>,
@@ -61,6 +62,7 @@ pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
     let mut ev = RunEvidence::default();
     for call in calls {
         match call.name.as_str() {
+            _ if call.is_denied() => {}
             "Skill" => {
                 if let Some(s) = call.params.get("skill").and_then(Value::as_str) {
                     if skill_matches(s, name) {
@@ -71,7 +73,7 @@ pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
             }
             "Read" => {
                 let path = call.params.get("file_path").and_then(Value::as_str).unwrap_or("");
-                if path.ends_with(&skill_md_suffix) {
+                if path.ends_with(&skill_md_suffix) && call.outcome != Some(ToolOutcome::Error) {
                     ev.triggered = true;
                 }
             }
@@ -224,6 +226,27 @@ mod tests {
             "t",
         );
         assert!(analyze(&[c], "", "greeter").triggered);
+    }
+
+    #[test]
+    fn denied_skill_and_failed_skill_md_read_do_not_trigger() {
+        let with = |name: &str, params: serde_json::Value, outcome| ToolCall {
+            outcome: Some(outcome),
+            ..ToolCall::new(name, params, "t")
+        };
+        let skill = serde_json::json!({"skill": "greeter"});
+        let md = serde_json::json!({"file_path": "/w/.claude/skills/greeter/SKILL.md"});
+        for c in [
+            with("Skill", skill.clone(), ToolOutcome::Denied),
+            with("Read", md.clone(), ToolOutcome::Denied),
+            with("Read", md.clone(), ToolOutcome::Error),
+        ] {
+            let ev = analyze(std::slice::from_ref(&c), "", "greeter");
+            assert!(!ev.triggered, "{c:?}");
+            assert!(ev.skills_invoked.is_empty(), "{c:?}");
+        }
+        assert!(analyze(&[with("Skill", skill, ToolOutcome::Success)], "", "greeter").triggered);
+        assert!(analyze(&[with("Read", md, ToolOutcome::Success)], "", "greeter").triggered);
     }
 
     #[test]

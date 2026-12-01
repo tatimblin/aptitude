@@ -24,3 +24,12 @@ exclude:
 #   model: sonnet
 #   agent_args: ["--setting-sources", "project"]
 #   mcp: allow          # default isolated: claude.ai connectors and user MCP servers stay out
+
+# Spend limits for `aptitude run`. The whole plan (tests, trigger prompts, --without
+# arms) is capped; over a cap, run prints the plan, runs nothing and exits 2.
+# --max-runs overrides max_runs. `trigger.max_runs` is read as an old alias.
+#
+# run:
+#   max_runs: 60
+#   max_tokens: 5000000      # off by default
+#   default_tokens_per_run: { test: 50000, trigger: 35000 }   # estimate without history

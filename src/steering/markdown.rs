@@ -81,7 +81,7 @@ fn is_blank(l: &str) -> bool {
 }
 
 /// Leading indentation width (tab = 4).
-fn indent(l: &str) -> usize {
+pub(crate) fn indent(l: &str) -> usize {
     let mut n = 0;
     for c in l.chars() {
         match c {
@@ -152,7 +152,7 @@ fn is_hr(l: &str) -> bool {
 }
 
 /// A list marker: returns the content indent (column where the item's text starts).
-fn list_marker(l: &str) -> Option<usize> {
+pub(crate) fn list_marker(l: &str) -> Option<usize> {
     let ind = indent(l);
     let t = l.trim_start();
     let marker_len = if t.starts_with(['-', '*', '+']) {

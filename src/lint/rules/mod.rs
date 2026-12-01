@@ -11,11 +11,15 @@ use crate::steering::{Item, Qualifier, Ref, Source, SourceKind, SteeringModel};
 mod budget;
 mod coverage;
 mod duplicate;
+mod env_undocumented;
 mod filler;
+mod flag_drift;
 mod misplaced;
 mod orphan_file;
 mod overlong;
 mod prose_deny;
+pub(crate) mod script_src;
+mod skill_dependency;
 mod skill_frontmatter;
 mod skill_repo_path;
 mod stale_ref;
@@ -26,11 +30,14 @@ pub(crate) mod testutil;
 pub use budget::Budget;
 pub use coverage::CoverageRule;
 pub use duplicate::Duplicate;
+pub use env_undocumented::EnvUndocumented;
 pub use filler::Filler;
+pub use flag_drift::FlagDrift;
 pub use misplaced::Misplaced;
 pub use orphan_file::OrphanFile;
 pub use overlong::Overlong;
 pub use prose_deny::ProseDeny;
+pub use skill_dependency::SkillDependency;
 pub use skill_frontmatter::SkillFrontmatter;
 pub use skill_repo_path::SkillRepoPath;
 pub use stale_ref::StaleRef;
@@ -49,6 +56,9 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(OrphanFile),
         Box::new(SkillFrontmatter),
         Box::new(SkillRepoPath),
+        Box::new(FlagDrift),
+        Box::new(EnvUndocumented),
+        Box::new(SkillDependency),
         Box::new(CoverageRule),
         Box::new(Duplicate),
         Box::new(Budget),
@@ -188,6 +198,13 @@ pub(crate) fn ref_candidates(model: &SteeringModel, source: &Source, r: &Ref) ->
             if let Some(parent) = source.path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 out.push(parent.join(value));
             }
+            // Inside a skill, a plain path may also be relative to the skill's folder.
+            if let Some(dir) = source.skill.as_deref().and_then(|s| skill_dir(model, s)) {
+                let p = dir.join(value);
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
         }
     }
     out
@@ -215,7 +232,7 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 11);
+        assert_eq!(rules.len(), 14);
         assert!(!names.contains("conflict"), "removed: 0% precision on real repos");
         for r in &rules {
             assert!(!r.description().is_empty());

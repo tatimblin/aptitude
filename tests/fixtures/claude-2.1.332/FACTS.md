@@ -94,6 +94,24 @@ Scanned each log for `mcp__` names and `deferred_tools_delta` / `mcp_instruction
 - Quirk: via `--mcp-config` the bogus server's spawn error read `posix_spawn 'stdio'` instead
   of the command path (it still attempted the server).
 
+## 6. AGENTS.md (from the user's logs, 2026-11-30)
+
+No live runs: scanned every `~/.claude/projects/**/*.jsonl` with an `instructions` attachment
+(718 logs) for `AGENTS.md`.
+- **Root `AGENTS.md`, no root `CLAUDE.md`:** attached in the startup `instructions` as
+  `{"path":"<repo>/AGENTS.md","type":"Project"}` in every session seen: 75 attachments
+  across 2.1.296, 2.1.331, 2.1.332 and 2.1.333 (`whois.timblin.io`, `vllm`, an aptitude
+  `$TMPDIR` workspace). Same shape as a root `CLAUDE.md` (section 2).
+- **Root `AGENTS.md` and root `CLAUDE.md`:** only `CLAUDE.md` is attached; `AGENTS.md` is not
+  (19 attachments, 2.1.296 and 2.1.332, `sonos-sdk` and `sonos-cli`; both files predate the
+  sessions). The agent sees it only if it reads it (`sonos-sdk`'s CLAUDE.md tells it to).
+- **Only `.claude/CLAUDE.md`:** no log covers it; unknown.
+- **Nested `AGENTS.md`:** never seen as `nested_memory` in any log. `vllm` has
+  `rust/AGENTS.md` and a 2.1.332 session edited 9 files under `rust/` with no attachment for it,
+  but those were Edits (section 2 saw nested loads after a Read), so this is not conclusive.
+- The steering model follows this: root `AGENTS.md` is `always` without a root `CLAUDE.md`,
+  `on_demand` with one, `unknown` otherwise (including every nested `AGENTS.md`).
+
 ## Implications for implementers
 
 - The skill trigger detector should match a `tool_use` with `name=="Skill"` on `input.skill`

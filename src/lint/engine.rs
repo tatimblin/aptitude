@@ -23,6 +23,10 @@ pub const CONFIG_RULE: &str = "config";
 /// Directory (next to the config file, else the repo root) holding YAML/script rule files.
 pub const RULES_DIR: &str = ".aptitude/rules";
 
+/// Info notice when the resolved `extends:` never reaches `aptitude:facts`.
+pub const FACTS_OFF_NOTICE: &str =
+    "aptitude:facts is not enabled; add it to extends to keep the fact rules";
+
 /// An enabled rule with its resolved config.
 #[derive(Clone)]
 pub struct ResolvedRule {
@@ -214,6 +218,7 @@ pub fn resolve(
         diags: Vec::new(),
         stack: Vec::new(),
         scripts: std::collections::BTreeSet::new(),
+        facts: false,
     };
     r.load_rules_dir(&base.join(RULES_DIR));
     if let Some(p) = cfg_path.and_then(|p| p.canonicalize().ok()) {
@@ -225,6 +230,13 @@ pub fn resolve(
     let cfg_file = cfg_path.map_or_else(|| PathBuf::from(&origin), |p| r.rel(p));
     r.apply_extends(&cfg.extends, &base, &cfg_file);
     r.apply_rules(&cfg.rules, &origin, &cfg_file);
+    // `extends:` replaces the default `[aptitude:facts]`. A list that drops it (directly and
+    // through every extended file) probably did so by accident; `extends: []` is deliberate.
+    if !cfg.extends.is_empty() && !r.facts {
+        let mut d = config_diag(&cfg_file, FACTS_OFF_NOTICE);
+        d.severity = Severity::Info;
+        r.diags.push(d);
+    }
 
     let scripts = std::mem::take(&mut r.scripts);
     let resolved = r
@@ -320,6 +332,8 @@ struct Resolver {
     stack: Vec<PathBuf>,
     /// Names of the defined rules that are script rules.
     scripts: std::collections::BTreeSet<String>,
+    /// `aptitude:facts` was expanded (directly or through an extended file).
+    facts: bool,
 }
 
 impl Resolver {
@@ -388,6 +402,7 @@ impl Resolver {
             if presets::is_preset(entry) {
                 match presets::expand(entry, &self.builtins) {
                     Some(rules) => {
+                        self.facts |= entry == presets::FACTS;
                         for rule in rules {
                             self.entries.insert(
                                 rule.name().to_string(),
@@ -658,6 +673,26 @@ pub(crate) mod tests {
         // Facts came from b.yaml (nested), loner from a.yaml.
         assert!(names(&rs).contains(&t("loner", "./a.yaml", Severity::Error)));
         assert!(names(&rs).contains(&t("stale", FACTS, Severity::Warning)));
+    }
+
+    #[test]
+    fn notice_when_extends_drops_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join(".aptitude.yaml");
+        std::fs::write(dir.path().join("team.yaml"), "rules: { loner: info }\n").unwrap();
+        std::fs::write(dir.path().join("base.yaml"), "extends: [aptitude:facts]\n").unwrap();
+        let notices = |yaml: &str| {
+            let (_, d) = resolve(&cfg(yaml), Some(&cfg_path), dir.path(), builtins());
+            d.into_iter().filter(|d| d.message == FACTS_OFF_NOTICE).collect::<Vec<_>>()
+        };
+        let d = notices("extends: [aptitude:suggested, ./team.yaml]");
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].rule.as_str(), d[0].severity, d[0].line), (CONFIG_RULE, Severity::Info, 0));
+        assert!(d[0].path.ends_with(".aptitude.yaml"), "{:?}", d[0].path);
+        assert!(notices("extends: []").is_empty(), "an explicit empty list is deliberate");
+        assert!(notices("rules: { loner: info }").is_empty(), "no extends: the default has facts");
+        assert!(notices("extends: [./base.yaml]").is_empty(), "facts through an extended file");
+        assert!(notices("extends: [aptitude:facts, ./team.yaml]").is_empty());
     }
 
     #[test]

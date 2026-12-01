@@ -206,7 +206,30 @@ fn order_key(rel: &Path) -> (u8, PathBuf) {
     (u8::from(!first), rel.to_path_buf())
 }
 
-fn load_for(rel: &Path, f: &Found, fm: Option<&serde_json::Value>, cpt: f64) -> Load {
+/// Which root instruction files exist, for the AGENTS.md load rule.
+#[derive(Debug, Clone, Copy, Default)]
+struct RootFiles {
+    /// `CLAUDE.md` at the repo root.
+    claude_md: bool,
+    /// `.claude/CLAUDE.md`.
+    dot_claude_md: bool,
+}
+
+/// Load rule of an `AGENTS.md`, verified against Claude Code 2.1.296-2.1.333 session logs
+/// (`tests/fixtures/claude-2.1.332/FACTS.md`, section 6): a root `AGENTS.md` is attached to
+/// every session's `instructions` when the root has no `CLAUDE.md`, and not at all when it
+/// has one (the agent sees it only by reading it). Unverified cases (only
+/// `.claude/CLAUDE.md`; nested `AGENTS.md`, never seen as `nested_memory`) stay Unknown.
+fn agents_md_load(rel: &Path, root: RootFiles) -> Load {
+    let at_root = rel.parent().is_none_or(|p| p.as_os_str().is_empty());
+    match (at_root, root.claude_md, root.dot_claude_md) {
+        (true, true, _) => Load::OnDemand,
+        (true, false, false) => Load::Always,
+        _ => Load::Unknown,
+    }
+}
+
+fn load_for(rel: &Path, f: &Found, fm: Option<&serde_json::Value>, cpt: f64, root: RootFiles) -> Load {
     if f.included {
         return Load::Unknown;
     }
@@ -256,7 +279,8 @@ fn load_for(rel: &Path, f: &Found, fm: Option<&serde_json::Value>, cpt: f64) -> 
             }
         }
         SourceKind::SkillFile => Load::OnDemand,
-        SourceKind::AgentsMd | SourceKind::Settings => Load::Unknown,
+        SourceKind::AgentsMd => agents_md_load(rel, root),
+        SourceKind::Settings => Load::Unknown,
     }
 }
 
@@ -290,7 +314,7 @@ pub(crate) fn items_for(
         skill_dir,
     };
     let mut seen: HashMap<(String, u32), u32> = HashMap::new();
-    doc.blocks
+    let mut items: Vec<Item> = doc.blocks
         .iter()
         .map(|b| {
             let text = b.text();
@@ -319,7 +343,9 @@ pub(crate) fn items_for(
                 text,
             }
         })
-        .collect()
+        .collect();
+    super::layout::apply(&doc.blocks, &mut items, resolver, &ctx);
+    items
 }
 
 /// See [`super::build`].
@@ -331,6 +357,10 @@ pub fn build(root: &Path, cfg: &SteeringConfig) -> anyhow::Result<SteeringModel>
     let dirs = skills.iter().map(|s| s.dir.clone()).collect();
     let mut resolver = Resolver::new(root, names, dirs);
 
+    let root_files = RootFiles {
+        claude_md: root.join("CLAUDE.md").is_file(),
+        dot_claude_md: root.join(".claude/CLAUDE.md").is_file(),
+    };
     let mut ordered: Vec<(PathBuf, Found)> = found.into_iter().collect();
     ordered.sort_by_key(|(p, _)| order_key(p));
 
@@ -348,7 +378,7 @@ pub fn build(root: &Path, cfg: &SteeringConfig) -> anyhow::Result<SteeringModel>
             } else {
                 None
             };
-            let load = load_for(&rel, &f, None, cpt);
+            let load = load_for(&rel, &f, None, cpt, root_files);
             sources.push(Source {
                 path: rel,
                 kind: f.kind,
@@ -362,7 +392,7 @@ pub fn build(root: &Path, cfg: &SteeringConfig) -> anyhow::Result<SteeringModel>
         let bytes = std::fs::read(&abs)?;
         let content = String::from_utf8_lossy(&bytes);
         let doc = markdown::parse(&content);
-        let load = load_for(&rel, &f, doc.frontmatter.as_ref(), cpt);
+        let load = load_for(&rel, &f, doc.frontmatter.as_ref(), cpt, root_files);
         let skill_dir = f.skill.as_ref().map(|s| s.1.as_path());
         items.extend(items_for(&rel, &doc, &mut resolver, skill_dir, cpt));
         sources.push(Source {
@@ -408,6 +438,17 @@ mod tests {
         }
         assert!(!skip_dir(Path::new("src"), "src"));
         assert!(!skip_dir(Path::new("build"), "build"));
+    }
+
+    #[test]
+    fn agents_md_loads_only_without_claude_md() {
+        let r = |claude_md, dot_claude_md| RootFiles { claude_md, dot_claude_md };
+        let root = Path::new("AGENTS.md");
+        assert_eq!(agents_md_load(root, r(false, false)), Load::Always);
+        assert_eq!(agents_md_load(root, r(true, false)), Load::OnDemand);
+        assert_eq!(agents_md_load(root, r(true, true)), Load::OnDemand);
+        assert_eq!(agents_md_load(root, r(false, true)), Load::Unknown, "not verified");
+        assert_eq!(agents_md_load(Path::new("pkg/AGENTS.md"), r(false, false)), Load::Unknown);
     }
 
     #[test]

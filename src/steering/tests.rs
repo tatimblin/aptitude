@@ -62,7 +62,8 @@ fn discovers_sources_and_load_modes() {
                 SourceKind::Settings,
                 Load::Unknown
             ),
-            ("AGENTS.md".into(), SourceKind::AgentsMd, Load::Unknown),
+            // The fixture has a root CLAUDE.md, so Claude Code does not load AGENTS.md.
+            ("AGENTS.md".into(), SourceKind::AgentsMd, Load::OnDemand),
             (
                 "db/CLAUDE.md".into(),
                 SourceKind::ClaudeMd,

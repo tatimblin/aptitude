@@ -8,6 +8,7 @@
 pub mod cost;
 pub mod coverage;
 pub mod discover;
+mod layout;
 pub mod load;
 pub mod markdown;
 pub mod model;
@@ -23,6 +24,17 @@ pub use model::{
     fnv1a32, Item, ItemKind, Load, Qualifier, Ref, RefKind, Resolved, Source, SourceKind,
     SteeringModel,
 };
+
+/// True if `text` draws a directory tree (`├──`, `└──`): its fenced entries are claims about
+/// the repo's layout, not examples.
+pub fn is_layout_tree(text: &str) -> bool {
+    layout::is_tree(text)
+}
+
+/// A repo-relative path as a `/`-separated string.
+pub fn rel_path_str(p: &Path) -> String {
+    load::rel_str(p)
+}
 
 /// The `steering:` block of `.aptitude.yaml`: which files count as steering and how tokens
 /// are estimated.

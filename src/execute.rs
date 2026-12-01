@@ -73,7 +73,7 @@ pub struct RunOptions<'a> {
     pub extra_transforms: Vec<Transform>,
     /// Append a [`crate::ledger::RunRecord`] for this run (arm `as_is`, or `without_context`
     /// with [`RunOptions::without_context`]). A ledger error becomes a report warning.
-    pub ledger: Option<crate::evidence::LedgerTarget>,
+    pub ledger: Option<crate::ledger::LedgerTarget>,
     /// Record the run in the ledger under this repo-relative test path instead of the test
     /// file's own (for a copy of the test run elsewhere, e.g. inside a base tree).
     pub ledger_test_path: Option<PathBuf>,
@@ -258,7 +258,7 @@ pub fn execute_test_with_options(
             skills_invoked: evidence.skills_invoked.clone(),
             tokens: evidence.tokens,
         };
-        if let Some(w) = crate::evidence::append_record(&target.root, &record) {
+        if let Some(w) = crate::ledger::append_record(&target.root, &record) {
             warnings.push(w);
         }
     }

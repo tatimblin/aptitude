@@ -19,6 +19,13 @@ use serde_json::Value;
 
 use crate::steering::cost::tokens;
 
+/// `~/.claude/projects`, where Claude Code keeps session logs.
+pub fn default_projects_dir() -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    let home = dirs::home_dir().context("could not determine the home directory")?;
+    Ok(home.join(".claude").join("projects"))
+}
+
 /// Where a session came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

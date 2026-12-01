@@ -5,14 +5,14 @@
 //!   the root's own worktrees (`<root>/.claude/worktrees/*`), or the files of an explicit
 //!   `--sessions` glob;
 //! - **aptitude runs**: the `session_log`s of the run ledger (`.aptitude/runs.jsonl`). If no
-//!   ledger entry points at an existing log, the fallback scans `<projects>/*aptitude*/`
-//!   sessions and keeps those that show one of this repo's skills installed in the
-//!   workspace (see [`shows_repo_skill`]).
+//!   ledger entry points at an existing log, the fallback scans the other project dirs and
+//!   keeps only sessions whose cwd is inside the repo (see [`cwd_under`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::session::{parse_file, Origin, Session};
+use crate::paths::{relativize_with, workdir_forms};
 
 /// Which sessions to read.
 #[derive(Debug, Clone)]
@@ -83,31 +83,19 @@ pub fn user_dirs(projects: &Path, root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Does an aptitude-run session show one of `skills` installed in its workspace?
-///
-/// Evidence: a Skill call whose injected `Base directory for this skill:` is
-/// `<cwd>/.claude/skills/<name>`, or a `skill_listing` naming `<name>` that lists no plugin
-/// skills (`plugin:name`), i.e. a `--setting-sources project` listing, in which only
-/// project skills and built-ins appear (FACTS.md section 1).
-pub fn shows_repo_skill(s: &Session, skills: &[String]) -> bool {
-    let cwd = s.cwd.clone().unwrap_or_default();
-    let by_base = s.base_dirs.values().any(|d| {
-        skills.iter().any(|n| {
-            let suffix = format!("/.claude/skills/{n}");
-            d.ends_with(&suffix) && d.trim_end_matches(&suffix) == cwd.trim_end_matches('/')
-        })
-    });
-    let project_listing = !s.listed.is_empty() && !s.listed.iter().any(|n| n.contains(':'));
-    by_base || (project_listing && skills.iter().any(|n| s.listed.contains(n)))
+/// Is the session's cwd the repo or a directory inside it? `root_forms` are
+/// [`workdir_forms`] of the repo root.
+pub fn cwd_under(s: &Session, root_forms: &[String]) -> bool {
+    s.cwd.as_deref().is_some_and(|c| relativize_with(c, root_forms).is_some())
 }
 
-/// Read the sessions selected by `src` for repo `root`. `skills` are the repo's skill names
-/// (for the fallback run scan).
-pub fn gather(root: &Path, src: &Sources, skills: &[String]) -> (Vec<Session>, Gathered) {
+/// Read the sessions selected by `src` for repo `root`.
+pub fn gather(root: &Path, src: &Sources) -> (Vec<Session>, Gathered) {
     let mut out: Vec<Session> = Vec::new();
     let mut g = Gathered::default();
     let mut seen = std::collections::HashSet::new();
     let cpt = src.chars_per_token;
+    let own_dirs = user_dirs(&src.projects, root);
 
     if src.user {
         let files: Vec<PathBuf> = match &src.sessions_glob {
@@ -117,11 +105,11 @@ pub fn gather(root: &Path, src: &Sources, skills: &[String]) -> (Vec<Session>, G
                 v.sort();
                 v
             }
-            None => user_dirs(&src.projects, root)
-                .into_iter()
+            None => own_dirs
+                .iter()
                 .flat_map(|d| {
                     g.user_from.push(d.display().to_string());
-                    jsonl_in(&d)
+                    jsonl_in(d)
                 })
                 .collect(),
         };
@@ -149,25 +137,32 @@ pub fn gather(root: &Path, src: &Sources, skills: &[String]) -> (Vec<Session>, G
         }
         if from_ledger > 0 {
             g.runs_from = Some("ledger".into());
-        } else if !skills.is_empty() {
+        } else {
+            // Fallback: sessions in other project dirs whose cwd is inside the repo (a run
+            // in a subdirectory, say). A session's dir is its encoded cwd, so only dirs whose
+            // name starts with the repo's encoded path can hold one.
             g.runs_from = Some("fallback-scan".into());
-            let dirs = std::fs::read_dir(&src.projects)
+            let real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let enc = encode_dir(&real.to_string_lossy());
+            let forms = workdir_forms(root);
+            let mut dirs: Vec<PathBuf> = std::fs::read_dir(&src.projects)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains("aptitude-"))
-                .map(|e| e.path());
-            let mut dirs: Vec<PathBuf> = dirs.collect();
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&enc))
+                .map(|e| e.path())
+                .filter(|d| !own_dirs.contains(d))
+                .collect();
             dirs.sort();
             for d in dirs {
                 for f in jsonl_in(&d) {
-                    if !recent(&f, src.since) || !seen.insert(f.clone()) {
+                    if !recent(&f, src.since) || seen.contains(&f) {
                         continue;
                     }
-                    if let Ok(s) = parse_file(&f, Origin::Run, cpt) {
-                        if shows_repo_skill(&s, skills) {
-                            out.push(s);
-                        }
+                    let Ok(s) = parse_file(&f, Origin::Run, cpt) else { continue };
+                    if cwd_under(&s, &forms) {
+                        seen.insert(f);
+                        out.push(s);
                     }
                 }
             }

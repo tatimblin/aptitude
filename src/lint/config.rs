@@ -25,6 +25,8 @@ pub struct LintConfig {
     pub steering: SteeringConfig,
     /// Settings for `aptitude trigger`.
     pub trigger: TriggerConfig,
+    /// `false` turns off the run ledger (`.aptitude/runs.jsonl`). Default: on.
+    pub ledger: Option<bool>,
 }
 
 impl Default for LintConfig {
@@ -35,6 +37,7 @@ impl Default for LintConfig {
             prune: PruneConfig::default(),
             steering: SteeringConfig::default(),
             trigger: TriggerConfig::default(),
+            ledger: None,
         }
     }
 }

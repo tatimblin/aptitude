@@ -89,7 +89,7 @@ pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags
     if !diags.iter().any(|d| d.rule == NAME) {
         return;
     }
-    let Ok(projects) = crate::trigger::mine::default_projects_dir() else { return };
+    let Ok(projects) = crate::profile::session::default_projects_dir() else { return };
     let Ok(skills) = crate::steering::discover::skills(root) else { return };
     let src = crate::profile::collect::Sources {
         projects,
@@ -99,10 +99,9 @@ pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags
         since: None,
         chars_per_token: 4.0,
     };
-    let names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
-    let (sessions, gathered) = crate::profile::collect::gather(root, &src, &names);
+    let (sessions, gathered) = crate::profile::collect::gather(root, &src);
     let ledger = crate::ledger::read(root);
-    let ctx = crate::profile::measure::Context { root, model, skills: &skills, ledger: &ledger, sections: false };
+    let ctx = crate::profile::measure::Context { root, model, skills: &skills, ledger: &ledger };
     let profile = crate::profile::measure::measure(&ctx, &sessions, gathered);
     for d in diags.iter_mut().filter(|d| d.rule == NAME) {
         let path = d.path.to_string_lossy().to_string();

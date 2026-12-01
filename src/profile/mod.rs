@@ -8,6 +8,7 @@
 //! Data: the user's own sessions for the repo and aptitude's runs (ledger, or a fallback scan
 //! of sessions whose cwd is inside the repo). See [`collect`].
 
+pub mod attrib;
 pub mod collect;
 pub mod measure;
 pub mod pprof;

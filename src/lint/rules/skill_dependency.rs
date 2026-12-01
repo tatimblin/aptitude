@@ -1,16 +1,18 @@
 //! `skill-dependency`: a skill that uses another skill (runs its script, points into its
-//! directory, invokes or names it), and tests that install the one without the other.
+//! directory, invokes it), and tests that install the one without the other.
+//! `skill-mention`: a skill that only names another skill.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::script_src;
-use super::{read, FACTS};
+use super::{read, FACTS, NO_PRESET};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::steering::refs::inline_spans;
 use crate::steering::{Qualifier, RefKind, SourceKind};
 
 const NAME: &str = "skill-dependency";
+const MENTION: &str = "skill-mention";
 
 /// Reports, once per pair of skills (A uses B), where A's `.md` files or scripts:
 ///
@@ -18,12 +20,39 @@ const NAME: &str = "skill-dependency";
 ///   file of that name: A *calls* B;
 /// - point into B's directory (`../local-routine/`, `skills/local-routine/`): A calls B;
 /// - invoke `/local-routine`: A calls B;
-/// - name B in a code span (`` `local-routine` ``): A *mentions* B.
+/// - name B in a code span (`` `local-routine` ``): A *mentions* B. A pair with only
+///   mentions is left to [`SkillMention`].
 ///
 /// With test coverage, every test that installs A (its `context:` covers A's SKILL.md) but
 /// not B is reported when A calls B, at `warning` or the rule's severity if higher: the test
 /// runs A without a skill A needs. Changelogs and comments in code are not read.
 pub struct SkillDependency;
+
+/// `skill-mention`: a skill whose `.md` files name another skill in a code span
+/// (`` `local-routine` ``) but never call it. A fact, off by default (no preset): naming a
+/// sibling is usually a hand-off, not a dependency.
+pub struct SkillMention;
+
+impl Rule for SkillMention {
+    fn name(&self) -> &'static str {
+        MENTION
+    }
+    fn layer(&self) -> Layer {
+        Layer::Fact
+    }
+    fn default_severity(&self) -> Severity {
+        Severity::Info
+    }
+    fn presets(&self) -> &'static [&'static str] {
+        NO_PRESET
+    }
+    fn description(&self) -> &'static str {
+        "A skill that names another skill without calling it"
+    }
+    fn check(&self, ctx: &Ctx) -> Vec<Diagnostic> {
+        check(ctx, true)
+    }
+}
 
 impl Rule for SkillDependency {
     fn name(&self) -> &'static str {
@@ -43,6 +72,14 @@ impl Rule for SkillDependency {
     }
 
     fn check(&self, ctx: &Ctx) -> Vec<Diagnostic> {
+        check(ctx, false)
+    }
+}
+
+/// Both rules: `mentions` = report the mention-only pairs (`skill-mention`), else the pairs
+/// with a call (`skill-dependency`).
+fn check(ctx: &Ctx, mentions: bool) -> Vec<Diagnostic> {
+    {
         let model = ctx.model;
         let skills = script_src::skills(model);
         if skills.len() < 2 {
@@ -113,9 +150,12 @@ impl Rule for SkillDependency {
                 list.sort_by(|x, y| (!x.calls, &x.file, x.line).cmp(&(!y.calls, &y.file, y.line)));
                 list.dedup_by(|x, y| x.file == y.file && x.line == y.line && x.what == y.what);
                 let first = &list[0];
+                if first.calls == mentions {
+                    continue;
+                }
                 let verb = if first.calls { "uses" } else { "mentions" };
                 let mut d = ctx.diag(
-                    NAME,
+                    if mentions { MENTION } else { NAME },
                     Layer::Fact,
                     &first.file,
                     first.line,
@@ -261,10 +301,14 @@ mod tests {
         let d = run(&SkillDependency, &m, "");
         assert_eq!(d[0].message, "uses skill `local-routine`: invokes `/local-routine`", "{d:?}");
         let (_d, m) = repo("This needs the `local-routine` skill.\n");
-        let d = run(&SkillDependency, &m, "");
+        assert!(run(&SkillDependency, &m, "").is_empty(), "a mention is not a dependency");
+        let d = run(&SkillMention, &m, "");
         assert_eq!(d[0].message, "mentions skill `local-routine`: names `local-routine`");
+        assert_eq!(d[0].rule, "skill-mention");
         let c = cov(&[("t.aptitude.yaml", &["ea-chef"])]);
-        assert_eq!(run_cov(&SkillDependency, &m, "", Some(&c)).len(), 1, "a mention is not a call");
+        assert!(run_cov(&SkillDependency, &m, "", Some(&c)).is_empty(), "a mention is not a call");
+        let (_d, m) = repo("Hand off with `/local-routine`.\n");
+        assert!(run(&SkillMention, &m, "").is_empty(), "a call is not reported as a mention");
     }
 
     #[test]

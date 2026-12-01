@@ -41,6 +41,12 @@ pub struct LintArgs {
     /// Hook mode: read a PostToolUse hook JSON payload on stdin and lint the written file
     #[arg(long)]
     pub hook: bool,
+
+    /// Compare with the steering at this commit: enables the diff rules (section-removed,
+    /// moved-to-reference, steps-reordered, modality-weakened, literal-vanished, ...). The base
+    /// is extracted to a temp directory; the working tree is not touched
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
 }
 
 /// Run `aptitude lint`; returns the exit code.
@@ -52,13 +58,56 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
     let cwd = std::env::current_dir()?;
     let root = lint_root(&args.paths, &cwd);
     let (cfg, cfg_path) = LintConfig::discover(&root)?;
-    let model = crate::steering::build(&root, &super::steering_config(&root, &cfg.steering))?;
+    let scfg = super::steering_config(&root, &cfg.steering);
+    let model = crate::steering::build(&root, &scfg)?;
     let coverage = compute_coverage(&root, &model);
-    let mut result = engine::lint(&model, &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
+    let base = match &args.base {
+        Some(rev) => Some(crate::lint::diff::build_base(&root, rev, &scfg)?),
+        None => None,
+    };
+    let mut result =
+        engine::lint_against(&model, base.as_ref().map(|(_, m)| m), &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
     result.retain_paths(&relative_paths(&args.paths, &cwd, &root));
+    add_open_rates(&root, &model, &mut result.diagnostics);
 
     print!("{}", render(&result, effective_format(args))?);
     Ok(output::exit_code(&result, args.max_warnings))
+}
+
+/// To `moved-to-reference` findings, add how often the reference file was opened per
+/// invocation of its skill, measured from session logs and the run ledger as `aptitude
+/// profile` does. Sessions are read only when there is such a finding; with none for the
+/// skill, nothing is added.
+pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags: &mut [crate::lint::Diagnostic]) {
+    use crate::lint::rules::moved_to_reference::NAME;
+    if !diags.iter().any(|d| d.rule == NAME) {
+        return;
+    }
+    let Ok(projects) = crate::trigger::mine::default_projects_dir() else { return };
+    let Ok(skills) = crate::steering::discover::skills(root) else { return };
+    let src = crate::profile::collect::Sources {
+        projects,
+        user: true,
+        runs: true,
+        sessions_glob: None,
+        since: None,
+        chars_per_token: 4.0,
+    };
+    let names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
+    let (sessions, gathered) = crate::profile::collect::gather(root, &src, &names);
+    let ledger = crate::ledger::read(root);
+    let ctx = crate::profile::measure::Context { root, model, skills: &skills, ledger: &ledger, sections: false };
+    let profile = crate::profile::measure::measure(&ctx, &sessions, gathered);
+    for d in diags.iter_mut().filter(|d| d.rule == NAME) {
+        let path = d.path.to_string_lossy().to_string();
+        let Some(sf) = profile.skill_files.iter().find(|s| s.files.iter().any(|f| f.path == path)) else { continue };
+        if sf.invocations == 0 {
+            continue;
+        }
+        let opened = sf.files.iter().find(|f| f.path == path).map(|f| f.opened).unwrap_or(0);
+        d.message.push_str(&format!("; it was opened in {opened}/{} invocations of {}", sf.invocations, sf.skill));
+        d.evidence.push(format!("measured from {} sessions (aptitude profile)", profile.sessions.total));
+    }
 }
 
 /// `--json` wins over `--format`.

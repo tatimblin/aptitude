@@ -14,15 +14,22 @@ mod duplicate;
 mod env_undocumented;
 mod filler;
 mod flag_drift;
+mod literal_vanished;
+mod modality_weakened;
+pub(crate) mod moved_to_reference;
 mod misplaced;
 mod orphan_file;
 mod overlong;
+mod pii;
 mod prose_deny;
+mod section_removed;
 pub(crate) mod script_src;
 mod skill_dependency;
 mod skill_frontmatter;
 mod skill_repo_path;
 mod stale_ref;
+mod steps_reordered;
+mod value_mismatch;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -33,14 +40,21 @@ pub use duplicate::Duplicate;
 pub use env_undocumented::EnvUndocumented;
 pub use filler::Filler;
 pub use flag_drift::FlagDrift;
+pub use literal_vanished::LiteralVanished;
+pub use modality_weakened::ModalityWeakened;
+pub use moved_to_reference::MovedToReference;
 pub use misplaced::Misplaced;
 pub use orphan_file::OrphanFile;
 pub use overlong::Overlong;
+pub use pii::Pii;
 pub use prose_deny::ProseDeny;
-pub use skill_dependency::SkillDependency;
+pub use section_removed::SectionRemoved;
+pub use skill_dependency::{SkillDependency, SkillMention};
 pub use skill_frontmatter::SkillFrontmatter;
 pub use skill_repo_path::SkillRepoPath;
 pub use stale_ref::StaleRef;
+pub use steps_reordered::{RuleBuried, StepsReordered};
+pub use value_mismatch::ValueMismatch;
 
 /// Preset enabling the fact and threshold rules (on by default).
 pub const FACTS: &[&str] = &["aptitude:facts"];
@@ -59,6 +73,7 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(FlagDrift),
         Box::new(EnvUndocumented),
         Box::new(SkillDependency),
+        Box::new(SkillMention),
         Box::new(CoverageRule),
         Box::new(Duplicate),
         Box::new(Budget),
@@ -66,6 +81,15 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(ProseDeny),
         Box::new(Overlong),
         Box::new(Filler),
+        Box::new(ValueMismatch),
+        Box::new(Pii),
+        // Diff rules: report only with a base (`lint --base`, `check --changed`).
+        Box::new(SectionRemoved),
+        Box::new(MovedToReference),
+        Box::new(StepsReordered),
+        Box::new(ModalityWeakened),
+        Box::new(LiteralVanished),
+        Box::new(RuleBuried),
     ]
 }
 
@@ -144,6 +168,11 @@ pub(crate) fn load_groups(model: &SteeringModel) -> Vec<Vec<&Item>> {
 /// Read a repo-relative file from disk; `None` if unreadable.
 pub(crate) fn read(ctx: &Ctx, path: &Path) -> Option<String> {
     std::fs::read_to_string(ctx.root.join(path)).ok()
+}
+
+/// True if `path` has a `.md` extension.
+pub(crate) fn is_md_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 /// True if `source` is a markdown file.
@@ -232,7 +261,7 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 14);
+        assert_eq!(rules.len(), 23);
         assert!(!names.contains("conflict"), "removed: 0% precision on real repos");
         for r in &rules {
             assert!(!r.description().is_empty());
@@ -243,6 +272,8 @@ mod tests {
                     "{}",
                     r.name()
                 ),
+                // Facts and measurements: on by default, except the opt-in ones named here.
+                _ if ["skill-mention", "rule-buried"].contains(&r.name()) => assert_eq!(r.presets(), NO_PRESET),
                 _ => assert_eq!(r.presets(), FACTS, "{}", r.name()),
             }
         }

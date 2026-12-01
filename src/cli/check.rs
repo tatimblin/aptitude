@@ -32,6 +32,23 @@ pub struct CheckArgs {
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
+
+    /// With --changed: also run each selected test on the base steering and the changed
+    /// steering (--runs each, ledger runs reused) and print how the tool calls differ
+    #[arg(long, requires = "changed")]
+    pub behavior_diff: bool,
+
+    /// Runs per side for --behavior-diff
+    #[arg(long, default_value_t = 2, value_name = "N")]
+    pub runs: usize,
+
+    /// Only these selected tests (repeatable); skips trigger prompts
+    #[arg(long, value_name = "PATH")]
+    pub test: Vec<PathBuf>,
+
+    /// Model for the test runs
+    #[arg(long)]
+    pub model: Option<String>,
 }
 
 /// `trigger.min_should` / `trigger.max_should_not` from `.aptitude.yaml`, as rates in
@@ -329,6 +346,10 @@ pub struct CheckReport {
     /// Warnings from coverage (tests that could not be loaded).
     pub warnings: Vec<String>,
     pub exit_code: i32,
+    /// `--behavior-diff`: per test, how the tool calls on the base and changed steering differ.
+    #[cfg(feature = "yaml")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behavior: Vec<super::behavior_diff::TestDiff>,
     /// Trigger prompts ran with every other skill installed (`check.trigger_siblings`).
     #[serde(default)]
     pub trigger_with_siblings: bool,
@@ -405,6 +426,8 @@ pub fn execute(
         discrimination: Vec::new(),
         #[cfg(feature = "yaml")]
         stats_config: Default::default(),
+        #[cfg(feature = "yaml")]
+        behavior: Vec::new(),
     };
     for t in sel.tests {
         let mut row =
@@ -598,9 +621,9 @@ pub fn check_at(
     let (cfg, cfg_path) = LintConfig::discover(&root)?;
     let thresholds = TriggerThresholds::load(cfg_path.as_deref())?;
     let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
-    let model = crate::steering::build(&root, &super::steering_config(&root, &cfg.steering))?;
-    let (coverage, warnings) = crate::experiment::coverage::build(&root, &config, &model)?;
-    let lint = engine::lint(&model, &cfg, cfg_path.as_deref(), Some(&coverage), &[])?;
+    let scfg = super::steering_config(&root, &cfg.steering);
+    let model = crate::steering::build(&root, &scfg)?;
+    let (coverage, mut warnings) = crate::experiment::coverage::build(&root, &config, &model)?;
 
     let (base, changed) = match &args.changed {
         Some(b) => {
@@ -610,16 +633,61 @@ pub fn check_at(
         }
         None => (None, None),
     };
+    // With a base, the diff rules compare the steering there with the steering now.
+    let base_model = match &base {
+        Some(b) => match crate::lint::diff::build_base(&root, &b.sha, &scfg) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                warnings.push(format!("diff rules off: could not build the steering at {}: {e:#}", b.sha));
+                None
+            }
+        },
+        None => None,
+    };
+    let mut lint =
+        engine::lint_against(&model, base_model.as_ref().map(|(_, m)| m), &cfg, cfg_path.as_deref(), Some(&coverage), &[])?;
+    super::lint::add_open_rates(&root, &model, &mut lint.diagnostics);
     let loc = crate::trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
     let skills = skill_candidates(&root, &model, &loc)?;
-    let selection = select(&model, &coverage, changed.as_deref(), &skills);
+    let mut selection = select(&model, &coverage, changed.as_deref(), &skills);
+    if !args.test.is_empty() {
+        let wanted: Vec<PathBuf> = args.test.iter().map(|t| rel_to_root(&root, t)).collect();
+        selection.tests.retain(|t| wanted.contains(&t.test));
+        selection.skills.clear();
+        selection.skills_without_prompts.clear();
+    }
     let tests: Vec<PathBuf> = selection.tests.iter().map(|t| t.test.clone()).collect();
     let input = CheckInput { lint, base, selection, thresholds, warnings };
     let mut report = execute(&root, input, args.no_run, runner, progress);
     report.stats_config = crate::stats::StatsConfig::load(cfg_path.as_deref())?;
+    if args.behavior_diff && !args.no_run {
+        match &base_model {
+            Some((tree, _)) => {
+                let s = super::behavior_diff::Settings {
+                    root: &root,
+                    config: &config,
+                    model: args.model.as_deref(),
+                    runs: args.runs.max(1),
+                    base_root: &tree.root,
+                };
+                for t in &tests {
+                    report.behavior.push(super::behavior_diff::run_test(&s, t, None, progress));
+                }
+            }
+            None => report.warnings.push("--behavior-diff: no base steering to run against".into()),
+        }
+    }
     report.discrimination =
         crate::stats::compute(&root, &crate::ledger::read(&root), Some(&tests), &report.stats_config);
     Ok(report)
+}
+
+/// `p` (cwd-relative or absolute) relative to `root`.
+#[cfg(feature = "yaml")]
+fn rel_to_root(root: &Path, p: &Path) -> PathBuf {
+    let abs = std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf());
+    let abs = abs.canonicalize().unwrap_or(abs);
+    abs.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Runs tests through `execute_test_with_options` and triggers through `trigger::execute`.
@@ -635,6 +703,8 @@ pub struct LiveCheckRunner {
     pub siblings: Vec<crate::trigger::TriggerSkill>,
     /// Where runs are recorded.
     pub ledger: Option<crate::evidence::LedgerTarget>,
+    /// Model for test runs (`--model`).
+    pub model: Option<String>,
 }
 
 #[cfg(feature = "yaml")]
@@ -645,6 +715,7 @@ impl CheckRunner for LiveCheckRunner {
         let mut opts = crate::execute::RunOptions::new();
         opts.config = self.config.clone();
         opts.ledger = self.ledger.clone();
+        opts.cli.model = self.model.clone();
         crate::execute::execute_test_with_options(&t, &o, &path, &opts)
     }
 
@@ -691,7 +762,7 @@ pub fn run(args: &CheckArgs) -> anyhow::Result<i32> {
         Vec::new()
     };
     let ledger = Some(crate::evidence::LedgerTarget { root: root.clone(), source: "check".into() });
-    let runner = LiveCheckRunner { config, trigger: cfg.trigger.clone(), prompts, siblings, ledger };
+    let runner = LiveCheckRunner { config, trigger: cfg.trigger.clone(), prompts, siblings, ledger, model: args.model.clone() };
     let report = check_at(&root, args, &runner, &|l| eprintln!("  {l}"))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -702,6 +773,7 @@ pub fn run(args: &CheckArgs) -> anyhow::Result<i32> {
             println!();
         }
         print!("{}", render_text(&report));
+        print!("{}", super::behavior_diff::render(&report.behavior));
     }
     Ok(report.exit_code)
 }
@@ -1060,7 +1132,7 @@ mod tests {
         let d = git_repo();
         let r = d.path().canonicalize().unwrap();
         write(&r.join("db/CLAUDE.md"), "# DB\n\n- Use migrations. Always.\n");
-        let args = CheckArgs { changed: Some(String::new()), no_run: true, json: false };
+        let args = CheckArgs { changed: Some(String::new()), no_run: true, json: false, ..Default::default() };
         let rep = check_at(&r, &args, &Never, &|_| {}).unwrap();
         assert_eq!(rep.base.as_ref().unwrap().name, "main");
         assert_eq!(rep.changed_sources, [PathBuf::from("db/CLAUDE.md")]);
@@ -1071,8 +1143,19 @@ mod tests {
         assert!(text.contains("changed since main (") && text.contains("): db/CLAUDE.md"), "{text}");
         assert!(text.contains("run   tests/db/test.aptitude.yaml  (changed: db/CLAUDE.md)"), "{text}");
 
+        // The diff rules compare with the base: an item that lost its "never" is reported.
+        write(&r.join("CLAUDE.md"), "# Root\n\n- Use pnpm, never npm, for every install.\n");
+        sh(&r, &["commit", "-qam", "strict"]);
+        sh(&r, &["checkout", "-q", "-b", "soft"]);
+        write(&r.join("CLAUDE.md"), "# Root\n\n- Use pnpm, avoid npm where possible, for every install.\n");
+        let args = CheckArgs { changed: Some("feature".into()), no_run: true, json: false, ..Default::default() };
+        let rep = check_at(&r, &args, &Never, &|_| {}).unwrap();
+        let rules: Vec<&str> = rep.diagnostics.iter().map(|d| d.rule.as_str()).collect();
+        assert!(rules.contains(&"modality-weakened"), "{rules:?}");
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+
         // Without --changed: every covered test.
-        let args = CheckArgs { changed: None, no_run: true, json: true };
+        let args = CheckArgs { changed: None, no_run: true, json: true, ..Default::default() };
         let rep = check_at(&r, &args, &Never, &|_| {}).unwrap();
         assert!(rep.base.is_none());
         assert_eq!(rep.tests.len(), 2);

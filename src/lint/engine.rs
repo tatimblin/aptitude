@@ -84,8 +84,21 @@ pub fn lint(
     coverage: Option<&Coverage>,
     only_rules: &[String],
 ) -> anyhow::Result<LintResult> {
+    lint_against(model, None, cfg, cfg_path, coverage, only_rules)
+}
+
+/// [`lint`] with the steering model at a base commit, so diff rules (`section-removed`,
+/// `steps-reordered`, ...) compare it with `model`. See [`super::diff`].
+pub fn lint_against(
+    model: &SteeringModel,
+    base: Option<&SteeringModel>,
+    cfg: &LintConfig,
+    cfg_path: Option<&Path>,
+    coverage: Option<&Coverage>,
+    only_rules: &[String],
+) -> anyhow::Result<LintResult> {
     let builtins = super::rules::builtin().into_iter().map(Arc::from).collect();
-    lint_with_rules(model, cfg, cfg_path, coverage, only_rules, builtins)
+    run(model, base, cfg, cfg_path, coverage, only_rules, builtins, false)
 }
 
 /// [`lint`] without script rules: for `lint --hook`, which must be fast and free of side
@@ -97,7 +110,7 @@ pub fn lint_without_scripts(
     cfg_path: Option<&Path>,
 ) -> anyhow::Result<LintResult> {
     let builtins = super::rules::builtin().into_iter().map(Arc::from).collect();
-    run(model, cfg, cfg_path, None, &[], builtins, true)
+    run(model, None, cfg, cfg_path, None, &[], builtins, true)
 }
 
 /// [`lint`] with an explicit set of built-in rules (for tests and embedding).
@@ -109,11 +122,13 @@ pub fn lint_with_rules(
     only_rules: &[String],
     builtins: Vec<Arc<dyn Rule>>,
 ) -> anyhow::Result<LintResult> {
-    run(model, cfg, cfg_path, coverage, only_rules, builtins, false)
+    run(model, None, cfg, cfg_path, coverage, only_rules, builtins, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     model: &SteeringModel,
+    base: Option<&SteeringModel>,
     cfg: &LintConfig,
     cfg_path: Option<&Path>,
     coverage: Option<&Coverage>,
@@ -149,7 +164,7 @@ fn run(
     }
 
     for r in &resolved {
-        let ctx = Ctx { model, rule: &r.config, root: &model.root, coverage };
+        let ctx = Ctx { model, rule: &r.config, root: &model.root, coverage, base };
         match catch_unwind(AssertUnwindSafe(|| r.rule.check(&ctx))) {
             Ok(ds) => diags.extend(ds),
             Err(panic) => {
@@ -765,7 +780,7 @@ pub(crate) mod tests {
         assert!(res.diagnostics[0].origin.starts_with("script:echo"));
 
         // Hook mode: script rules never run.
-        let res = run(&model(dir.path()), &c, None, None, &[], builtins(), true).unwrap();
+        let res = run(&model(dir.path()), None, &c, None, None, &[], builtins(), true).unwrap();
         assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
         assert!(res.rules_run.iter().all(|(n, _, _)| n != "my-script"));
     }

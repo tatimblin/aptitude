@@ -123,6 +123,10 @@ pub struct Ctx<'a> {
     pub root: &'a Path,
     /// Test coverage of steering sources, when computed.
     pub coverage: Option<&'a Coverage>,
+    /// The steering model at a base commit (`lint --base`, `check --changed`), for diff
+    /// rules; its `root` is the extracted base tree. `None` = no base: diff rules report
+    /// nothing.
+    pub base: Option<&'a SteeringModel>,
 }
 
 impl Ctx<'_> {

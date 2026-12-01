@@ -239,7 +239,7 @@ mod tests {
             params: serde_yaml::from_str(params).unwrap(),
             origin: "x".into(),
         };
-        rule.check(&Ctx { model: &model, rule: &rc, root: dir, coverage: None })
+        rule.check(&Ctx { model: &model, rule: &rc, root: dir, coverage: None, base: None })
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! returning the process exit code (0 = success). `main.rs` only parses and dispatches;
 //! all behavior lives here.
 
+#[cfg(feature = "yaml")]
+pub mod behavior_diff;
 pub mod check;
 pub mod hook;
 pub mod lint;

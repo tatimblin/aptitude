@@ -177,7 +177,10 @@ Built-in rules use the same public API.
 | `stale-ref` | static | facts | A path, script or command that no longer exists. Paths in a layout map (nested bullets that lead with a directory span, or a drawn/indented tree) are joined to their parent first; a path git saw renamed gets "renamed to" and a replace fix |
 | `flag-drift` | static | facts | A skill's markdown runs `scripts/X` with a `--flag` X does not declare (argparse/click literals, `parseArgs` keys, shell `case` arms; comments and docstrings don't count) |
 | `env-undocumented` | static | facts | An environment variable a skill's scripts read that none of its `.md` files mention: `warning` when read without a fallback, `info` with one; `allow:` replaces the default list (PATH, HOME, ..., CLAUDE_*) |
-| `skill-dependency` | static | facts | At `info`: a skill that runs another skill's script, points into its folder, invokes or names it. With coverage, a `warning` for each test that installs the skill but not the one it calls |
+| `skill-dependency` | static | facts | At `info`: a skill that runs another skill's script, points into its folder or invokes it. With coverage, a `warning` for each test that installs the skill but not the one it calls |
+| `skill-mention` | static | none (by name) | A skill that only names another skill in a code span, never calling it |
+| `value-mismatch` | static (threshold) | facts | Two items that load together (a skill's `.md` files; the always-loaded set) giving different values (weekday, duration, short quoted literal; bare numbers with `kinds: [number]`) for the same setting: same setting noun and ≥ `min_shared` (2) setting words. Link text, anchors, ratios, times, dates, versions and years are not values. With a base, only pairs touching a new or changed item |
+| `pii` | static (opinion) | none (by name) | Email addresses and phone numbers in steering; `allow_domains` (default the reserved example/test domains), `allow_addresses` (e.g. `noreply@*`), `allow_phones`; NANP 555 numbers are fictional and skipped |
 | `skill-repo-path` | static | facts | A skill file naming a path by its repo location (`skills/x/references/a.md`, or another skill's folder), which won't exist once the skill is installed; fix rewrites own-skill paths to skill-relative |
 | `duplicate` | static | facts | The same rule in two places |
 | `budget` | cost | facts | Only with a `budget:` configured: a source or total over **your** limit, at `info` (raise with `rules: budget: warning`); worded as your threshold, not a defect. Silent with no limits: cost is shown by `aptitude model` |
@@ -185,8 +188,22 @@ Built-in rules use the same public API.
 | `overlong` | static | suggested | Skills over 500 lines, descriptions over the listing limit |
 | `misplaced` | static | none (by name) | An always-loaded item whose refs all sit in one folder. Out of `suggested`: no real finding on 20 repos |
 | `prose-deny` | static | none (by name) | A "never X" that a permission rule could enforce. Out of `suggested`: no real finding on 20 repos |
+| `section-removed` | diff | facts | A SKILL.md heading (and its items) removed while the description is unchanged and names words the body no longer has |
+| `moved-to-reference` | diff | facts | Lines removed from SKILL.md and added to an on-demand file of the skill, noting a moved command; `lint`/`check` add the file's measured open rate from session data ("opened in 2/9 invocations") |
+| `steps-reordered` | diff | facts | Sibling headings or numbered list items whose relative order changed (matched across renumbering) |
+| `modality-weakened` | diff | facts | A matched item that lost `strong` terms (never, must, always, don't) and gained `weak` ones (try not to, avoid, where possible, prefer, should, unless); both lists are params |
+| `literal-vanished` | diff | facts (`warning`) | An identifier-shaped code span in a skill's `.md` that was a quoted literal in one of its scripts at the base (a script that still exists) and is in none now |
+| `rule-buried` | diff (measurement) | none (by name) | A heading that moved deeper by ≥ `min_shift` (0.30) of its file: "`Ground rules` moved from 9% to 59%" |
 | `skill-trigger` | experiment | | Trigger rate on should and shouldn't prompts (kept with the tests, `tests/<skill>/triggers.yaml`); prompts that disagree are rerun `trigger.confirm_runs` times and called a confirmed miss only on a majority |
 | `prune` | experiment | | Items whose removal changed no test result |
+
+**Diff rules** need a base: `aptitude lint --base <ref>` and `aptitude check --changed[=<ref>]`
+extract the base commit with `git archive` into a temp directory (the working tree is never
+touched), build its model with the same config, and match items by id, then by section path
+(step numbers stripped) plus similar text, then by similar text. Without a base they report
+nothing. On the mutation simulation (12 realistic degradations of a skills repo) lint catches
+11 of 12 with them (pii, rule-buried opted in); on 35 real commits of the same repo the
+on-by-default diff rules report 5 findings, all real moves and reorders.
 
 ### 6.2 Facts, thresholds and opinions
 
@@ -257,9 +274,9 @@ Unset by default.
 
 | Command | Does |
 |---|---|
-| `aptitude lint [paths]` | Static and cost rules; fast, no agent runs |
+| `aptitude lint [paths]` | Static and cost rules; fast, no agent runs. `--base <ref>` adds the diff rules against that commit |
 | `aptitude prune` | Experiment rules; proposes edits, applies on confirm. `--all-tests` / `--test <path>` override overlap-based selection. `--dry-run` prints coverage, selection, per-assertion sensitivity from the ledger, assertion overlap and planned runs; `--suggest-test` prints a test skeleton for the item (no LLM) |
-| `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not`. Trigger prompts run with sibling skills installed (`check.trigger_siblings`, default on). Prints run evidence per test and the assertion discrimination table from the run ledger |
+| `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not`. Trigger prompts run with sibling skills installed (`check.trigger_siblings`, default on). Prints run evidence per test and the assertion discrimination table from the run ledger. With `--changed`, lint includes the diff rules against the base. `--behavior-diff` runs each selected test `--runs` times (default 2, ledger runs reused) on the base steering and on the changed steering and prints a compact diff of the tool calls: calls that appear or disappear, pairs of steps whose first occurrences swap, denial changes. `--test` narrows the selection (no trigger prompts), `--model` sets the model |
 | `aptitude model` | Prints the steering model: a summary (always-loaded files, one line per skill, other sources, always-loaded total); `--files` lists every file; `--json` the full model |
 | `aptitude hook install` | Lint on steering writes |
 | `aptitude run` | Test runner; records every run in the ledger; `--stats` prints assertion discrimination |

@@ -484,6 +484,7 @@ fn run_options<'a>(ctx: &RunContext, test_path: &Path) -> RunOptions<'a> {
         on_event: None,
         extra_transforms: Vec::new(),
         ledger: Some(aptitude::evidence::LedgerTarget { root: project_root_of(test_path), source: "run".into() }),
+        ledger_test_path: None,
     }
 }
 

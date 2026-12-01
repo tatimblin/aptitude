@@ -409,7 +409,7 @@ mod tests {
         let d = compile(None, &v, "rules.yaml".into()).unwrap();
         let m = model();
         let rc = RuleConfig { severity: d.rule.default_severity(), params: Value::Null, origin: "o.yaml".into() };
-        d.rule.check(&Ctx { model: &m, rule: &rc, root: Path::new("/nonexistent"), coverage: None })
+        d.rule.check(&Ctx { model: &m, rule: &rc, root: Path::new("/nonexistent"), coverage: None, base: None })
     }
 
     #[test]

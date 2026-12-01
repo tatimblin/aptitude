@@ -92,12 +92,22 @@ pub fn path(root: &Path) -> PathBuf {
     root.join(".aptitude").join(FILE)
 }
 
+/// Create `<root>/.aptitude/` if it does not exist. When aptitude creates it, it also writes
+/// `.aptitude/.gitignore` containing `*`, so the ledger is never committed. An existing
+/// directory (e.g. one holding committed `rules/`) is left as it is.
+pub fn ensure_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let dir = root.join(".aptitude");
+    if !dir.is_dir() {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(".gitignore"), "*\n")?;
+    }
+    Ok(dir)
+}
+
 /// Append one record. Creates the directory and file as needed.
 pub fn append(root: &Path, record: &RunRecord) -> anyhow::Result<()> {
+    ensure_dir(root)?;
     let p = path(root);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
@@ -152,6 +162,17 @@ mod tests {
         let all = read(d.path());
         assert_eq!(all.len(), 2);
         assert_eq!(all[1].arm, Arm::Variant { item_id: "i".into() });
+    }
+
+    #[test]
+    fn created_dir_is_gitignored_existing_one_is_not_touched() {
+        let d = tempfile::tempdir().unwrap();
+        append(d.path(), &rec(Arm::AsIs, true)).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join(".aptitude/.gitignore")).unwrap(), "*\n");
+        let e = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(e.path().join(".aptitude/rules")).unwrap();
+        append(e.path(), &rec(Arm::AsIs, true)).unwrap();
+        assert!(!e.path().join(".aptitude/.gitignore").exists());
     }
 
     #[test]

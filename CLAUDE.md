@@ -54,6 +54,12 @@ cargo run -- log "<prompt>" [-w <workdir>] [--agent <name>] [--model <model>]
 # Measured steering usage from session logs (loads, skills, skill files; see docs/profile.md)
 cargo run -- profile [path] [--runs|--sessions <glob>] [--since 14d] [--sections] [--json] [--pprof out.pb.gz]
 
+# Lint steering; --base <ref> adds the diff rules (section-removed, steps-reordered, ...)
+cargo run -- lint [--base <ref>]
+
+# CI: lint + tests covering changed steering; --behavior-diff diffs tool calls base vs changed
+cargo run -- check --changed[=<ref>] [--behavior-diff --runs 2 --test <t> --model <m>]
+
 # A/B a test: N runs as-is, N runs with --without-context, print pass counts
 scripts/ab.sh <test.yaml> [N]
 

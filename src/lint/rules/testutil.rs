@@ -193,6 +193,35 @@ fn run_full(
         rule: &rc,
         root: &model.root,
         coverage,
+        base: None,
     };
     rule.check(&ctx)
+}
+
+/// Run `rule` with a base model (diff rules).
+pub fn run_base(rule: &dyn Rule, base: &SteeringModel, model: &SteeringModel, params: &str) -> Vec<Diagnostic> {
+    let rc = RuleConfig {
+        severity: rule.default_severity(),
+        params: if params.is_empty() { serde_yaml::Value::Null } else { serde_yaml::from_str(params).unwrap() },
+        origin: "test".into(),
+    };
+    rule.check(&Ctx { model, rule: &rc, root: &model.root, coverage: None, base: Some(base) })
+}
+
+/// Build models of two trees written from `(path, content)` lists: `(base dir, head dir, base, head)`.
+pub fn two_trees(
+    base: &[(&str, &str)],
+    head: &[(&str, &str)],
+) -> (tempfile::TempDir, tempfile::TempDir, SteeringModel, SteeringModel) {
+    let b = tempfile::tempdir().unwrap();
+    let h = tempfile::tempdir().unwrap();
+    for (p, c) in base {
+        write(b.path(), p, c);
+    }
+    for (p, c) in head {
+        write(h.path(), p, c);
+    }
+    let bm = crate::steering::build(b.path(), &Default::default()).unwrap();
+    let hm = crate::steering::build(h.path(), &Default::default()).unwrap();
+    (b, h, bm, hm)
 }

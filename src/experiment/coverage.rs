@@ -19,6 +19,41 @@ use crate::yaml::{ContextEntry, TestOptions};
 /// source is covered when its path equals or is under a covered path.
 ///
 /// Returns the coverage plus one warning per test that could not be loaded.
+/// Exclude globs (repo-relative, `<dir>/**`) for the fixture directories of the repo's
+/// aptitude tests. A fixture is a sample project the agent works in during a test, so its
+/// CLAUDE.md and skills are test data, not this repo's steering.
+pub fn fixture_excludes(root: &Path, config: &Config) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(tests) = crate::discovery::discover_tests(&root, config) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for test_path in tests {
+        let Ok((_, opts)) = crate::yaml::load_test_with_options(&test_path) else {
+            continue;
+        };
+        let Some(fixture) = opts.fixture.as_ref() else {
+            continue;
+        };
+        let dir = test_path.parent().unwrap_or(Path::new("/")).join(fixture);
+        let Ok(dir) = dir.canonicalize() else {
+            continue;
+        };
+        if dir == root {
+            continue; // a test whose fixture is the repo itself: keep the repo's steering
+        }
+        if let Ok(rel) = dir.strip_prefix(&root) {
+            let glob = format!("{}/**", rel.to_string_lossy());
+            if !out.contains(&glob) {
+                out.push(glob);
+            }
+        }
+    }
+    out
+}
+
 pub fn build(root: &Path, config: &Config, model: &SteeringModel) -> Result<(Coverage, Vec<String>)> {
     let root = root
         .canonicalize()
@@ -170,5 +205,23 @@ mod tests {
         assert_eq!(cov.by_source.len(), 5);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("tests/c"), "{warnings:?}");
+    }
+
+    #[test]
+    fn fixture_dirs_become_excludes() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        write(&r.join("skills/x/SKILL.md"), "---\nname: x\ndescription: d\n---\n");
+        write(&r.join("tests/x/fixture/CLAUDE.md"), "fixture steering");
+        write(
+            &r.join("tests/x/t.aptitude.yaml"),
+            "name: T\nprompt: p\nfixture: fixture\ncontext: [{path: .claude/skills/x, from: ../../skills/x}]\nassertions: []\n",
+        );
+        let ex = fixture_excludes(&r, &Config::default());
+        assert_eq!(ex, vec!["tests/x/fixture/**".to_string()]);
+        let cfg = crate::steering::SteeringConfig { exclude: ex, ..Default::default() };
+        let m = crate::steering::build(&r, &cfg).unwrap();
+        assert!(m.sources.iter().all(|s| !s.path.starts_with("tests/x/fixture")));
+        assert!(m.sources.iter().any(|s| s.path == Path::new("skills/x/SKILL.md")));
     }
 }

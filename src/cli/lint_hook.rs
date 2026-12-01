@@ -199,7 +199,8 @@ pub fn new_findings(
     cfg_path: Option<&Path>,
     build: BuildFn,
 ) -> anyhow::Result<Vec<Diagnostic>> {
-    let model = build(root, &cfg.steering)?;
+    let steering = super::steering_config(root, &cfg.steering);
+    let model = build(root, &steering)?;
     if model.source(rel).is_none() {
         return Ok(Vec::new());
     }
@@ -219,7 +220,7 @@ pub fn new_findings(
         Ok(r) => mirror_root.join(r),
         Err(_) => p.to_path_buf(),
     });
-    let head_model = build(&mirror_root, &cfg.steering)?;
+    let head_model = build(&mirror_root, &steering)?;
     let before = file_findings(&head_model, cfg, mirror_cfg.as_deref(), rel)?;
 
     let mut seen: HashMap<(String, String), usize> = HashMap::new();

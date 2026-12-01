@@ -39,7 +39,7 @@ pub fn run(args: &ModelArgs) -> anyhow::Result<i32> {
         None => repo_root(&std::env::current_dir()?),
     };
     let (config, _) = LintConfig::discover(&root)?;
-    let model = steering::build(&root, &config.steering)?;
+    let model = steering::build(&root, &super::steering_config(&root, &config.steering))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&model)?);
     } else if args.files {

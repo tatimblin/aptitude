@@ -52,7 +52,7 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
     let cwd = std::env::current_dir()?;
     let root = lint_root(&args.paths, &cwd);
     let (cfg, cfg_path) = LintConfig::discover(&root)?;
-    let model = crate::steering::build(&root, &cfg.steering)?;
+    let model = crate::steering::build(&root, &super::steering_config(&root, &cfg.steering))?;
     let coverage = compute_coverage(&root, &model);
     let mut result = engine::lint(&model, &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
     result.retain_paths(&relative_paths(&args.paths, &cwd, &root));

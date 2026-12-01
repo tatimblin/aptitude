@@ -11,3 +11,19 @@ pub mod model;
 pub mod prune;
 pub mod trigger;
 
+/// The steering config for `root`, with the repo's test fixture directories excluded:
+/// fixtures are sample projects for tests, not this repo's steering.
+pub(crate) fn steering_config(
+    root: &std::path::Path,
+    cfg: &crate::steering::SteeringConfig,
+) -> crate::steering::SteeringConfig {
+    let mut out = cfg.clone();
+    #[cfg(feature = "yaml")]
+    {
+        let config = crate::config::Config::discover(root).map(|(c, _)| c).unwrap_or_default();
+        out.exclude.extend(crate::experiment::coverage::fixture_excludes(root, &config));
+    }
+    #[cfg(not(feature = "yaml"))]
+    let _ = root;
+    out
+}

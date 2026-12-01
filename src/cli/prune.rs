@@ -44,7 +44,7 @@ pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
     let root = prune_root(&cwd);
     let (cfg, _) = LintConfig::discover(&root)?;
     let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
-    let model = crate::steering::build(&root, &cfg.steering)?;
+    let model = crate::steering::build(&root, &super::steering_config(&root, &cfg.steering))?;
     let item = prune::resolve_target(&model, &root, &cwd, &args.target)?;
 
     let opts = PruneOptions {

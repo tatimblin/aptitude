@@ -71,6 +71,7 @@ pub mod lint;
 pub mod output;
 pub mod parser;
 pub mod paths;
+pub mod profile;
 pub mod prompt;
 pub mod report;
 pub mod review;

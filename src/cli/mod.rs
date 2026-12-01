@@ -1,5 +1,5 @@
 //! Implementations of the steering subcommands (`model`, `lint`, `prune`, `trigger`, `check`,
-//! `hook`).
+//! `hook`, `profile`).
 //!
 //! Each submodule defines its clap `Args` struct and `run(&Args) -> anyhow::Result<i32>`,
 //! returning the process exit code (0 = success). `main.rs` only parses and dispatches;
@@ -10,6 +10,7 @@ pub mod hook;
 pub mod lint;
 pub mod lint_hook;
 pub mod model;
+pub mod profile;
 pub mod prune;
 pub mod trigger;
 

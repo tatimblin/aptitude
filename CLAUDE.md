@@ -50,6 +50,9 @@ cargo run -- agents
 # Execute a prompt and print tool calls without assertions
 cargo run -- log "<prompt>" [-w <workdir>] [--agent <name>] [--model <model>]
 
+# Measured steering usage from session logs (loads, skills, skill files; see docs/profile.md)
+cargo run -- profile [path] [--runs|--sessions <glob>] [--since 14d] [--sections] [--json] [--pprof out.pb.gz]
+
 # A/B a test: N runs as-is, N runs with --without-context, print pass counts
 scripts/ab.sh <test.yaml> [N]
 

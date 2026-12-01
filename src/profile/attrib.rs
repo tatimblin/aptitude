@@ -213,8 +213,11 @@ fn line_kinds(text: &str, n: usize) -> (Vec<bool>, Vec<bool>) {
                 }
                 continue;
             }
-            if let Some(x) = shell.get_mut(l.no as usize - 1) {
-                *x = true;
+            // A comment line documents; it runs nothing.
+            if !l.text.trim_start().starts_with('#') {
+                if let Some(x) = shell.get_mut(l.no as usize - 1) {
+                    *x = true;
+                }
             }
             delim = heredoc_delim(&l.text);
         }
@@ -579,6 +582,8 @@ fn parse_simple(simple: &str) -> Option<(String, Option<String>, Vec<String>)> {
         .split_whitespace()
         .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
         .skip_while(|w| *w == "$" || (w.contains('=') && !w.starts_with('-')) || *w == "sudo" || *w == "env")
+        // A trailing `# comment` is not part of the command.
+        .take_while(|w| !w.starts_with('#'))
         .collect();
     let first = words.first()?;
     let word = first.rsplit('/').next().unwrap_or(first).to_string();
@@ -688,6 +693,8 @@ fn plain_match(ix: &Index, active: &[usize], (word, sub, flags): &(String, Optio
                 .iter()
                 .flat_map(|seg| simple_commands(seg))
                 .filter(|(w, s, _)| w == word && s == sub)
+                // No subcommand: the flags must agree (`claude --version` is not `claude --print`).
+                .filter(|(_, s, f)| s.is_some() || (f.is_empty() && flags.is_empty()) || f.iter().any(|x| flags.contains(x)))
                 .map(|(_, s, f)| 2 + if s.is_some() { 4 } else { 0 } + f.iter().filter(|x| flags.contains(x)).count() as u32)
                 .max();
             if let Some(score) = best {
@@ -1286,6 +1293,25 @@ mod tests {
         assert_eq!((a.considered, a.unattributed), (5, 4));
         assert_eq!(strip_heredocs("a <<EOF\nx\nEOF\nb"), "a <<EOF\nb");
         assert_eq!(strip_heredocs("a <<< \"$x\"\nb"), "a <<< \"$x\"\nb", "a herestring has no body");
+    }
+
+    #[test]
+    fn comments_and_flagless_words_prescribe_nothing() {
+        // Line 4: a comment in a shell fence; 5: a command with a trailing comment; 8: prose
+        // naming `claude --print`.
+        let md = "# P\n\n```bash\n# go tool pprof -top out.pb.gz\nmake check  # fast\n```\n\nIt runs `claude --print`.\n";
+        let (_d, root) = repo_with(&[("CLAUDE.md", md)]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.startup(&format!("{r}/CLAUDE.md"), md);
+        bash(&mut l, "t1", "go tool pprof -top x.pb.gz");
+        bash(&mut l, "t2", "make check");
+        bash(&mut l, "t3", "claude --version");
+        bash(&mut l, "t4", "claude --print hi");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        let hot: Vec<_> = a.lines.iter().filter(|(_, h)| h.actions > 0).map(|((p, l, _), h)| (p.as_str(), *l, h.actions)).collect();
+        assert_eq!(hot, [("CLAUDE.md", 5, 1), ("CLAUDE.md", 8, 1)]);
+        assert_eq!((a.considered, a.unattributed), (4, 2));
     }
 
     #[test]

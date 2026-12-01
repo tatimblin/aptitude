@@ -83,7 +83,7 @@ pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags
     if !diags.iter().any(|d| d.rule == NAME) {
         return;
     }
-    let Ok(projects) = crate::trigger::mine::default_projects_dir() else { return };
+    let Ok(projects) = crate::trigger::default_projects_dir() else { return };
     let Ok(skills) = crate::steering::discover::skills(root) else { return };
     let src = crate::profile::collect::Sources {
         projects,

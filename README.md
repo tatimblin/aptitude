@@ -119,78 +119,78 @@ checks as Rust `#[test]`s.
 
 ## Commands
 
-```bash
-aptitude run <test.yaml | dir/> [-v] [--without-context] [--json] [--keep-workdir]
-         [--permission-mode M] [--allowed-tools T] [--model M] [--agent-arg A] [--fixture DIR]
-aptitude analyze <test.yaml> <session.jsonl>   # assert on an existing session log
-aptitude log "<prompt>" [-w DIR] [--model M]   # just print the tool calls
-aptitude agents                                # which agents are installed
-```
+Three verbs, each modeled on a tool you already know:
 
-### Steering lint
-
-Check the steering itself: CLAUDE.md files, `.claude/rules`, skills and their files.
+| Verb | Like | Answers |
+|---|---|---|
+| `aptitude lint` | ESLint | Is my steering broken? Static, free, instant. |
+| `aptitude run` | jest | Does my steering work? Runs tests. |
+| `aptitude profile` | pprof | What does my steering cost, and what does the agent actually use? |
 
 ```bash
-aptitude model [path] [--files] [--json]       # what steering exists, when it loads, what it costs
-aptitude lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R]
-aptitude hook install                          # lint steering as the agent edits it
-aptitude prune <file:line | item-id> [--runs N] [--apply] [--all-tests | --test <path>]   # does removing it change behavior?
-aptitude prune <file:line> --dry-run | --suggest-test        # plan / test skeleton, no runs
-aptitude trigger <skill> [--generate | --from-logs] [--runs N] [--with-siblings]
-aptitude check [--changed[=<base>]] [--no-run] [--json]      # CI / pre-push
+aptitude lint [paths] [--base <ref>] [--json]          # static checks on CLAUDE.md, rules, skills
+aptitude run [test.yaml | triggers.yaml | dir/]        # run tests and trigger files (default: .)
+aptitude run --without-context                         # the same tests with their steering removed
+aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item change the results?
+aptitude run --changed[=<ref>]                         # only what covers steering changed since <ref>
+aptitude run --stats                                   # assertion discrimination from the run ledger
+aptitude run ... --list-tests                          # what would run (with --without: the plan)
+aptitude profile [path]                                # sources, load mode, cost; usage from logs
+
+aptitude analyze <test.yaml> <session.jsonl>           # assert on an existing session log
+aptitude log "<prompt>" [-w DIR] [--model M]           # just print the tool calls
+aptitude agents                                        # which agents are installed
 ```
 
-- `lint` runs fact rules by default (stale paths and scripts, duplicates, orphaned skill
-  files, skill frontmatter, repo paths inside skills, test coverage once the repo has tests,
-  and token budgets if you set any). Opinions (filler, length) are opt-in via
-  `extends: [aptitude:suggested]`; `misplaced` and `prose-deny` only by name.
-  Your own rules are a few lines of YAML in `.aptitude.yaml` or a script.
-- `hook install` adds a PostToolUse hook: when the agent edits steering, it is told about
-  new problems in that file right away, and usually fixes them. It writes the portable
-  `aptitude lint --hook` when `aptitude` is on your PATH (`--absolute` for this binary's path).
-  To add your own reminder to what the agent hears, set `hook: { note: "Check this edit
-  doesn't contradict other rules in the file" }` in `.aptitude.yaml`: it is appended
-  whenever the hook reports findings, and with `note_always: true` it is also sent alone
-  after any steering edit with no findings. aptitude adds no such text by default.
-- `prune` removes one item, runs the tests that cover it with and without it, and reports
-  what changed. It never claims more than it measured. Sensitivity is per assertion: an
-  assertion vouches only if it passes as-is and fails with `--without-context`; one that
-  never passes as-is is reported as *failing as-is* (fix the test), one under the bar as
-  *flaky*, and neither blocks the test's other assertions. The result lists every
-  assertion's as-is / without / variant counts, e.g. `no change detected in sensitive
-  assertions (a, b): variant 2/2 vs as-is 2/2`. By default it only runs covering tests with
-  an assertion that is sensitive (or not measured yet) and checks something the item names
-  (code spans, flags, commands, paths, quoted strings: the *assertion overlap*); when none
-  does it says so and runs nothing. `--all-tests` runs every covering test, `--test <path>`
-  (repeatable) the ones you name. Runs are recorded in `.aptitude/runs.jsonl` and reused:
-  earlier `run`, `check` or `prune` results for the same test, steering and model count
-  toward `--runs` (an old `.aptitude/cache/prune.json` is moved into it on use). `--dry-run`
-  prints selection, per-assertion state, overlap, reusable and planned runs;
-  `--suggest-test` prints a test skeleton with assertion stubs for the item's terms.
-- `trigger` measures how often a skill fires for prompts that should and shouldn't use it.
-  Prompts live with your tests, not in the skill (which would ship them with every install):
-  `tests/<skill>/triggers.yaml` by default, set by `trigger: { prompts: "tests/{skill}/triggers.yaml" }`
-  (relative to `.aptitude.yaml`). `--generate` / `--from-logs` write there; an old
-  `<skill>/aptitude.triggers.yaml` is still read, with a note to move it. A prompt whose
-  first runs disagree with its expectation is rerun `trigger.confirm_runs` more times
-  (default 2, 0 disables), and counts as a *confirmed miss* only if it misbehaved in most
-  of its runs (`should trigger: 5/6 (83%) (1 confirmed miss)`).
-- Test, trigger, prune and check runs keep your claude.ai connectors and other user MCP
-  servers out (`--strict-mcp-config`; the workspace's `.mcp.json` still loads). Opt out
-  with `mcp: allow` in a test or under `defaults:`.
-- `check` is the CI / pre-push command: lint, then run the tests that cover steering changed
-  since `<base>` (default: the merge-base with `origin/HEAD`, `main` or `master`; everything
-  without `--changed`) and the trigger prompts of changed skills. It exits 1 on lint errors,
-  a failing test, or a trigger rate outside `trigger.min_should` / `trigger.max_should_not`
-  (rates between 0 and 1, unset by default: rates are reported, never judged, until you set
-  them). `--no-run` prints what would run.
+CI runs `aptitude lint --base main && aptitude run --changed`.
+
+### `aptitude run`
+
+- **Tests.** Every `*.aptitude.yaml` under the path runs. `--runs N` repeats each one.
+  Agent options (`--model`, `--permission-mode`, `--allowed-tools`, `--agent-arg`,
+  `--fixture`, ...) override the test file, which overrides `defaults:` in `.aptitude.yaml`.
+  `run` exits 1 if any assertion fails, so it drops straight into CI. `--json` prints a
+  machine-readable report.
+- **Trigger files.** `tests/<skill>/triggers.yaml` (set by `trigger: { prompts: ... }`,
+  relative to `.aptitude.yaml`) lists prompts that should and should not use a skill:
+
+  ```yaml
+  should: ["my speakers keep dropping out of the app", "..."]
+  should_not: ["set up a new wifi network", "..."]
+  ```
+
+  `run` finds them next to the tests, runs each prompt `trigger.runs` times (default 3) in a
+  fresh workspace with the skill installed, plus every other skill of the repo
+  (`trigger.siblings`, default true), and reports the should and should-not rates per
+  skill. A should rate below `trigger.min_should` (0.8) or a should-not rate above
+  `trigger.max_should_not` (0.2) fails the run. A prompt whose first runs disagree with its
+  expectation is rerun `trigger.confirm_runs` more times (default 2) and counts as a
+  *confirmed miss* only if it misbehaved in most of its runs. `trigger.max_runs` (60) caps
+  the spend.
+- **`--without <file:line | item-id>`** measures one steering item. With no path it selects
+  the tests that cover the item's source and have an assertion that discriminates or lacks
+  data; with a path, the tests there. Each runs as-is, without its context, and without the
+  item, `--runs` times (default `prune.runs`, 3). Every assertion gets two labels from the
+  same vocabulary as `--stats`: *context* (as-is vs without context) and *item* (as-is vs
+  without the item). The item **changed** a test when an assertion that discriminates
+  without context also discriminates without the item. The terms the item names that the
+  tests' assertions check (*assertion overlap*) are shown, never used to filter.
+- **The ledger.** Every agent run is recorded in `.aptitude/runs.jsonl`. `--without` reuses
+  runs of the same test, arm and steering (whichever command made them), tops up partial
+  data to `--runs`, and says how many it reused and from which models. The model is resolved
+  as for any run (CLI, then test, then `defaults:`); when none is set, runs of any model are
+  reused. `ledger: false` in `.aptitude.yaml` turns recording and reuse off.
+- **`--stats`** prints, per assertion, the as-is vs without-context pass rates with a label:
+  *discriminates*, *guard*, *fails in both*, *no gap* or *insufficient data*.
+- **`--changed[=<ref>]`** runs the tests whose coverage includes a steering file changed
+  since `<ref>` (default: the merge-base with `origin/HEAD`, `main` or `master`; committed,
+  staged, unstaged and untracked changes count), tests whose own file changed, and the
+  trigger files of changed skills.
+- Test and trigger runs keep your claude.ai connectors and other user MCP servers out
+  (`--strict-mcp-config`; the workspace's `.mcp.json` still loads). Opt out with
+  `mcp: allow` in a test or under `defaults:`.
 
 See `docs/design/steering-lint.md` for the design.
-
-`run` exits 1 if any assertion fails, so it drops straight into CI.
-`--json` prints a machine-readable report per test. Defaults for every test
-(e.g. `permission_mode`) can go in `.aptitude.yaml` under `defaults:`.
 
 ## Installation
 

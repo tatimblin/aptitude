@@ -67,7 +67,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     let skills = steering::discover::skills(&root)?;
     let projects = match &args.projects_dir {
         Some(p) => p.clone(),
-        None => crate::trigger::mine::default_projects_dir()?,
+        None => crate::trigger::default_projects_dir()?,
     };
     let src = Sources {
         projects,

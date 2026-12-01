@@ -25,23 +25,23 @@ CLAUDE.md
   21  misplaced    only mentions db/ files; move to db/CLAUDE.md
   30  duplicate    same rule as line 4
   44  budget       always-loaded steering ~2,900 tokens per session, over your budget of 2,000
-  50  unverified   no test covers this rule; check it with `aptitude prune CLAUDE.md:50`
+  50  unverified   no test covers this rule; measure it with `aptitude run --without CLAUDE.md:50`
 
 coverage: 12 of 30 rules are covered by a test
 ```
 
-It runs whenever steering is edited, including by the agent (`aptitude hook install`
+It runs whenever steering is edited, including by the agent (`aptitude lint --install-hook`
 adds a `PostToolUse` hook on writes to steering files), and in CI (exit code, SARIF).
 
 ```
-$ aptitude prune
-  CLAUDE.md:9-14   removing it changed nothing in 3 runs   saves 140 tokens/session
-  CLAUDE.md:3      removing it broke "uses pnpm" (0/3)      keep
-apply? [y/N]
+$ aptitude run --without CLAUDE.md:3
+CLAUDE.md:3  - Use pnpm.
+  changed: without the item, "uses-pnpm" (3/3 -> 0/3) in tests/uses-pnpm/test.aptitude.yaml
+  the item costs 6 tokens/session
 ```
 
-Each cut is checked by running the repo's aptitude tests with and without it. Nothing is
-removed on a guess.
+Each item is measured by running the repo's aptitude tests as-is, without their context and
+without the item. aptitude reports what changed; it never edits steering.
 
 A custom rule is a YAML file or a script in `.aptitude/rules/`:
 
@@ -111,7 +111,7 @@ developer's own repos and logs):
 
 ### 5.1 Steering model (sketch)
 
-`aptitude model --json` prints it. It is versioned and documented so other tools can read it.
+`aptitude profile` prints a summary of it. It is versioned and documented so other tools can read it.
 
 ```json
 {
@@ -184,7 +184,7 @@ Built-in rules use the same public API.
 | `skill-repo-path` | static | facts | A skill file naming a path by its repo location (`skills/x/references/a.md`, or another skill's folder), which won't exist once the skill is installed; fix rewrites own-skill paths to skill-relative |
 | `duplicate` | static | facts | The same rule in two places |
 | `budget` | cost | facts | Only with a `budget:` configured: a source or total over **your** limit, at `info` (raise with `rules: budget: warning`); worded as your threshold, not a defect. Silent with no limits: cost is shown by `aptitude model` |
-| `coverage` | static | facts | Only once the repo has aptitude tests: files no test covers (via `context:`), with the `prune` command to check them |
+| `coverage` | static | facts | Only once the repo has aptitude tests: files no test covers (via `context:`), with the `run --without` command to measure them |
 | `overlong` | static | suggested | Skills over 500 lines, descriptions over the listing limit |
 | `misplaced` | static | none (by name) | An always-loaded item whose refs all sit in one folder. Out of `suggested`: no real finding on 20 repos |
 | `prose-deny` | static | none (by name) | A "never X" that a permission rule could enforce. Out of `suggested`: no real finding on 20 repos |
@@ -194,11 +194,11 @@ Built-in rules use the same public API.
 | `modality-weakened` | diff | facts | A matched item that lost `strong` terms (never, must, always, don't) and gained `weak` ones (try not to, avoid, where possible, prefer, should, unless); both lists are params |
 | `literal-vanished` | diff | facts (`warning`) | An identifier-shaped code span in a skill's `.md` that was a quoted literal in one of its scripts at the base (a script that still exists) and is in none now |
 | `rule-buried` | diff (measurement) | none (by name) | A heading that moved deeper by ≥ `min_shift` (0.30) of its file: "`Ground rules` moved from 9% to 59%" |
-| `skill-trigger` | experiment | | Trigger rate on should and shouldn't prompts (kept with the tests, `tests/<skill>/triggers.yaml`); prompts that disagree are rerun `trigger.confirm_runs` times and called a confirmed miss only on a majority |
-| `prune` | experiment | | Items whose removal changed no test result |
+| trigger files | `run` | thresholds (`trigger.min_should` 0.8, `trigger.max_should_not` 0.2) | Trigger rate on should and shouldn't prompts (kept with the tests, `tests/<skill>/triggers.yaml`), run by `aptitude run` like tests; prompts that disagree are rerun `trigger.confirm_runs` times and called a confirmed miss only on a majority |
+| `run --without` | `run` | | Per assertion: as-is vs without context, as-is vs without the item, in the `--stats` labels |
 
-**Diff rules** need a base: `aptitude lint --base <ref>` and `aptitude check --changed[=<ref>]`
-extract the base commit with `git archive` into a temp directory (the working tree is never
+**Diff rules** need a base: `aptitude lint --base <ref>`
+extracts the base commit with `git archive` into a temp directory (the working tree is never
 touched), build its model with the same config, and match items by id, then by section path
 (step numbers stripped) plus similar text, then by similar text. Without a base they report
 nothing. On the mutation simulation (12 realistic degradations of a skills repo) lint catches
@@ -212,14 +212,14 @@ is. Each rule belongs to one layer:
 
 | Layer | Who decides | Examples | Default |
 |---|---|---|---|
-| Facts | Nobody; they can be checked | stale refs, what loads where, cost, coverage, measured prune results | Always on |
-| Thresholds | You set the numbers | token budgets, duplicate similarity, prune runs, what counts as a behavior change | On, neutral defaults |
+| Facts | Nobody; they can be checked | stale refs, what loads where, cost, coverage, measured `run --without` results | Always on |
+| Thresholds | You set the numbers | token budgets, duplicate similarity, runs per arm, `stats.min_gap`, trigger rates | On, neutral defaults |
 | Opinions | You, a preset you choose, or your own rules | filler phrases, emphasis, placement policy, prose-deny, skill description style | Off unless opted in |
 
 ```yaml
 extends: [aptitude:facts, ./team-style.yaml]   # aptitude:suggested is an opt-in preset
 budget: { always_loaded: 2000 }
-prune: { runs: 5, counts_as_change: [assertions] }
+prune: { runs: 5 }                              # runs per arm for `run --without`
 rules:
   filler: { severity: info, phrases: ["This file provides guidance", "best practices"] }
   emphasis: off
@@ -247,39 +247,48 @@ Unset by default.
     default
   - load canaries checked against the agent's own `instructions` and `skill_listing` log
     attachments
-- **Prune is mutation testing for steering.** "Removing this changed nothing" means either the
-  rule is unneeded or no test exercises it. So:
-  - A test only counts if it is sensitive: it passes with the steering and fails without it.
-  - Results are worded as "no change detected in N/N runs", never "not needed".
-  - Before any run, prune reports the *assertion overlap*: the item's distinctive terms
-    (code spans, flags, commands, paths, quoted strings; stopwords ignored) that appear in
-    the covering tests' assertions (params, file globs, stdout review text). "No change
-    detected" with an empty overlap says the tests may not exercise the item: a fact about
-    the tests, not a judgment of the item.
-  - Sensitivity is judged per assertion: a test vouches through its sensitive assertions
-    only. An assertion that never passes as-is is "failing as-is" (the test needs fixing),
-    one that passes under the bar is flaky; both are reported and set aside without
-    blocking the test's other assertions.
-  - By default only tests with a sensitive (or not yet measured) assertion that overlaps
-    the item run; with none, prune states that and runs nothing (`--all-tests`, `--test`
-    override).
-  - Every run goes to the run ledger, and earlier runs of the same test, arm, steering hash
-    and model are reused, whichever command made them.
-  - A set of cuts is run together once before it is proposed, to catch rules that back each
-    other up.
-  - Nothing is ever deleted without confirmation.
-- After release, the measure is the share of applied cuts that are later reverted.
+- **`run --without` is mutation testing for steering.** "Removing this changed nothing" means
+  either the rule is unneeded or no test exercises it. So:
+  - Labels are one vocabulary, shared with `run --stats`: `discriminates` (the pass rates
+    differ by at least `stats.min_gap`), `guard`, `fails in both`, `no gap`, `insufficient
+    data`. Each assertion gets two: *context* (as-is vs without context) and *item* (as-is vs
+    without the item).
+  - Only an assertion whose context label is `discriminates` can show the item's effect. The
+    item *changed* a test when such an assertion also discriminates without the item; "no
+    change in discriminating assertions" otherwise. Never "not needed".
+  - With no path, the covering tests with an assertion that discriminates or lacks data run;
+    tests measured as not discriminating are listed and skipped. A path runs its tests anyway.
+  - The *assertion overlap* (the item's code spans, flags, commands, paths and quoted strings
+    that the tests' assertions check) is printed as information; it never filters.
+  - Every run goes to the run ledger. Earlier runs of the same test, arm and steering hash
+    count toward `--runs`, whichever command made them; partial data is topped up. The model
+    resolves as for any run (CLI, test, `defaults:`); with none set, runs of any model are
+    reused and the report names them. `ledger: false` turns this off.
+  - aptitude never edits steering.
 
 ## 8. Commands
 
+Three verbs: `lint` (ESLint), `run` (jest), `profile` (pprof).
+
 | Command | Does |
 |---|---|
-| `aptitude lint [paths]` | Static and cost rules; fast, no agent runs. `--base <ref>` adds the diff rules against that commit |
-| `aptitude prune` | Experiment rules; proposes edits, applies on confirm. `--all-tests` / `--test <path>` override overlap-based selection. `--dry-run` prints coverage, selection, per-assertion sensitivity from the ledger, assertion overlap and planned runs; `--suggest-test` prints a test skeleton for the item (no LLM) |
-| `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not`. Trigger prompts run with sibling skills installed (`check.trigger_siblings`, default on). Prints run evidence per test and the assertion discrimination table from the run ledger. With `--changed`, lint includes the diff rules against the base. `--behavior-diff` runs each selected test `--runs` times (default 2, ledger runs reused) on the base steering and on the changed steering and prints a compact diff of the tool calls: calls that appear or disappear, pairs of steps whose first occurrences swap, denial changes. `--test` narrows the selection (no trigger prompts), `--model` sets the model |
-| `aptitude model` | Prints the steering model: a summary (always-loaded files, one line per skill, other sources, always-loaded total); `--files` lists every file; `--json` the full model |
-| `aptitude hook install` | Lint on steering writes |
-| `aptitude run` | Test runner; records every run in the ledger; `--stats` prints assertion discrimination |
+| `aptitude lint [paths]` | Static and cost rules; fast, no agent runs. `--base <ref>` adds the diff rules against that commit. `--install-hook` / `--uninstall-hook` manage the PostToolUse hook that lints steering on write |
+| `aptitude run [path]` | Runs YAML tests and trigger files; records every run in the ledger. `--without-context`; `--without <item>` (the three-arm comparison, `--list-tests` prints the plan); `--runs N`; `--changed[=<ref>]` (the tests and trigger files covering steering changed since a base, default the merge-base with `origin/HEAD`, `main` or `master`); `--stats` (assertion discrimination from the ledger). CI: `aptitude lint --base main && aptitude run --changed` |
+| `aptitude profile [path]` | Sources, load mode and token cost; with session logs, how often each skill is listed and invoked and each skill file opened |
+
+### Deferred (tag `steering-lint-full`)
+
+Cut from the three-verb surface; the full branch is tagged `steering-lint-full`:
+
+- `aptitude prune --apply` (edit steering on confirm), `--suggest-test` (test skeleton),
+  `--all-tests` / overlap-based selection, the `.aptitude/cache/prune.json` migration,
+  `prune.counts_as_change`, and prune's own label set (sensitive / flaky / failing as-is).
+- `aptitude trigger --generate` (LLM-drafted prompts), `--from-logs` (prompts mined from
+  session logs), and reading the old in-skill `aptitude.triggers.yaml`.
+- `aptitude check --behavior-diff` (tool-call diff of base vs changed steering) and `check`'s
+  lint step (CI runs `lint` and `run` separately).
+- `aptitude model` and `aptitude hook` as separate commands (now `profile` and
+  `lint --install-hook`).
 
 ## 9. Non-goals
 

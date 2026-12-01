@@ -1,4 +1,4 @@
-//! The trigger report: rates, misbehaving prompts, text rendering and lint diagnostics.
+//! The trigger report: rates, misbehaving prompts, threshold breaches and text rendering.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -6,16 +6,20 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::lint::diagnostic::{Diagnostic, Layer, Severity};
+/// `trigger.min_should` / `trigger.max_should_not`: the rates a skill must stay within.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Thresholds {
+    /// A should-trigger rate below this is a breach.
+    pub min_should: f64,
+    /// A should-not-trigger rate above this is a breach.
+    pub max_should_not: f64,
+}
 
-/// Rule name of trigger diagnostics.
-pub const RULE: &str = "skill-trigger";
-/// Origin of trigger diagnostics.
-pub const ORIGIN: &str = "aptitude trigger";
-/// Warn when the should-trigger rate is below this.
-pub const MIN_SHOULD_RATE: f64 = 0.8;
-/// Warn when the should-not-trigger rate is above this.
-pub const MAX_SHOULD_NOT_RATE: f64 = 0.2;
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self { min_should: 0.8, max_should_not: 0.2 }
+    }
+}
 
 /// Whether a prompt should or should not trigger the skill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -140,6 +144,18 @@ impl SkillReport {
         self.prompts.iter().map(|p| p.errors).sum()
     }
 
+    /// The thresholds this skill's rates are outside of, as sentences.
+    pub fn breaches(&self, t: &Thresholds) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.should.rate().is_some_and(|r| r < t.min_should) {
+            out.push(format!("should rate {} is below trigger.min_should {}", self.should, t.min_should));
+        }
+        if self.should_not.rate().is_some_and(|r| r > t.max_should_not) {
+            out.push(format!("should-not rate {} is above trigger.max_should_not {}", self.should_not, t.max_should_not));
+        }
+        out
+    }
+
     pub(crate) fn recompute_totals(&mut self) {
         let (mut s, mut n) = (Rate::default(), Rate::default());
         for p in &self.prompts {
@@ -153,7 +169,7 @@ impl SkillReport {
     }
 }
 
-/// The result of `aptitude trigger`.
+/// The result of running trigger files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerReport {
     /// Runs per prompt.
@@ -172,64 +188,6 @@ pub struct TriggerReport {
     pub skills: Vec<SkillReport>,
     /// Total tokens across all runs.
     pub tokens: u64,
-}
-
-/// Lint diagnostics for a report: a warning per skill whose should rate is below
-/// [`MIN_SHOULD_RATE`] or whose should-not rate is above [`MAX_SHOULD_NOT_RATE`].
-pub fn to_diagnostics(report: &TriggerReport) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    for s in &report.skills {
-        let diag = |message: String, kind: PromptKind| {
-            let mut evidence: Vec<String> = s
-                .prompts
-                .iter()
-                .filter(|p| p.kind == kind && p.misbehaved())
-                .map(|p| format!("{}  {:?}{}", p.rate, p.prompt, competitors_suffix(p)))
-                .collect();
-            if !s.was_listed() {
-                evidence.push(format!("`{}` never appeared in the skill listing", s.name));
-            }
-            Diagnostic {
-                rule: RULE.to_string(),
-                severity: Severity::Warning,
-                layer: Layer::Threshold,
-                origin: ORIGIN.to_string(),
-                path: s.skill_md.clone(),
-                line: s.description_line,
-                item_id: None,
-                message,
-                evidence,
-                fixes: Vec::new(),
-            }
-        };
-        if let Some(r) = s.should.rate() {
-            if r < MIN_SHOULD_RATE {
-                out.push(diag(
-                    format!(
-                        "`{}` triggered on {} of should-trigger runs (below {:.0}%)",
-                        s.name,
-                        s.should,
-                        MIN_SHOULD_RATE * 100.0
-                    ),
-                    PromptKind::Should,
-                ));
-            }
-        }
-        if let Some(r) = s.should_not.rate() {
-            if r > MAX_SHOULD_NOT_RATE {
-                out.push(diag(
-                    format!(
-                        "`{}` triggered on {} of should-not-trigger runs (above {:.0}%)",
-                        s.name,
-                        s.should_not,
-                        MAX_SHOULD_NOT_RATE * 100.0
-                    ),
-                    PromptKind::ShouldNot,
-                ));
-            }
-        }
-    }
-    out
 }
 
 fn competitors_suffix(p: &PromptReport) -> String {
@@ -262,11 +220,13 @@ fn thousands(n: u64) -> String {
     out
 }
 
-/// Render the report as text.
-pub fn render_text(report: &TriggerReport) -> String {
+/// Render the report as text, with each skill's breaches of `thresholds`.
+pub fn render_text(report: &TriggerReport, thresholds: &Thresholds) -> String {
     let mut o = String::new();
     for s in &report.skills {
-        let _ = writeln!(o, "{}  ({})", s.name, s.skill_md.display());
+        let breaches = s.breaches(thresholds);
+        let status = if breaches.is_empty() { "ok" } else { "FAIL" };
+        let _ = writeln!(o, "{status}  {}  ({})", s.name, s.skill_md.display());
         let _ = writeln!(o, "  should trigger: {}{}", s.should, confirmed_suffix(s.confirmed_misses(PromptKind::Should)));
         let _ = writeln!(o, "  should not:     {}{}", s.should_not, confirmed_suffix(s.confirmed_misses(PromptKind::ShouldNot)));
         let bad: Vec<&PromptReport> = s.prompts.iter().filter(|p| p.misbehaved()).collect();
@@ -293,6 +253,9 @@ pub fn render_text(report: &TriggerReport) -> String {
             let first = s.prompts.iter().find_map(|p| p.error.as_deref()).unwrap_or("");
             let _ = writeln!(o, "  errors: {errors} run(s) failed, e.g. {first}");
         }
+        for b in &breaches {
+            let _ = writeln!(o, "  {}:{}  {b}", s.skill_md.display(), s.description_line);
+        }
         let _ = writeln!(o, "  tokens: {}", thousands(s.tokens));
         let _ = writeln!(o);
     }
@@ -304,9 +267,6 @@ pub fn render_text(report: &TriggerReport) -> String {
         );
     }
     let _ = writeln!(o, "total tokens: {}", thousands(report.tokens));
-    for d in to_diagnostics(report) {
-        let _ = writeln!(o, "warning: {}:{}  {}", d.path.display(), d.line, d.message);
-    }
     o
 }
 
@@ -373,35 +333,38 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_thresholds() {
-        // 4/5 = 80% should (ok), 1/5 = 20% should-not (ok).
+    fn threshold_breaches() {
+        let t = Thresholds::default();
+        // 4/5 = 80% should (ok), 1/5 = 20% should-not (ok): the bounds are inclusive.
         let ok = skill(vec![prompt(PromptKind::Should, 4, 5), prompt(PromptKind::ShouldNot, 1, 5)]);
-        assert!(to_diagnostics(&report(ok)).is_empty());
+        assert!(ok.breaches(&t).is_empty());
 
-        let mut bad = skill(vec![prompt(PromptKind::Should, 3, 5), prompt(PromptKind::ShouldNot, 2, 5)]);
-        bad.prompts[0].competitors.insert("other".into(), 2);
-        let d = to_diagnostics(&report(bad));
-        assert_eq!(d.len(), 2);
-        assert!(d.iter().all(|d| d.rule == RULE
-            && d.layer == Layer::Threshold
-            && d.severity == Severity::Warning
-            && d.origin == ORIGIN
-            && d.line == 3
-            && d.path == std::path::Path::new(".claude/skills/greeter/SKILL.md")));
-        assert!(d[0].evidence[0].contains("other ×2"), "{:?}", d[0].evidence);
+        let bad = skill(vec![prompt(PromptKind::Should, 3, 5), prompt(PromptKind::ShouldNot, 2, 5)]);
+        let b = bad.breaches(&t);
+        assert_eq!(b.len(), 2);
+        assert!(b[0].contains("below trigger.min_should 0.8"), "{b:?}");
+        assert!(b[1].contains("above trigger.max_should_not 0.2"), "{b:?}");
+        // Looser thresholds: no breach.
+        assert!(bad.breaches(&Thresholds { min_should: 0.5, max_should_not: 0.5 }).is_empty());
+        // No completed runs: nothing to breach.
+        assert!(skill(vec![prompt(PromptKind::Should, 0, 0)]).breaches(&t).is_empty());
     }
 
     #[test]
     fn renders_text() {
         let mut s = skill(vec![prompt(PromptKind::Should, 2, 3), prompt(PromptKind::ShouldNot, 0, 3)]);
         s.prompts[0].competitors.insert("rival".into(), 1);
-        let text = render_text(&report(s));
+        let text = render_text(&report(s), &Thresholds::default());
+        assert!(text.starts_with("FAIL  greeter"), "{text}");
         assert!(text.contains("should trigger: 2/3 (67%)"), "{text}");
         assert!(text.contains("should not:     0/3 (0%)"));
         assert!(text.contains("invoked instead: rival ×1"));
         assert!(text.contains("tokens: 1,234,567"));
-        assert!(text.contains("warning: .claude/skills/greeter/SKILL.md:3"));
+        assert!(text.contains(".claude/skills/greeter/SKILL.md:3  should rate 2/3 (67%) is below trigger.min_should 0.8"), "{text}");
         assert!(!text.contains("confirmed"), "{text}");
+        let lax = Thresholds { min_should: 0.5, max_should_not: 0.2 };
+        let s = skill(vec![prompt(PromptKind::Should, 2, 3)]);
+        assert!(render_text(&report(s), &lax).starts_with("ok  greeter"));
     }
 
     #[test]
@@ -416,7 +379,7 @@ mod tests {
         assert!(s.prompts[0].confirmed_miss() && !s.prompts[1].confirmed_miss());
         let mut r = report(s);
         r.confirm_skipped = 1;
-        let text = render_text(&r);
+        let text = render_text(&r, &Thresholds::default());
         assert!(text.contains("should trigger: 5/8 (63%) (1 confirmed miss)"), "{text}");
         assert!(text.contains("should not:     3/5 (60%) (1 confirmed miss)"), "{text}");
         assert!(text.contains("[not confirmed]") && text.contains("[confirmed miss]"), "{text}");

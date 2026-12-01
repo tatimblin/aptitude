@@ -1,3 +1,0 @@
-{"type": "attachment", "cwd": "/private/tmp/aptv0/run", "attachment": {"type": "skill_listing", "names": ["league-tracker"], "skillCount": 1, "isInitial": true}}
-{"type": "user", "cwd": "/private/tmp/aptv0/run", "isSidechain": false, "message": {"role": "user", "content": "another generated league schedule prompt"}}
-{"type": "assistant", "cwd": "/private/tmp/aptv0/run", "isSidechain": false, "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "Skill", "input": {"skill": "league-tracker"}}]}}

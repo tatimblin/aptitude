@@ -58,9 +58,11 @@
 //! ```
 
 pub mod agents;
+#[cfg(feature = "yaml")]
 pub mod cli;
 pub mod config;
 pub mod discovery;
+#[cfg(feature = "yaml")]
 pub mod evidence;
 #[cfg(feature = "yaml")]
 pub mod execute;
@@ -68,19 +70,25 @@ pub mod execute;
 pub mod experiment;
 pub mod fluent;
 pub mod ledger;
+#[cfg(feature = "yaml")]
 pub mod lint;
 pub mod output;
 pub mod parser;
 pub mod paths;
+#[cfg(feature = "yaml")]
 pub mod profile;
 pub mod prompt;
 pub mod report;
 pub mod review;
 #[cfg(feature = "yaml")]
+pub mod run;
+#[cfg(feature = "yaml")]
 pub mod stats;
+#[cfg(feature = "yaml")]
 pub mod steering;
 pub mod streaming;
 pub mod template;
+#[cfg(feature = "yaml")]
 pub mod trigger;
 pub mod workspace;
 

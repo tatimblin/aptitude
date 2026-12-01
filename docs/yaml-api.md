@@ -155,7 +155,7 @@ template: ["logs/**"]
 The logged-in account's claude.ai connectors (Gmail, Google Calendar, Drive,
 ...) and user-scope MCP servers load in `claude -p` runs **even with
 `--setting-sources project`**, so a test could read your mail. By default
-`run` (and `prune`, `trigger`, `check`) passes `--strict-mcp-config` to Claude,
+`run` (tests and trigger files) passes `--strict-mcp-config` to Claude,
 which keeps them out, plus `--mcp-config <workspace>/.mcp.json` when the
 workspace has a `.mcp.json`, so the project's own servers still load.
 
@@ -712,12 +712,14 @@ prints them above the results (`evidence` in `--json`; `analyze` prints them too
 
 ### Run ledger and discrimination
 
-`run` (every test, as-is or `--without-context`), `check` and `trigger` append one line per
-agent run to `<project root>/.aptitude/runs.jsonl` (`src/ledger.rs`): arm, steering hash,
+`run` (every test, as-is, `--without-context` or `--without <item>`, and every trigger
+prompt) appends one line per agent run to `<project root>/.aptitude/runs.jsonl` (`src/ledger.rs`): arm, steering hash,
 model, session log, per-assertion results, whether an installed skill was invoked, and
-tokens. A ledger write never fails a run; it becomes a warning.
+tokens. A ledger write never fails a run; it becomes a warning. `ledger: false` in
+`.aptitude.yaml` turns recording (and `--without`'s reuse) off.
 
-`aptitude run --stats <path>` and `aptitude check` read it. For each test, over the runs
+`aptitude run --stats <path>` reads it, and `aptitude run --without <item>` uses the same
+labels. For each test, over the runs
 of its latest steering hash and model, each assertion's pass rate as-is vs without
 context gets a label (names for measurements, not verdicts):
 
@@ -734,7 +736,6 @@ marked `FLAKY` when it is strictly between 0 and 1.
 
 ```yaml
 stats: { min_gap: 0.5, min_runs: 2, last: 10 }
-check: { trigger_siblings: true }   # check runs changed skills' triggers with siblings installed
 ```
 
 `analyze` evaluates a test against an existing session log, with outcomes and

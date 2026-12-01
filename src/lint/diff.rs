@@ -1,7 +1,7 @@
 //! Diff-aware lint: the steering model at a base commit, and the matching of its items to the
 //! current ones.
 //!
-//! `aptitude lint --base <ref>` and `aptitude check --changed[=<ref>]` build the model twice:
+//! `aptitude lint --base <ref>` builds the model twice:
 //! once from the working tree, once from `<ref>` extracted with `git archive` into a temp
 //! directory (the working tree is never touched). Diff rules read the pair through
 //! [`crate::lint::Ctx::base`] and [`match_items`].
@@ -82,6 +82,54 @@ pub fn build_base(root: &Path, rev: &str, cfg: &SteeringConfig) -> anyhow::Resul
     }
     let model = crate::steering::build(&tree.root, cfg)?;
     Ok((tree, model))
+}
+
+/// The commit changes are measured against (`aptitude run --changed`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Base {
+    /// What was asked for or detected (`origin/HEAD`, `main`, a sha, ...).
+    pub name: String,
+    /// The merge-base of `name` and `HEAD`.
+    pub sha: String,
+}
+
+/// Refs tried, in order, when no base is named.
+pub const DEFAULT_BASES: &[&str] = &["origin/HEAD", "main", "master", "origin/main", "origin/master"];
+
+/// The merge-base of `explicit` (or the first of [`DEFAULT_BASES`] that exists) with `HEAD`.
+pub fn detect_base(repo: &Path, explicit: Option<&str>) -> anyhow::Result<Base> {
+    let merge_base = |name: &str| -> anyhow::Result<Base> {
+        git(repo, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")])?;
+        let sha = git(repo, &["merge-base", name, "HEAD"])?;
+        Ok(Base { name: name.to_string(), sha })
+    };
+    match explicit.filter(|s| !s.is_empty()) {
+        Some(name) => merge_base(name).with_context(|| format!("--changed={name}: not a commit in this repo")),
+        None => DEFAULT_BASES.iter().find_map(|b| merge_base(b).ok()).with_context(|| {
+            format!("no base to compare with: none of {} exists. Pass --changed=<base>", DEFAULT_BASES.join(", "))
+        }),
+    }
+}
+
+/// Files changed since `base` (committed, staged, unstaged and untracked), relative to
+/// `root`; files outside `root` are dropped.
+pub fn changed_files(root: &Path, base: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let top = PathBuf::from(git(root, &["rev-parse", "--show-toplevel"])?);
+    let top = top.canonicalize().unwrap_or(top);
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut out = Vec::new();
+    let diff = git(&top, &["diff", "--name-only", "-z", base])?;
+    let untracked = git(&top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for f in diff.split('\0').chain(untracked.split('\0')).filter(|f| !f.is_empty()) {
+        if let Ok(rel) = top.join(f).strip_prefix(&root) {
+            let rel = rel.to_path_buf();
+            if !out.contains(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Items of a base and a current model, paired up.

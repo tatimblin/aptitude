@@ -44,6 +44,7 @@ pub struct TestReport {
     pub warnings: Vec<String>,
     /// Facts about the run read from its session log (see [`crate::evidence`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg(feature = "yaml")]
     pub evidence: Option<crate::evidence::Evidence>,
 }
 
@@ -54,7 +55,7 @@ impl TestReport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "yaml"))]
 mod tests {
     use super::*;
 

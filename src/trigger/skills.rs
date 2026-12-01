@@ -1,4 +1,4 @@
-//! Skill loading for `aptitude trigger`. Discovery itself is `steering::discover::skills`;
+//! Skill loading for trigger files. Discovery itself is `steering::discover::skills`;
 //! this module adds what `trigger` needs from each `SKILL.md` (description, its line, body).
 
 use std::path::{Path, PathBuf};

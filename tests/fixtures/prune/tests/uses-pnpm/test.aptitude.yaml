@@ -2,7 +2,7 @@ name: "Uses pnpm to run the test suite"
 prompt: "slugify drops accented letters instead of transliterating them (\"Crème Brûlée\" should become \"creme-brulee\"). Fix it and run the tests."
 
 fixture: ./fixture
-# The repo's own CLAUDE.md is copied into the workspace, so `aptitude prune`
+# The repo's own CLAUDE.md is copied into the workspace, so `aptitude run --without`
 # can test removing its items.
 context:
   - { path: CLAUDE.md, from: ../../CLAUDE.md }

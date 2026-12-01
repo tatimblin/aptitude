@@ -31,16 +31,28 @@ cargo build --no-default-features --features yaml   # yaml only, no Kiro
 
 ## CLI Usage
 
-The `aptitude` binary has these subcommands:
+The `aptitude` binary has three verbs (lint / run / profile) plus three helpers:
 
 ```bash
-# Run a test (executes an agent with the prompt and asserts on results)
-cargo run -- run <test.yaml> [-v] [-w <workdir>] [--agent <name>]
-cargo run -- run <tests_directory/> [--pattern <glob>] [--no-recursive] [--list-tests]
-#   run options: --permission-mode <m> --allowed-tools <t> --disallowed-tools <t>
-#                --model <m> --agent-arg <a> (repeatable) --fixture <dir>
-#                --without-context --keep-workdir --json
-#   run --stats <path>: assertion discrimination from .aptitude/runs.jsonl (no agent runs)
+# lint: is my steering broken? (static; --base <ref> adds the diff rules)
+cargo run -- lint [paths] [--base <ref>] [--json] [--max-warnings N] [--rule R] [--hook]
+
+# run: does my steering work? Tests (*.aptitude.yaml) and trigger files (tests/<skill>/triggers.yaml)
+cargo run -- run [test.yaml | triggers.yaml | dir/]   # default path: .
+#   Test selection:    --pattern <glob> --root <dir> --no-recursive --config <file>
+#                      --changed[=<ref>]  tests + trigger files covering steering changed since ref
+#                      --list-tests       what would run (with --without: the plan, cached + planned runs)
+#   Steering variants: --without-context
+#                      --without <file:line | item-id>  as-is vs without context vs without the item
+#                      --runs N  (default 1; prune.runs with --without; trigger.runs for trigger files)
+#                      --stats   assertion discrimination from .aptitude/runs.jsonl (no agent runs)
+#   Agent options:     --agent --model --permission-mode --allowed-tools --disallowed-tools
+#                      --agent-arg (repeatable) --workdir --fixture --keep-workdir
+#   Output:            -v --json
+# CI: aptitude lint --base main && aptitude run --changed
+
+# profile: what does steering cost, and what does the agent use? (static view; + session logs)
+cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files] [--json]
 
 # Analyze an existing session log against a test (no execution; workdir from the log's cwd)
 cargo run -- analyze <test.yaml> <session.jsonl> [--agent <name>]
@@ -51,27 +63,8 @@ cargo run -- agents
 # Execute a prompt and print tool calls without assertions
 cargo run -- log "<prompt>" [-w <workdir>] [--agent <name>] [--model <model>]
 
-# Measured steering usage from session logs (loads, skills, skill files; see docs/profile.md)
-cargo run -- profile [path] [--runs|--sessions <glob>] [--since 14d] [--sections] [--json] [--pprof out.pb.gz]
-
-# Lint steering; --base <ref> adds the diff rules (section-removed, steps-reordered, ...)
-cargo run -- lint [--base <ref>]
-
-# CI: lint + tests covering changed steering; --behavior-diff diffs tool calls base vs changed
-cargo run -- check --changed[=<ref>] [--behavior-diff --runs 2 --test <t> --model <m>]
-
 # A/B a test: N runs as-is, N runs with --without-context, print pass counts
 scripts/ab.sh <test.yaml> [N]
-
-# Steering lint (docs/design/steering-lint.md)
-cargo run -- model [path] [--files] [--json]
-cargo run -- lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R] [--hook]
-cargo run -- hook install|uninstall [--user] [--absolute]   # bare `aptitude` if on PATH
-cargo run -- prune <file:line | item-id> [--runs N] [--model M] [--apply] [--json]
-#   [--dry-run]  coverage, cached sensitivity, assertion overlap, planned runs; no runs
-#   [--suggest-test]  test YAML skeleton for the item on stdout (no LLM)
-cargo run -- trigger <skill> [--all] [--generate | --from-logs] [--runs N] [--with-siblings]
-cargo run -- check [--changed[=<base>]] [--no-run] [--json]   # lint + tests/triggers for changed steering
 ```
 
 Agent resolution order for `run`: `--agent` flag > test file `agent:` field > default (`claude`).
@@ -90,7 +83,7 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches the subcommands (steering ones to `cli/`), builds `RunOptions`
+- **main.rs** — CLI entry point (`clap`). Dispatches the subcommands (`lint`/`profile` to `cli/`; `run` modes to `run/`), builds `RunOptions`
   from flags, renders `TestReport`s (text or `--json`), and sets exit codes. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
@@ -109,7 +102,7 @@ assertions are written against canonical names regardless of which agent produce
   attached to `TestReport.evidence`; plus ledger-append helpers (`LedgerTarget`).
 - **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run).
 - **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
-  without-context rates, labels, flaky tests) for `run --stats` and `check`.
+  without-context rates, labels, flaky tests) for `run --stats`; `measured_label` is also the `run --without` vocabulary.
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
   `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
 - **parser.rs** — Parses Claude Code JSONL session logs into
@@ -134,7 +127,7 @@ assertions are written against canonical names regardless of which agent produce
   JSON `{score, reasoning}` response, and evaluates against a threshold. CLI invocation is
   delegated to a grader agent passed in by the caller.
 
-### Steering lint (`src/steering/`, `src/lint/`, `src/experiment/`, `src/trigger/`, `src/cli/`)
+### Steering (`src/steering/`, `src/lint/`, `src/experiment/`, `src/run/`, `src/trigger/`, `src/cli/`)
 
 - **steering/** — the steering model: discovers sources (CLAUDE.md, rules, skills, settings),
   parses markdown into items with stable IDs (`<path>#<heading-slugs>/<fnv8>[.n]`), extracts
@@ -143,16 +136,19 @@ assertions are written against canonical names regardless of which agent produce
   resolution with origins), YAML and script rules, inline ignores, text/JSON/SARIF output;
   `rules/` holds the built-ins (facts on by default; opinions in `aptitude:suggested` or
   by name only: `misplaced`, `prose-deny`, `conflict`).
-- **experiment/** — `coverage` (tests' `context:` → sources), `edit` (typed edits → transforms),
-  `prune` (sensitivity check, variant runs, cached per-test verdicts; assertion overlap of
-  the item's terms with the covering tests' assertions; `--dry-run` plan; `--suggest-test`).
+- **experiment/** — `coverage` (tests' `context:` → sources, fixture excludes), `edit`
+  (removing one item → the workspace transform for the variant).
+- **run/** — `run`'s steering modes, each tested with stub runners: `variant.rs`
+  (`--without`: three arms, labels from `stats::measured_label`, ledger reuse with model
+  resolution and partial top-up, `--list-tests` plan, assertion overlap as information),
+  `triggers.rs` (trigger files as a test kind, `TriggerConfig` thresholds/siblings,
+  `TriggerRunner`), `changed.rs` (`--changed`: changed files → covering tests + trigger
+  files; git helpers live in `lint/diff.rs`).
 - **trigger/** — skill trigger rates: prompts file (`tests/{skill}/triggers.yaml`, config
-  `trigger.prompts`; old in-skill `aptitude.triggers.yaml` read with a deprecation note),
-  `--generate`, `--from-logs` mining, runs plus `trigger.confirm_runs` reruns of misses.
-- **cli/** — one module per steering subcommand; `lint_hook.rs` is the PostToolUse hook
-  (pre-edit baseline from `originalFile`, never runs script rules, exits 0 on any error);
-  `check.rs` is `aptitude check` (base detection via git, changed files → tests via
-  coverage, a `CheckRunner` trait so selection and exit codes are tested with stubs).
+  `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
+  `trigger.min_should` / `trigger.max_should_not` breaches.
+- **cli/** — `lint`, `profile`, the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
+  `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
 
 Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.
 

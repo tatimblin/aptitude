@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use anyhow::{bail, Context};
 
 use super::detect::{analyze, builtins_in, RunEvidence};
-use super::prompts::{TriggerPrompts, PROMPTS_FILE};
+use super::prompts::TriggerPrompts;
 use super::report::{PromptKind, PromptReport, Rate, SkillReport, TriggerReport};
 use super::skills::TriggerSkill;
 use crate::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig};
@@ -57,7 +57,7 @@ impl TriggerPlan {
         if total > max_runs as u64 {
             bail!(
                 "refusing to start {total} agent runs ({} prompts × {}): the cap is {max_runs}. \
-                 Lower --runs, trim the prompts, or raise --max-runs / `trigger.max_runs` in \
+                 Lower --runs, trim the prompts, or raise `trigger.max_runs` in \
                  .aptitude.yaml.",
                 self.prompt_count(),
                 self.runs
@@ -382,7 +382,7 @@ pub fn install_skills(ws: &Path, skill: &TriggerSkill, siblings: &[TriggerSkill]
     Ok(())
 }
 
-/// Copy a skill directory, following symlinks, without `.git` or the prompts file.
+/// Copy a skill directory, following symlinks, without `.git`.
 fn copy_skill(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let walker = walkdir::WalkDir::new(src)
         .follow_links(true)
@@ -391,9 +391,6 @@ fn copy_skill(src: &Path, dst: &Path) -> anyhow::Result<()> {
     for entry in walker {
         let entry = entry.with_context(|| format!("Failed to walk {}", src.display()))?;
         let rel = entry.path().strip_prefix(src).unwrap_or(entry.path());
-        if rel == Path::new(PROMPTS_FILE) {
-            continue;
-        }
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
             std::fs::create_dir_all(&target)?;
@@ -521,7 +518,7 @@ mod tests {
         let two = plan(8, 8, 3, 2);
         assert_eq!(two.total_runs(), 96);
         let err = two.check_budget(60).unwrap_err().to_string();
-        assert!(err.contains("96") && err.contains("60") && err.contains("--max-runs"), "{err}");
+        assert!(err.contains("96") && err.contains("60") && err.contains("trigger.max_runs"), "{err}");
         assert_eq!(jobs(&two).len(), 96);
     }
 
@@ -647,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn installs_skill_without_prompts_file() {
+    fn installs_skill_and_siblings() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trigger/repo");
         let all = super::super::skills::find_skills(&root).unwrap();
         let greeter = all.iter().find(|s| s.name == "greeter").unwrap();
@@ -655,7 +652,7 @@ mod tests {
         install_skills(ws.path(), greeter, &all).unwrap();
         let base = ws.path().join(".claude/skills");
         assert!(base.join("greeter/SKILL.md").is_file());
-        assert!(!base.join("greeter").join(PROMPTS_FILE).exists());
+        assert!(base.join("dir-named/SKILL.md").is_file() && !base.join("greeter/tests").exists());
         assert!(base.join("dir-named/SKILL.md").is_file());
     }
 
@@ -683,7 +680,7 @@ mod tests {
         let plan = TriggerPlan { skills: vec![(skill, prompts)], runs: 1 };
         let opts = TriggerRunOptions { max_turns: 3, model: Some("haiku".into()), ..Default::default() };
         let report = execute(&plan, &opts, &|_, _| {}).unwrap();
-        eprintln!("{}", crate::trigger::render_text(&report));
+        eprintln!("{}", crate::trigger::render_text(&report, &Default::default()));
         let s = &report.skills[0];
         assert_eq!(s.errors(), 0, "{:?}", s.prompts);
         assert_eq!(s.should.runs + s.should_not.runs, 4);

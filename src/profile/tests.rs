@@ -1,6 +1,5 @@
 //! Profile tests on crafted session logs (no real data).
 
-use std::io::Read;
 use std::path::Path;
 
 use serde_json::json;
@@ -77,6 +76,7 @@ fn repo() -> tempfile::TempDir {
     write(&r.join("skills/foo/references/a.md"), "a\n");
     write(&r.join("skills/foo/references/never.md"), "n\n");
     write(&r.join("skills/foo/scripts/run.py"), "print(1)\n");
+    write(&r.join("skills/foo/scripts/__pycache__/run.cpython-314.pyc"), "\0");
     d
 }
 
@@ -93,6 +93,42 @@ fn parse_dedupes_and_splits_turns() {
     assert_eq!(s.base_dirs.get("t1").map(String::as_str), Some("/w/p/skills/foo"));
     assert_eq!(s.turn_after(inv[0].0), 1..5);
     assert!(s.injected["t1"] > 100);
+}
+
+fn sources(projects: &Path, user: bool, runs: bool) -> Sources {
+    Sources { projects: projects.to_path_buf(), user, runs, sessions_glob: None, since: None, chars_per_token: 4.0 }
+}
+
+fn profile_of(root: &Path, sessions: &[super::session::Session], g: collect::Gathered) -> measure::Profile {
+    let model = steering::build(root, &SteeringConfig::default()).unwrap();
+    let skills = steering::discover::skills(root).unwrap();
+    let ctx = Context { root, model: &model, skills: &skills, ledger: &[] };
+    measure::measure(&ctx, sessions, g)
+}
+
+#[test]
+fn static_view_without_sessions() {
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    let p = profile_of(&root, &[], Default::default());
+    assert_eq!(p.sessions.total, 0);
+    assert!(p.skill_files.is_empty());
+    let claude = p.sources.iter().find(|s| s.source == "CLAUDE.md").unwrap();
+    assert_eq!((claude.kind.as_deref(), claude.load.as_deref()), (Some("claude_md"), Some("always")));
+    assert!(claude.measured.is_none());
+    assert_eq!(p.sources[0].source, "CLAUDE.md", "always-loaded first");
+    let foo = p.skills.iter().find(|s| s.skill == "foo").unwrap();
+    assert!(foo.listing_tokens.unwrap() > 0 && foo.body_tokens.unwrap() > 0);
+    assert_eq!((foo.md_files, foo.other_files), (2, 1), "__pycache__ is not counted");
+    assert!(foo.measured.is_none());
+    assert!(p.totals.from_listings > 0);
+
+    let text = super::render::text(&p);
+    assert!(text.contains(": static view"), "{text}");
+    assert!(!text.contains("loaded in") && !text.contains("skill files"), "{text}");
+    assert!(text.ends_with("from skill listings)\n"), "{text}");
+    let json = serde_json::to_value(&p).unwrap();
+    assert!(json.get("items").is_none() && json["skills"][0].get("measured").is_none());
 }
 
 #[test]
@@ -115,84 +151,73 @@ fn measures_loads_skills_and_files() {
         &session_log("/elsewhere"),
     );
 
-    let model = steering::build(&root, &SteeringConfig::default()).unwrap();
-    let skills = steering::discover::skills(&root).unwrap();
-    let names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
-    let src = Sources {
-        projects: projects.path().to_path_buf(),
-        user: true,
-        runs: false,
-        sessions_glob: None,
-        since: None,
-        chars_per_token: 4.0,
-    };
-    let (sessions, g) = collect::gather(&root, &src, &names);
+    let (sessions, g) = collect::gather(&root, &sources(projects.path(), true, false));
     assert_eq!(sessions.len(), 2);
     assert_eq!(g.user_from.len(), 2);
-    let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &[], sections: true };
-    let p = measure::measure(&ctx, &sessions, g);
+    let p = profile_of(&root, &sessions, g);
 
-    let claude = p.loaded.iter().find(|l| l.source == "CLAUDE.md").unwrap();
-    assert_eq!((claude.sessions_loaded, claude.sessions_total, claude.loads), (1, 2, 2));
-    assert_eq!(claude.declared.as_deref(), Some("always"));
-    assert!(claude.disagreement.as_deref().unwrap().contains("1/2"));
-    let agents = p.loaded.iter().find(|l| l.source == "AGENTS.md").unwrap();
+    let claude = p.sources.iter().find(|l| l.source == "CLAUDE.md").unwrap();
+    let m = claude.measured.as_ref().unwrap();
+    assert_eq!((m.sessions_loaded, m.loads), (1, 2));
+    assert_eq!(claude.load.as_deref(), Some("always"));
+    assert!(m.disagreement.as_deref().unwrap().contains("1/2"));
+    let agents = p.sources.iter().find(|l| l.source == "AGENTS.md").unwrap();
     // Root CLAUDE.md exists, so the model declares AGENTS.md on-demand; logs show it loaded.
-    assert!(agents.disagreement.as_deref().unwrap().starts_with("declared on_demand"), "{:?}", agents.disagreement);
+    let d = agents.measured.as_ref().unwrap().disagreement.as_deref().unwrap();
+    assert!(d.starts_with("declared on_demand"), "{d}");
 
     let foo = p.skills.iter().find(|s| s.skill == "foo").unwrap();
-    assert_eq!((foo.listed_sessions, foo.invoked_sessions, foo.invocations, foo.invoked_first), (1, 1, 1, 1));
-    assert_eq!(foo.then_invoked.get("plugin:bar"), Some(&1));
-    assert_eq!(foo.transitive_tokens, Some(20));
+    let fm = foo.measured.as_ref().unwrap();
+    assert_eq!((fm.listed_sessions, fm.invoked_sessions, fm.invocations, fm.invoked_first), (1, 1, 1, 1));
+    assert_eq!(fm.then_invoked.get("plugin:bar"), Some(&1));
+    assert_eq!(fm.transitive_tokens, Some(20));
+    assert!(foo.body_tokens.is_some(), "static columns kept");
     assert!(p.skills.iter().all(|s| s.skill != "plugin:other"), "listed-only outside skills are counted, not listed");
     assert_eq!(p.other_listed, 1);
 
     let files = &p.skill_files[0];
     assert_eq!(files.invocations, 1);
-    let get = |f: &str| files.files.iter().find(|r| r.path == f).unwrap();
-    assert_eq!((get("skills/foo/references/a.md").opened, get("skills/foo/references/a.md").first_opened), (1, 1));
-    assert_eq!(get("skills/foo/scripts/run.py").via.get("Bash-exec"), Some(&1));
-    assert_eq!(get("skills/foo/references/never.md").opened, 0, "opened in a later turn only");
-
-    let secs = p.sections.as_ref().unwrap();
-    let run = secs.iter().find(|s| s.section.ends_with("Run")).unwrap();
-    assert_eq!((run.hot, run.invocations), (1, 1));
-    let unused = secs.iter().find(|s| s.section.ends_with("Unused")).unwrap();
-    assert_eq!(unused.hot, 0);
+    let get = |f: &str| files.files.iter().find(|r| r.path == f);
+    assert_eq!(get("skills/foo/references/a.md").map(|r| (r.opened, r.first_opened)), Some((1, 1)));
+    assert_eq!(get("skills/foo/scripts/run.py").unwrap().via.get("Bash-exec"), Some(&1));
+    assert_eq!(get("skills/foo/references/never.md").unwrap().opened, 0, "opened in a later turn only");
+    assert!(get("skills/foo/SKILL.md").is_none(), "SKILL.md is never listed as not opened");
+    assert!(files.files.iter().all(|r| !r.path.contains("__pycache__")));
 
     let text = super::render::text(&p);
-    assert!(text.contains("not opened in any of 1 invocations"), "{text}");
-    assert!(!text.contains("unused"));
+    assert!(text.contains("not opened in any of 1 invocations: skills/foo/references/never.md"), "{text}");
+    assert!(!text.contains("SKILL.md, ") && !text.contains(".pyc"), "{text}");
+    assert!(text.contains("loaded in"), "{text}");
 
-    let out = tempfile::tempdir().unwrap();
-    let pb = out.path().join("p.pb.gz");
-    super::pprof::write(&p, &model, &pb).unwrap();
-    let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(&pb).unwrap()).read_to_end(&mut raw).unwrap();
-    let s = String::from_utf8_lossy(&raw);
-    for want in ["loads", "tokens", "opens", "invocations", "skills/foo/references/a.md", "skills/foo/SKILL.md#Foo/Run"] {
-        assert!(s.contains(want), "pprof string table lacks {want}");
-    }
+    let model = steering::build(&root, &SteeringConfig::default()).unwrap();
+    let files_view = super::render::files(&p, &model);
+    assert!(files_view.contains("opened in 1/1 invocations"), "{files_view}");
+    assert!(files_view.contains("invoked 1 times"), "{files_view}");
+    assert!(files_view.contains("loaded in 1/2 sessions"), "{files_view}");
 }
 
 #[test]
-fn fallback_scan_matches_project_listing_or_base_dir() {
-    let mk = |listing: serde_json::Value, base: Option<&str>| {
-        let mut l = vec![
-            prompt("u", "2026-11-01T00:00:00.000Z", "/t/aptitude-x", "hi"),
-            line(json!({"type":"attachment","uuid":"a","attachment":{"type":"skill_listing","names":listing}})),
-        ];
-        if let Some(b) = base {
-            l.push(call("c", "2026-11-01T00:00:01.000Z", "t", "Skill", json!({"skill":"foo"})));
-            l.push(meta("m", "2026-11-01T00:00:02.000Z", "t", &format!("Base directory for this skill: {b}\n\nbody")));
-        }
-        parse_texts(Path::new("s"), Origin::Run, &l.join("\n"), &[], 4.0)
-    };
-    let skills = vec!["foo".to_string()];
-    assert!(collect::shows_repo_skill(&mk(json!(["foo", "loop"]), None), &skills));
-    assert!(!collect::shows_repo_skill(&mk(json!(["foo", "p:x"]), None), &skills), "user listing");
-    assert!(collect::shows_repo_skill(&mk(json!(["p:x"]), Some("/t/aptitude-x/.claude/skills/foo")), &skills));
-    assert!(!collect::shows_repo_skill(&mk(json!(["p:x"]), Some("/home/.claude/skills/foo")), &skills));
+fn fallback_scan_keeps_sessions_under_the_repo() {
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    let projects = tempfile::tempdir().unwrap();
+    // A session in a subdirectory of the repo: picked up by the fallback.
+    let sub = format!("{cwd}/skills/foo");
+    write(&projects.path().join(encode_dir(&sub)).join("a.jsonl"), &session_log(&sub));
+    // A temp workspace that installs a skill of the same name: not under the repo.
+    let tmp = "/tmp/aptitude-abc";
+    write(&projects.path().join(encode_dir(tmp)).join("b.jsonl"), &session_log(tmp));
+    // A sibling whose encoded name shares the prefix but whose cwd is elsewhere.
+    write(
+        &projects.path().join(format!("{}-x", encode_dir(&cwd))).join("c.jsonl"),
+        &session_log(&format!("{cwd}-x")),
+    );
+    let (sessions, g) = collect::gather(&root, &sources(projects.path(), false, true));
+    assert_eq!(g.runs_from.as_deref(), Some("fallback-scan"));
+    assert_eq!(sessions.len(), 1, "{:?}", sessions.iter().map(|s| &s.cwd).collect::<Vec<_>>());
+    assert_eq!(sessions[0].cwd.as_deref(), Some(sub.as_str()));
+    assert_eq!(sessions[0].origin, Origin::Run);
 }
 
 #[test]

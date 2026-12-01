@@ -125,9 +125,105 @@ pub fn read(root: &Path) -> Vec<RunRecord> {
         .collect()
 }
 
+/// Where and as what a run is recorded in the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerTarget {
+    /// Project root (`<root>/.aptitude/runs.jsonl`).
+    pub root: PathBuf,
+    /// `run`, `check`, `trigger`.
+    pub source: String,
+}
+
+/// Whether the ledger is on for `root`: `ledger: false` in `.aptitude.yaml` turns it off. A
+/// config that fails to parse leaves it on (the run reports the config error elsewhere).
+pub fn enabled(root: &Path) -> bool {
+    crate::lint::LintConfig::discover(root).map_or(true, |(c, _)| c.ledger != Some(false))
+}
+
+/// Append `record` unless the ledger is off; on failure return a warning instead of failing
+/// the run.
+pub fn append_record(root: &Path, record: &RunRecord) -> Option<String> {
+    if !enabled(root) {
+        return None;
+    }
+    append(root, record).err().map(|e| format!("could not write the run ledger {}: {e:#}", path(root).display()))
+}
+
+/// FNV-1a (32-bit) over `labels` and the contents of `paths` (files, or every file under a
+/// directory in path order; symlinks followed), as 8 hex digits.
+pub fn content_hash(labels: &[&str], paths: &[&Path]) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= *b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0193);
+    };
+    for l in labels {
+        feed(l.as_bytes());
+    }
+    for p in paths {
+        let mut files: Vec<PathBuf> = if p.is_dir() {
+            walkdir::WalkDir::new(p)
+                .follow_links(true)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect()
+        } else {
+            vec![p.to_path_buf()]
+        };
+        files.sort();
+        for f in files {
+            feed(f.strip_prefix(p).unwrap_or(&f).to_string_lossy().as_bytes());
+            feed(&std::fs::read(&f).unwrap_or_default());
+        }
+    }
+    format!("{h:08x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_errors_become_warnings() {
+        let d = tempfile::tempdir().unwrap();
+        // `.aptitude` is a file, so the ledger directory cannot be created.
+        std::fs::write(d.path().join(".aptitude"), "").unwrap();
+        let r = rec(Arm::AsIs, true);
+        let w = append_record(d.path(), &r).unwrap();
+        assert!(w.contains("could not write the run ledger"), "{w}");
+        let ok = tempfile::tempdir().unwrap();
+        assert!(append_record(ok.path(), &r).is_none());
+        assert_eq!(read(ok.path()).len(), 1);
+    }
+
+    #[test]
+    fn ledger_false_turns_it_off() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".aptitude.yaml"), "ledger: false\n").unwrap();
+        assert!(!enabled(d.path()));
+        assert!(append_record(d.path(), &rec(Arm::AsIs, true)).is_none());
+        assert!(!path(d.path()).exists());
+        std::fs::write(d.path().join(".aptitude.yaml"), "ledger: true\n").unwrap();
+        assert!(enabled(d.path()));
+    }
+
+    #[test]
+    fn content_hash_changes_with_content() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("f"), "1").unwrap();
+        let a = content_hash(&["x"], &[d.path()]);
+        assert_eq!(a.len(), 8);
+        assert_eq!(a, content_hash(&["x"], &[d.path()]));
+        assert_ne!(a, content_hash(&["y"], &[d.path()]));
+        std::fs::write(d.path().join("f"), "2").unwrap();
+        assert_ne!(a, content_hash(&["x"], &[d.path()]));
+    }
 
     fn rec(arm: Arm, passed: bool) -> RunRecord {
         RunRecord {

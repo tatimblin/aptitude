@@ -22,6 +22,9 @@ use serde_json::Value;
 
 use crate::parser::{ToolCall, ToolOutcome};
 
+// Moved to `crate::ledger`; re-exported for callers not yet updated.
+pub use crate::ledger::{append_record, content_hash, LedgerTarget};
+
 /// A skill a test installs into its workspace through `context:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledSkill {
@@ -104,12 +107,39 @@ impl InstalledSkill {
 }
 
 /// The name a skill directory is invoked by: `name:` in its `SKILL.md`, else the dir name.
+/// Same rule as [`crate::steering::discover::skills`].
 pub fn skill_name(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
-    crate::trigger::skills::parse_frontmatter(&text)
-        .name
+    crate::steering::markdown::frontmatter(&text)
+        .and_then(|fm| fm.get("name").and_then(|n| n.as_str()).map(str::to_string))
         .filter(|n| !n.trim().is_empty())
         .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// The skills in `set`, a directory of skill directories, as `(name, dir)`. A directory
+/// named `skills` (`.claude/skills` too) is found by [`crate::steering::discover::skills`]
+/// from its parent; any other name is read directly, with the same naming rule.
+#[cfg(feature = "yaml")]
+fn skills_in(set: &Path) -> Vec<(String, PathBuf)> {
+    if set.file_name().is_some_and(|n| n == "skills") {
+        if let Some(root) = set.parent() {
+            let found = crate::steering::discover::skills(root).unwrap_or_default();
+            return found
+                .into_iter()
+                .filter(|s| s.dir.parent() == Some(Path::new("skills")))
+                .map(|s| (s.name, root.join(s.dir)))
+                .collect();
+        }
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(set)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.join("SKILL.md").is_file())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().filter_map(|d| Some((skill_name(&d)?, d))).collect()
 }
 
 /// The skills a test's `context:` installs: entries whose workspace path is
@@ -133,21 +163,14 @@ pub fn installed_skills(
                 None => continue,
             },
         };
-        let dirs: Vec<PathBuf> = if ws == skills_dir {
-            std::fs::read_dir(&source)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.join("SKILL.md").is_file())
-                .collect()
+        let dirs: Vec<(String, PathBuf)> = if ws == skills_dir {
+            skills_in(&source)
         } else if ws.parent() == Some(skills_dir.as_path()) {
-            vec![source]
+            skill_name(&source).map(|n| (n, source)).into_iter().collect()
         } else {
             continue;
         };
-        for d in dirs {
-            let Some(name) = skill_name(&d) else { continue };
+        for (name, d) in dirs {
             if !out.iter().any(|s| s.name == name) {
                 let source = d.canonicalize().unwrap_or(d);
                 out.push(InstalledSkill { name, source });
@@ -628,22 +651,6 @@ impl Evidence {
     }
 }
 
-/// Where and as what a run is recorded in the ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LedgerTarget {
-    /// Project root (`<root>/.aptitude/runs.jsonl`).
-    pub root: PathBuf,
-    /// `run`, `check`, `trigger`.
-    pub source: String,
-}
-
-/// Append `record`; on failure return a warning instead of failing the run.
-pub fn append_record(root: &Path, record: &crate::ledger::RunRecord) -> Option<String> {
-    crate::ledger::append(root, record)
-        .err()
-        .map(|e| format!("could not write the run ledger {}: {e:#}", crate::ledger::path(root).display()))
-}
-
 /// Unix seconds now.
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -657,42 +664,6 @@ pub fn rel_to(root: &Path, path: &Path) -> PathBuf {
     let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     p.strip_prefix(&root_c).map(Path::to_path_buf).unwrap_or(p)
-}
-
-/// FNV-1a (32-bit) over `labels` and the contents of `paths` (files, or every file under a
-/// directory in path order; symlinks followed), as 8 hex digits.
-pub fn content_hash(labels: &[&str], paths: &[&Path]) -> String {
-    let mut h: u32 = 0x811c_9dc5;
-    let mut feed = |bytes: &[u8]| {
-        for b in bytes {
-            h ^= *b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0100_0193);
-    };
-    for l in labels {
-        feed(l.as_bytes());
-    }
-    for p in paths {
-        let mut files: Vec<PathBuf> = if p.is_dir() {
-            walkdir::WalkDir::new(p)
-                .follow_links(true)
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_file())
-                .map(|e| e.into_path())
-                .collect()
-        } else {
-            vec![p.to_path_buf()]
-        };
-        files.sort();
-        for f in files {
-            feed(f.strip_prefix(p).unwrap_or(&f).to_string_lossy().as_bytes());
-            feed(&std::fs::read(&f).unwrap_or_default());
-        }
-    }
-    format!("{h:08x}")
 }
 
 #[cfg(test)]
@@ -835,46 +806,6 @@ mod tests {
         assert!(rule_matches("Edit(src/**)", &call("Edit", json!({"file_path": "/w/src/a/b.rs"}), None, "x"), Some(w)));
         assert!(!rule_matches("Edit(src/**)", &call("Edit", json!({"file_path": "/w/lib/b.rs"}), None, "x"), Some(w)));
         assert!(wildcard("a*b*c", "a--b--c") && !wildcard("a*b", "a--c"));
-    }
-
-    #[test]
-    fn ledger_errors_become_warnings() {
-        let d = tempfile::tempdir().unwrap();
-        // `.aptitude` is a file, so the ledger directory cannot be created.
-        std::fs::write(d.path().join(".aptitude"), "").unwrap();
-        let rec = crate::ledger::RunRecord {
-            v: crate::ledger::VERSION,
-            ts: now_secs(),
-            source: "run".into(),
-            test_path: "t.yaml".into(),
-            test_name: "t".into(),
-            arm: crate::ledger::Arm::AsIs,
-            steering_hash: "00000000".into(),
-            model: None,
-            session_log: None,
-            passed: true,
-            assertions: vec![],
-            skill_invoked: None,
-            skills_invoked: vec![],
-            tokens: None,
-        };
-        let w = append_record(d.path(), &rec).unwrap();
-        assert!(w.contains("could not write the run ledger"), "{w}");
-        let ok = tempfile::tempdir().unwrap();
-        assert!(append_record(ok.path(), &rec).is_none());
-        assert_eq!(crate::ledger::read(ok.path()).len(), 1);
-    }
-
-    #[test]
-    fn content_hash_changes_with_content() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("f"), "1").unwrap();
-        let a = content_hash(&["x"], &[d.path()]);
-        assert_eq!(a.len(), 8);
-        assert_eq!(a, content_hash(&["x"], &[d.path()]));
-        assert_ne!(a, content_hash(&["y"], &[d.path()]));
-        std::fs::write(d.path().join("f"), "2").unwrap();
-        assert_ne!(a, content_hash(&["x"], &[d.path()]));
     }
 
     #[cfg(feature = "yaml")]

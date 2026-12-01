@@ -28,6 +28,27 @@ const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
 const RESET: &str = "\x1b[0m";
 
+/// Whether stdout gets ANSI color: only on a TTY, and never with `NO_COLOR` set.
+pub fn color_enabled() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// `text` wrapped in the ANSI SGR `code` (e.g. `"32"` green, `"31"` red, `"33"` yellow,
+/// `"2"` dim) when [`color_enabled`], else `text` unchanged. For run evidence, `run` results
+/// and `analyze` output.
+pub fn paint(code: &str, text: &str) -> String {
+    paint_if(color_enabled(), code, text)
+}
+
+/// [`paint`] with the decision made by the caller.
+pub fn paint_if(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}{RESET}")
+    } else {
+        text.to_string()
+    }
+}
+
 // =========================================================================
 // Configuration
 // =========================================================================
@@ -558,6 +579,12 @@ mod tests {
         let result = formatter.format_session_path(path, false);
         assert!(!result.contains("\x1b"));
         assert_eq!(result, "abc-123");
+    }
+
+    #[test]
+    fn test_paint_only_when_enabled() {
+        assert_eq!(paint_if(false, "32", "ok"), "ok");
+        assert_eq!(paint_if(true, "32", "ok"), "\x1b[32mok\x1b[0m");
     }
 
     #[test]

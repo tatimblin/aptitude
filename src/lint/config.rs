@@ -29,6 +29,8 @@ pub struct LintConfig {
     pub trigger: TriggerConfig,
     /// Settings for `aptitude lint --hook`.
     pub hook: HookConfig,
+    /// `false` turns off the run ledger (`.aptitude/runs.jsonl`). Default: on.
+    pub ledger: Option<bool>,
 }
 
 /// Settings for `aptitude lint --hook`. aptitude adds no text of its own: the note is yours.
@@ -52,6 +54,7 @@ impl Default for LintConfig {
             steering: SteeringConfig::default(),
             trigger: TriggerConfig::default(),
             hook: HookConfig::default(),
+            ledger: None,
         }
     }
 }

@@ -111,11 +111,8 @@ fn encode_dir(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// `~/.claude/projects`.
-pub fn default_projects_dir() -> anyhow::Result<PathBuf> {
-    let home = dirs::home_dir().context("could not determine the home directory")?;
-    Ok(home.join(".claude").join("projects"))
-}
+/// Moved to [`crate::profile::session::default_projects_dir`].
+pub use crate::profile::session::default_projects_dir;
 
 /// Read up to `max_sessions` main session files (`<projects>/*/*.jsonl`, never
 /// `subagents/`), newest first, skipping temp-cwd sessions (which do not count toward the

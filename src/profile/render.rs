@@ -1,67 +1,15 @@
-//! Text rendering and ordering of a [`Profile`].
+//! Text rendering of a [`Profile`]: the static view, with measured columns when sessions
+//! were read.
 
 use std::collections::BTreeMap;
 
-use super::measure::Profile;
-
-/// Row order for every table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum SortKey {
-    /// Most sessions / invocations / opens first.
-    #[default]
-    Count,
-    /// Most tokens first.
-    Tokens,
-    /// By name.
-    Name,
-}
-
-/// Sort every table of `p` by `key` and keep at most `top` rows per table (skill files: per
-/// skill).
-pub fn order(p: &mut Profile, key: SortKey, top: Option<usize>) {
-    match key {
-        SortKey::Name => {
-            p.loaded.sort_by(|a, b| a.source.cmp(&b.source));
-            p.skills.sort_by(|a, b| a.skill.cmp(&b.skill));
-            p.skill_files.sort_by(|a, b| a.skill.cmp(&b.skill));
-            for f in &mut p.skill_files {
-                f.files.sort_by(|a, b| a.path.cmp(&b.path));
-            }
-        }
-        SortKey::Count => {
-            p.loaded.sort_by(|a, b| b.sessions_loaded.cmp(&a.sessions_loaded).then(b.loads.cmp(&a.loads)).then(a.source.cmp(&b.source)));
-            p.skills.sort_by(|a, b| b.invocations.cmp(&a.invocations).then(b.listed_sessions.cmp(&a.listed_sessions)).then(a.skill.cmp(&b.skill)));
-            p.skill_files.sort_by(|a, b| b.invocations.cmp(&a.invocations).then(a.skill.cmp(&b.skill)));
-            for f in &mut p.skill_files {
-                f.files.sort_by(|a, b| b.opened.cmp(&a.opened).then(a.path.cmp(&b.path)));
-            }
-            if let Some(s) = &mut p.sections {
-                s.sort_by(|a, b| a.skill.cmp(&b.skill).then(b.hot.cmp(&a.hot)).then(a.line.cmp(&b.line)));
-            }
-        }
-        SortKey::Tokens => {
-            p.loaded.sort_by(|a, b| (b.tokens as usize * b.loads).cmp(&(a.tokens as usize * a.loads)).then(a.source.cmp(&b.source)));
-            p.skills.sort_by(|a, b| {
-                let t = |r: &super::measure::SkillRow| r.injected_tokens.unwrap_or(0) as usize * r.invocations;
-                t(b).cmp(&t(a)).then(a.skill.cmp(&b.skill))
-            });
-            if let Some(s) = &mut p.sections {
-                s.sort_by(|a, b| a.skill.cmp(&b.skill).then(b.tokens.cmp(&a.tokens)));
-            }
-        }
-    }
-    if let Some(n) = top {
-        p.loaded.truncate(n);
-        p.skills.truncate(n);
-        for f in &mut p.skill_files {
-            f.files.truncate(n);
-        }
-    }
-}
+use super::measure::{is_build_artifact, kind_str, load_str, Profile, SkillRow, SourceRow};
+use crate::steering::SteeringModel;
 
 /// A column-aligned table: the first column left-aligned, the rest right-aligned, except
-/// trailing free-text columns from `free` on (left-aligned, not padded).
-fn table(rows: &[Vec<String>], free: usize) -> String {
+/// the columns listed in `left` (left-aligned) and trailing free-text columns from `free`
+/// on (not padded). Each line is prefixed with `indent`.
+fn table(rows: &[Vec<String>], left: &[usize], free: usize, indent: &str) -> String {
     let n = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut w = vec![0usize; n];
     for r in rows {
@@ -77,14 +25,14 @@ fn table(rows: &[Vec<String>], free: usize) -> String {
             .map(|(i, c)| {
                 if i >= free {
                     c.clone()
-                } else if i == 0 {
+                } else if i == 0 || left.contains(&i) {
                     format!("{c:<0$}", w[i])
                 } else {
                     format!("{c:>0$}", w[i])
                 }
             })
             .collect();
-        out.push_str("  ");
+        out.push_str(indent);
         out.push_str(cells.join("  ").trim_end());
         out.push('\n');
     }
@@ -97,124 +45,217 @@ fn counts(m: &BTreeMap<String, usize>) -> String {
     v.iter().map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ")
 }
 
-/// The text report.
-pub fn text(p: &Profile) -> String {
-    let mut o = String::new();
-    o.push_str(&format!(
-        "profile of {}: {} sessions ({} user, {} aptitude runs{})\n",
-        p.root.display(),
-        p.sessions.total,
-        p.sessions.user,
-        p.sessions.runs,
-        p.gathered.runs_from.as_deref().map(|r| format!(" via {r}")).unwrap_or_default()
-    ));
-    o.push_str("All numbers are counts from session logs; tokens are estimates (chars / chars_per_token).\n");
+fn header(p: &Profile) -> String {
+    let mut o = format!("profile of {}", p.root.display());
+    if p.sessions.total == 0 {
+        o.push_str(": static view (no session logs found; --sessions <glob> reads others)\n");
+    } else {
+        o.push_str(&format!(
+            ": {} sessions ({} yours, {} aptitude runs{})\n",
+            p.sessions.total,
+            p.sessions.user,
+            p.sessions.runs,
+            p.gathered.runs_from.as_deref().map(|r| format!(" via {r}")).unwrap_or_default()
+        ));
+        o.push_str("Measured columns are counts from session logs.\n");
+    }
+    o.push_str("Tokens are estimates (chars / steering.chars_per_token).\n");
+    o
+}
 
-    o.push_str("\n1. Loaded steering (instructions and nested_memory attachments)\n");
-    if p.loaded.is_empty() {
+fn totals_line(p: &Profile) -> String {
+    let t = &p.totals;
+    format!(
+        "always loaded: {} tokens ({} from always-loaded files, {} from skill listings)\n",
+        t.always_loaded, t.from_files, t.from_listings
+    )
+}
+
+fn source_cells(r: &SourceRow, measured: bool) -> Vec<String> {
+    let mut v = vec![
+        r.source.clone(),
+        r.kind.clone().unwrap_or_else(|| "-".into()),
+        r.load.clone().unwrap_or_else(|| format!("({})", r.mem_type.as_deref().unwrap_or("outside repo"))),
+        r.tokens.to_string(),
+    ];
+    if measured {
+        match &r.measured {
+            Some(m) => v.extend([
+                m.sessions_loaded.to_string(),
+                m.sessions_startup.to_string(),
+                m.loads.to_string(),
+                m.disagreement.as_ref().map(|d| format!("! {d}")).unwrap_or_default(),
+            ]),
+            None => v.extend([String::new(), String::new(), String::new(), String::new()]),
+        }
+    }
+    v
+}
+
+fn skill_cells(r: &SkillRow, measured: bool) -> Vec<String> {
+    let opt = |t: Option<u32>| t.map_or("-".into(), |t| t.to_string());
+    let mut v = vec![
+        format!("{}{}", r.skill, if r.in_repo { "" } else { " (not in repo)" }),
+        opt(r.listing_tokens),
+        opt(r.body_tokens),
+        if r.in_repo { format!("{} ({})", r.md_files, r.md_tokens) } else { "-".into() },
+        if r.in_repo { r.other_files.to_string() } else { "-".into() },
+    ];
+    if measured {
+        let m = r.measured.clone().unwrap_or_default();
+        let mut then = counts(&m.then_invoked);
+        if !m.trigger_competitors.is_empty() {
+            if !then.is_empty() {
+                then.push_str("; ");
+            }
+            then.push_str(&format!("trigger runs also fired: {}", counts(&m.trigger_competitors)));
+        }
+        v.extend([
+            m.listed_sessions.to_string(),
+            m.invoked_sessions.to_string(),
+            m.invocations.to_string(),
+            if m.invoked_sessions == 0 { "-".into() } else { format!("{}/{}", m.invoked_first, m.invoked_sessions) },
+            opt(m.injected_tokens),
+            opt(m.transitive_tokens),
+            then,
+        ]);
+    }
+    v
+}
+
+/// Unopened files named in full up to this many; beyond it, only counted.
+const NAME_UNOPENED: usize = 5;
+
+/// The default text report.
+pub fn text(p: &Profile) -> String {
+    let measured = p.sessions.total > 0;
+    let mut o = header(p);
+
+    o.push_str(&format!("\nsteering files ({})\n", p.sources.len()));
+    if p.sources.is_empty() {
         o.push_str("  none\n");
     } else {
-        let mut rows = vec![["source", "declared", "loaded in", "at startup", "loads", "tokens", "note"]
-            .map(String::from)
-            .to_vec()];
-        for r in &p.loaded {
-            rows.push(vec![
-                r.source.clone(),
-                r.declared.clone().unwrap_or_else(|| format!("({})", r.mem_type.as_deref().unwrap_or("outside repo"))),
-                format!("{}/{}", r.sessions_loaded, r.sessions_total),
-                r.sessions_startup.to_string(),
-                r.loads.to_string(),
-                r.tokens.to_string(),
-                r.disagreement.as_ref().map(|d| format!("! {d}")).unwrap_or_default(),
-            ]);
+        let mut head = vec!["path", "kind", "load", "tokens"];
+        if measured {
+            head.extend(["loaded in", "at startup", "loads", "note"]);
         }
-        o.push_str(&table(&rows, 6));
+        let mut rows = vec![head.into_iter().map(String::from).collect::<Vec<_>>()];
+        rows.extend(p.sources.iter().map(|r| source_cells(r, measured)));
+        o.push_str(&table(&rows, &[1, 2], if measured { 7 } else { 4 }, "  "));
     }
 
-    o.push_str("\n2. Skills (listed = in a skill_listing; invoked = Skill tool call)\n");
+    o.push_str(&format!("\nskills ({})\n", p.skills.len()));
     if p.skills.is_empty() {
         o.push_str("  none\n");
     } else {
-        let mut rows = vec![[
-            "skill", "listed", "invoked", "calls", "first", "injected", "+transitive", "then invoked",
-        ]
-        .map(String::from)
-        .to_vec()];
-        for r in &p.skills {
-            let mut then = counts(&r.then_invoked);
-            if !r.trigger_competitors.is_empty() {
-                if !then.is_empty() {
-                    then.push_str("; ");
+        let mut head = vec!["skill", "listing", "body", "md files (tokens)", "other files"];
+        if measured {
+            head.extend(["listed", "invoked", "calls", "first", "injected", "+transitive", "then invoked"]);
+        }
+        let mut rows = vec![head.into_iter().map(String::from).collect::<Vec<_>>()];
+        rows.extend(p.skills.iter().map(|r| skill_cells(r, measured)));
+        o.push_str(&table(&rows, &[], if measured { 11 } else { 5 }, "  "));
+        if p.other_listed > 0 {
+            o.push_str(&format!("  + {} other skills listed (not in the repo), never invoked\n", p.other_listed));
+        }
+    }
+
+    if measured {
+        o.push_str("\nskill files (opened in the turn after an invocation: Read, Grep, Bash reads, Bash exec)\n");
+        if p.skill_files.is_empty() {
+            o.push_str("  no repo skill was invoked\n");
+        }
+        for sf in &p.skill_files {
+            o.push_str(&format!("  {} ({} invocations)\n", sf.skill, sf.invocations));
+            let opened: Vec<_> = sf.files.iter().filter(|f| f.opened > 0).collect();
+            let unopened: Vec<&str> = sf.files.iter().filter(|f| f.opened == 0).map(|f| f.path.as_str()).collect();
+            if !opened.is_empty() {
+                let mut rows = vec![["file", "opened", "first", "via"].map(String::from).to_vec()];
+                for f in opened {
+                    rows.push(vec![
+                        f.path.clone(),
+                        format!("{}/{}", f.opened, sf.invocations),
+                        f.first_opened.to_string(),
+                        counts(&f.via),
+                    ]);
                 }
-                then.push_str(&format!("trigger runs also fired: {}", counts(&r.trigger_competitors)));
+                o.push_str(&table(&rows, &[], 3, "    "));
             }
-            rows.push(vec![
-                format!("{}{}", r.skill, if r.in_repo { "" } else { " (not in repo)" }),
-                r.listed_sessions.to_string(),
-                r.invoked_sessions.to_string(),
-                r.invocations.to_string(),
-                if r.invoked_sessions == 0 { "-".into() } else { format!("{}/{}", r.invoked_first, r.invoked_sessions) },
-                r.injected_tokens.map_or("-".into(), |t| t.to_string()),
-                r.transitive_tokens.map_or("-".into(), |t| t.to_string()),
-                then,
-            ]);
-        }
-        o.push_str(&table(&rows, 7));
-    }
-    if p.other_listed > 0 {
-        o.push_str(&format!("  + {} other skills listed (not in the repo), never invoked\n", p.other_listed));
-    }
-
-    o.push_str("\n3. Skill files (opened in the turn after an invocation: Read, Grep, Bash reads, Bash exec)\n");
-    let mut any = false;
-    for sf in &p.skill_files {
-        if sf.files.is_empty() {
-            continue;
-        }
-        any = true;
-        o.push_str(&format!("  {} ({} invocations)\n", sf.skill, sf.invocations));
-        let mut rows = vec![["  file", "opened", "first", "via"].map(String::from).to_vec()];
-        for f in &sf.files {
-            if f.opened == 0 {
-                rows.push(vec![
-                    format!("  {}", f.path),
-                    String::new(),
-                    String::new(),
-                    format!("not opened in any of {} invocations", sf.invocations),
-                ]);
-            } else {
-                rows.push(vec![
-                    format!("  {}", f.path),
-                    format!("{}/{}", f.opened, sf.invocations),
-                    f.first_opened.to_string(),
-                    counts(&f.via),
-                ]);
+            match unopened.len() {
+                0 => {}
+                n if n <= NAME_UNOPENED => {
+                    o.push_str(&format!("    not opened in any of {} invocations: {}\n", sf.invocations, unopened.join(", ")))
+                }
+                n => o.push_str(&format!(
+                    "    {n} files not opened in any of {} invocations (--files lists them)\n",
+                    sf.invocations
+                )),
             }
         }
-        o.push_str(&table(&rows, 3));
-    }
-    if !any {
-        o.push_str("  none\n");
     }
 
-    if let Some(secs) = &p.sections {
-        o.push_str("\n4. Sections (name matching: does a tool call in the invocation's turn mention a command, path, flag or skill the section names?)\n");
-        if secs.is_empty() {
-            o.push_str("  none\n");
-        }
-        let mut rows = vec![["section", "line", "tokens", "mentioned", "matched names"].map(String::from).to_vec()];
-        for s in secs {
-            rows.push(vec![
-                format!("{} › {}", s.skill, s.section),
-                s.line.to_string(),
-                s.tokens.to_string(),
-                if s.names.is_empty() { "no names".into() } else { format!("{}/{}", s.hot, s.invocations) },
-                counts(&s.matched),
-            ]);
-        }
-        if !secs.is_empty() {
-            o.push_str(&table(&rows, 4));
-        }
-    }
+    o.push('\n');
+    o.push_str(&totals_line(p));
     o
+}
+
+/// `--files`: one line per steering file (`path kind load tokens items`, plus `used` when
+/// sessions were read), then the always-loaded total.
+pub fn files(p: &Profile, model: &SteeringModel) -> String {
+    let measured = p.sessions.total > 0;
+    let mut head = vec!["path", "kind", "load", "tokens", "items"];
+    if measured {
+        head.push("used");
+    }
+    let mut rows = vec![head.into_iter().map(String::from).collect::<Vec<_>>()];
+    for s in model.sources.iter().filter(|s| !is_build_artifact(&s.path)) {
+        let path = s.path.to_string_lossy().into_owned();
+        let items = model.items.iter().filter(|i| i.source == s.path).count();
+        let mut row =
+            vec![path.clone(), kind_str(s.kind).to_string(), load_str(&s.load), s.tokens.to_string(), items.to_string()];
+        if measured {
+            row.push(used(p, s.skill.as_deref(), &path, s.kind == crate::steering::SourceKind::Skill));
+        }
+        rows.push(row);
+    }
+    if measured {
+        for r in p.sources.iter().filter(|r| r.kind.is_none()) {
+            let mut row = source_cells(r, false);
+            row.push(String::new());
+            row.push(used(p, None, &r.source, false));
+            rows.push(row);
+        }
+    }
+    let mut out = table(&rows, &[1, 2], 5, "");
+    out.push('\n');
+    out.push_str(&totals_line(p));
+    out
+}
+
+/// The `used` cell of `--files`.
+fn used(p: &Profile, skill: Option<&str>, path: &str, is_skill_md: bool) -> String {
+    let total = p.sessions.total;
+    if let Some(r) = p.sources.iter().find(|r| r.source == path) {
+        return r.measured.as_ref().map_or(String::new(), |m| format!("loaded in {}/{total} sessions", m.sessions_loaded));
+    }
+    let Some(skill) = skill else { return String::new() };
+    let invocations = p
+        .skills
+        .iter()
+        .find(|r| r.skill == skill)
+        .and_then(|r| r.measured.as_ref())
+        .map_or(0, |m| m.invocations);
+    if is_skill_md {
+        return format!("invoked {invocations} times");
+    }
+    if invocations == 0 {
+        return "-".into();
+    }
+    let opened = p
+        .skill_files
+        .iter()
+        .find(|f| f.skill == skill)
+        .and_then(|f| f.files.iter().find(|r| r.path == path))
+        .map_or(0, |r| r.opened);
+    format!("opened in {opened}/{invocations} invocations")
 }

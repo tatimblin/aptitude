@@ -1,5 +1,6 @@
-//! Turning sessions into the profile's measurements. Counts only: nothing here judges
-//! whether a number is good or bad.
+//! Building the profile: the steering model's static view (sources, load mode, tokens) plus,
+//! when sessions were read, what they measured. Counts only: nothing here judges whether a
+//! number is good or bad.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -10,33 +11,34 @@ use serde_json::Value;
 use super::session::{Call, LoadHow, Origin, Session};
 use crate::fluent::shell_reads::bash_reads;
 use crate::paths::{normalize_lexical, relativize_with, workdir_forms};
-use crate::steering::{ItemKind, Load, RefKind, SkillDir, SourceKind, SteeringModel};
+use crate::steering::{Load, SkillDir, Source, SourceKind, SteeringModel};
 use crate::trigger::detect::skill_matches;
 
 /// Profile format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
-/// The whole profile.
+/// The whole profile: a summary, not the item model (`aptitude lint` owns items).
 #[derive(Debug, Clone, Serialize)]
 pub struct Profile {
     /// Format version ([`VERSION`]).
     pub version: u32,
     /// Repo root.
     pub root: PathBuf,
-    /// Session counts.
+    /// Session counts (all zero for the static view).
     pub sessions: SessionCounts,
     /// Where sessions were read from.
     pub gathered: super::collect::Gathered,
-    /// Section 1: steering files that entered context.
-    pub loaded: Vec<LoadedRow>,
-    /// Section 2: skills listed or invoked.
+    /// What loads into every session.
+    pub totals: Totals,
+    /// Non-skill steering files (CLAUDE.md, rules, AGENTS.md, settings), plus files from
+    /// outside the repo that the sessions show loading.
+    pub sources: Vec<SourceRow>,
+    /// The repo's skills, plus any other skill the sessions invoked.
     pub skills: Vec<SkillRow>,
     /// Skills listed in some session but neither in the repo nor invoked (not in `skills`).
     pub other_listed: usize,
-    /// Section 3: files of the repo's skills, per skill.
+    /// Files of the repo's skills opened after an invocation, per skill invoked at least once.
     pub skill_files: Vec<SkillFiles>,
-    /// Section 4 (`--sections`): name matching per SKILL.md section.
-    pub sections: Option<Vec<SectionRow>>,
 }
 
 /// How many sessions were read.
@@ -50,28 +52,48 @@ pub struct SessionCounts {
     pub total: usize,
 }
 
-/// One steering source that loaded (or that the model says could load).
+/// Tokens loaded into every session, from the model.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Totals {
+    /// `from_files + from_listings`.
+    pub always_loaded: u32,
+    /// Always-loaded files.
+    pub from_files: u32,
+    /// Skill listing entries (name + description).
+    pub from_listings: u32,
+}
+
+/// One steering file.
 #[derive(Debug, Clone, Serialize)]
-pub struct LoadedRow {
-    /// Repo-relative path, `~/...` for home files, or the absolute path as logged.
+pub struct SourceRow {
+    /// Repo-relative path, `~/...` for home files, `workspace:...` for run-workspace files,
+    /// or the absolute path as logged.
     pub source: String,
-    /// The path is a source of the steering model.
-    pub in_repo: bool,
+    /// Source kind from the model; `None` outside the repo.
+    pub kind: Option<String>,
+    /// Declared load mode from the model; `None` outside the repo.
+    pub load: Option<String>,
     /// Memory type from the log (`Project`, `User`, `AutoMem`, ...), first seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_type: Option<String>,
-    /// Declared load mode from the steering model (`aptitude model`), if a repo source.
-    pub declared: Option<String>,
+    /// Estimated tokens: the model's estimate, or the largest measured load outside the repo.
+    pub tokens: u32,
+    /// Measured loads, when sessions were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured: Option<LoadUse>,
+}
+
+/// How often a steering file loaded.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LoadUse {
     /// Sessions in which it loaded at least once.
     pub sessions_loaded: usize,
-    /// Sessions read.
-    pub sessions_total: usize,
     /// Sessions in which it loaded at startup (`instructions`).
     pub sessions_startup: usize,
     /// Times it entered context (re-attachments after compaction count again).
     pub loads: usize,
-    /// Estimated tokens per load (largest seen).
-    pub tokens: u32,
     /// Where the measured loads disagree with the declared mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disagreement: Option<String>,
 }
 
@@ -82,6 +104,24 @@ pub struct SkillRow {
     pub skill: String,
     /// A skill of this repo.
     pub in_repo: bool,
+    /// Tokens of the listing entry (loaded in every session); `None` outside the repo.
+    pub listing_tokens: Option<u32>,
+    /// Tokens of SKILL.md (loaded on invoke); `None` outside the repo.
+    pub body_tokens: Option<u32>,
+    /// Markdown files besides SKILL.md (loaded on demand).
+    pub md_files: usize,
+    /// Their tokens.
+    pub md_tokens: u32,
+    /// Other files (scripts, assets).
+    pub other_files: usize,
+    /// Measured use, when sessions were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured: Option<SkillUse>,
+}
+
+/// How a skill was listed and invoked.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SkillUse {
     /// Sessions whose skill listing named it.
     pub listed_sessions: usize,
     /// Sessions in which it was invoked.
@@ -92,11 +132,11 @@ pub struct SkillRow {
     pub invoked_first: usize,
     /// Median estimated tokens of the injected body, if any injection was seen.
     pub injected_tokens: Option<u32>,
-    /// Skills invoked later in the same turn, with counts (transitive cost).
-    pub then_invoked: BTreeMap<String, usize>,
     /// Sum of the median injected tokens of `then_invoked`, weighted by count, per
     /// invocation of this skill.
     pub transitive_tokens: Option<u32>,
+    /// Skills invoked later in the same turn, with counts (transitive cost).
+    pub then_invoked: BTreeMap<String, usize>,
     /// Trigger runs for this skill (ledger) in which another skill fired, with counts.
     pub trigger_competitors: BTreeMap<String, usize>,
 }
@@ -110,7 +150,8 @@ pub struct SkillFiles {
     pub dir: String,
     /// Invocations measured.
     pub invocations: usize,
-    /// One row per file (SKILL.md included: it is injected, so opens of it are extra reads).
+    /// One row per file, opened ones first. SKILL.md is injected on invoke, so it appears
+    /// only when a turn also opened it; `__pycache__` and `*.pyc` never appear.
     pub files: Vec<FileRow>,
 }
 
@@ -127,29 +168,6 @@ pub struct FileRow {
     pub via: BTreeMap<String, usize>,
 }
 
-/// One SKILL.md section (`--sections`).
-#[derive(Debug, Clone, Serialize)]
-pub struct SectionRow {
-    /// Skill name.
-    pub skill: String,
-    /// Repo-relative SKILL.md path.
-    pub source: String,
-    /// Heading path (`A › B`), or `(top)`.
-    pub section: String,
-    /// First line of the section.
-    pub line: u32,
-    /// Names the section mentions (commands, paths, scripts, flags, skills).
-    pub names: Vec<String>,
-    /// Invocations whose turn's tool calls mention at least one of the names.
-    pub hot: usize,
-    /// Invocations measured.
-    pub invocations: usize,
-    /// The names that matched, with invocation counts.
-    pub matched: BTreeMap<String, usize>,
-    /// Estimated tokens of the section.
-    pub tokens: u32,
-}
-
 /// Inputs besides the sessions.
 pub struct Context<'a> {
     /// Repo root (canonical).
@@ -160,11 +178,10 @@ pub struct Context<'a> {
     pub skills: &'a [SkillDir],
     /// Run ledger records (for trigger competitors).
     pub ledger: &'a [crate::ledger::RunRecord],
-    /// Compute section 4.
-    pub sections: bool,
 }
 
-fn load_str(l: &Load) -> String {
+/// Declared load mode as shown in the profile.
+pub fn load_str(l: &Load) -> String {
     match l {
         Load::Always => "always".into(),
         Load::OnRead { dir } => format!("on_read {}/", dir.display()),
@@ -173,6 +190,47 @@ fn load_str(l: &Load) -> String {
         Load::OnDemand => "on_demand".into(),
         Load::Unknown => "unknown".into(),
     }
+}
+
+/// Source kind as shown in the profile.
+pub fn kind_str(k: SourceKind) -> &'static str {
+    match k {
+        SourceKind::ClaudeMd => "claude_md",
+        SourceKind::ClaudeRules => "claude_rules",
+        SourceKind::Skill => "skill",
+        SourceKind::SkillFile => "skill_file",
+        SourceKind::AgentsMd => "agents_md",
+        SourceKind::Settings => "settings",
+    }
+}
+
+/// Build artifacts that are never steering: `__pycache__/` and `*.pyc`.
+pub fn is_build_artifact(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "__pycache__")
+        || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pyc"))
+}
+
+fn is_skill_kind(k: SourceKind) -> bool {
+    matches!(k, SourceKind::Skill | SourceKind::SkillFile)
+}
+
+/// The always-loaded totals of `model`.
+pub fn totals(model: &SteeringModel) -> Totals {
+    let from_files: u32 = model.sources.iter().filter(|s| s.load == Load::Always).map(|s| s.tokens).sum();
+    let from_listings: u32 = model
+        .sources
+        .iter()
+        .filter_map(|s| match s.load {
+            Load::OnInvoke { listed_tokens } => Some(listed_tokens),
+            _ => None,
+        })
+        .sum();
+    Totals { always_loaded: from_files + from_listings, from_files, from_listings }
+}
+
+/// The steering sources shown in the profile: every model source except build artifacts.
+pub fn shown_sources(model: &SteeringModel) -> impl Iterator<Item = &Source> {
+    model.sources.iter().filter(|s| !is_build_artifact(&s.path))
 }
 
 /// Maps logged paths back to repo-relative paths.
@@ -268,8 +326,9 @@ fn median(v: &mut [u32]) -> Option<u32> {
     Some(v[v.len() / 2])
 }
 
-/// Section 1.
-fn loaded(sessions: &[Session], map: &PathMap, model: &SteeringModel) -> Vec<LoadedRow> {
+
+/// The non-skill sources of the model, with measured loads when `sessions` is non-empty.
+fn sources(sessions: &[Session], map: &PathMap, model: &SteeringModel) -> Vec<SourceRow> {
     #[derive(Default)]
     struct Acc {
         sessions: usize,
@@ -277,58 +336,78 @@ fn loaded(sessions: &[Session], map: &PathMap, model: &SteeringModel) -> Vec<Loa
         loads: usize,
         tokens: u32,
         mem_type: Option<String>,
-        in_repo: bool,
     }
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
     for s in sessions {
-        let mut here: BTreeMap<String, (bool, usize)> = BTreeMap::new();
+        let mut here: BTreeMap<String, bool> = BTreeMap::new();
         for l in &s.loads {
-            let (key, repo) = map.key(&l.path, s);
+            let (key, _) = map.key(&l.path, s);
             let a = acc.entry(key.clone()).or_default();
             a.loads += 1;
             a.tokens = a.tokens.max(l.tokens);
-            a.in_repo |= repo;
             if a.mem_type.is_none() {
                 a.mem_type = l.mem_type.clone();
             }
-            let e = here.entry(key).or_default();
-            e.0 |= l.how == LoadHow::Startup;
-            e.1 += 1;
+            *here.entry(key).or_default() |= l.how == LoadHow::Startup;
         }
-        for (k, (startup, _)) in here {
+        for (k, startup) in here {
             let a = acc.get_mut(&k).expect("inserted");
             a.sessions += 1;
             a.startup += usize::from(startup);
         }
     }
-    // Repo instruction sources that never loaded still get a row.
-    for src in &model.sources {
-        if matches!(src.kind, SourceKind::ClaudeMd | SourceKind::ClaudeRules | SourceKind::AgentsMd) {
-            let k = src.path.to_string_lossy().into_owned();
-            acc.entry(k).or_insert_with(|| Acc { in_repo: true, ..Default::default() });
-        }
-    }
     let n = sessions.len();
-    acc.into_iter()
-        .map(|(source, a)| {
-            let model_src = model.source(Path::new(&source));
-            let declared = model_src.map(|s| load_str(&s.load));
-            let tokens = if a.loads == 0 { model_src.map_or(0, |s| s.tokens) } else { a.tokens };
-            let disagreement = model_src.and_then(|m| disagreement(&m.load, a.sessions, a.startup, n));
-            LoadedRow {
-                in_repo: a.in_repo || model_src.is_some(),
-                source,
-                mem_type: a.mem_type,
-                declared,
-                sessions_loaded: a.sessions,
-                sessions_total: n,
-                sessions_startup: a.startup,
-                loads: a.loads,
-                tokens,
-                disagreement,
-            }
+    let measured = |load: Option<&Load>, a: Option<&Acc>| -> Option<LoadUse> {
+        if n == 0 {
+            return None;
+        }
+        let a = a.map_or((0, 0, 0), |a| (a.sessions, a.startup, a.loads));
+        Some(LoadUse {
+            sessions_loaded: a.0,
+            sessions_startup: a.1,
+            loads: a.2,
+            disagreement: load.and_then(|l| disagreement(l, a.0, a.1, n)),
         })
-        .collect()
+    };
+
+    // Model sources: every non-skill source, plus any skill file that loaded as memory.
+    let mut out: Vec<SourceRow> = Vec::new();
+    for src in shown_sources(model) {
+        let key = src.path.to_string_lossy().into_owned();
+        if is_skill_kind(src.kind) && !acc.contains_key(&key) {
+            continue;
+        }
+        let a = acc.remove(&key);
+        out.push(SourceRow {
+            source: key,
+            kind: Some(kind_str(src.kind).to_string()),
+            load: Some(load_str(&src.load)),
+            mem_type: a.as_ref().and_then(|a| a.mem_type.clone()),
+            tokens: src.tokens,
+            // Settings never enter context as memory: nothing to measure.
+            measured: if src.kind == SourceKind::Settings { None } else { measured(Some(&src.load), a.as_ref()) },
+        });
+    }
+    // Always-loaded first, then the rest in model order.
+    out.sort_by_key(|r| r.load.as_deref() != Some("always"));
+    // Files outside the repo, most sessions first.
+    let mut outside: Vec<SourceRow> = acc
+        .into_iter()
+        .map(|(source, a)| SourceRow {
+            source,
+            kind: None,
+            load: None,
+            mem_type: a.mem_type.clone(),
+            tokens: a.tokens,
+            measured: measured(None, Some(&a)),
+        })
+        .collect();
+    outside.sort_by(|a, b| {
+        let k = |r: &SourceRow| r.measured.as_ref().map_or(0, |m| m.sessions_loaded);
+        k(b).cmp(&k(a)).then(a.source.cmp(&b.source))
+    });
+    out.extend(outside);
+    out
 }
 
 /// Measured loads vs the declared mode. `None` when they agree or there are no sessions.
@@ -427,28 +506,18 @@ pub fn bash_execs(cmd: &str) -> Vec<String> {
     out
 }
 
-fn call_text(c: &Call) -> String {
-    let mut t = String::new();
-    if let Value::Object(m) = &c.input {
-        for v in m.values() {
-            if let Some(s) = v.as_str() {
-                t.push_str(s);
-                t.push('\n');
-            }
-        }
-    }
-    t
-}
-
 fn skill_name_of<'a>(param: &str, skills: &'a [SkillDir]) -> Option<&'a SkillDir> {
     skills.iter().find(|s| skill_matches(param, &s.name))
 }
 
-/// Files of a skill dir (repo-relative), skipping dot-dirs.
+
+/// Files of a skill dir (repo-relative), skipping dot-dirs and build artifacts.
 fn skill_dir_files(root: &Path, dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = walkdir::WalkDir::new(root.join(dir))
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| {
+            e.depth() == 0 || !(e.file_name().to_string_lossy().starts_with('.') || is_build_artifact(e.path()))
+        })
         .flatten()
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| e.path().strip_prefix(root).ok().map(|p| p.to_string_lossy().into_owned()))
@@ -457,7 +526,40 @@ fn skill_dir_files(root: &Path, dir: &Path) -> Vec<String> {
     v
 }
 
-/// Build the profile.
+/// Static per-skill numbers from the model, keyed by skill name.
+fn static_skills(model: &SteeringModel) -> BTreeMap<String, SkillRow> {
+    let mut out: BTreeMap<String, SkillRow> = BTreeMap::new();
+    for s in shown_sources(model).filter(|s| is_skill_kind(s.kind)) {
+        let name = s.skill.clone().unwrap_or_else(|| s.path.display().to_string());
+        let row = out.entry(name.clone()).or_insert_with(|| SkillRow {
+            skill: name,
+            in_repo: true,
+            listing_tokens: Some(0),
+            body_tokens: Some(0),
+            md_files: 0,
+            md_tokens: 0,
+            other_files: 0,
+            measured: None,
+        });
+        let is_md = s.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        match (s.kind, &s.load) {
+            (SourceKind::Skill, load) => {
+                *row.body_tokens.get_or_insert(0) += s.tokens;
+                if let Load::OnInvoke { listed_tokens } = load {
+                    *row.listing_tokens.get_or_insert(0) += listed_tokens;
+                }
+            }
+            (_, Load::OnDemand) if is_md => {
+                row.md_files += 1;
+                row.md_tokens += s.tokens;
+            }
+            _ => row.other_files += 1,
+        }
+    }
+    out
+}
+
+/// Build the profile. With no sessions it is the static view of the model.
 pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Gathered) -> Profile {
     let map = PathMap::new(ctx.root, ctx.skills);
     let counts = SessionCounts {
@@ -466,7 +568,7 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
         total: sessions.len(),
     };
 
-    // Section 2 accumulators, keyed by canonical skill name (repo skills by their name).
+    // Skill accumulators, keyed by canonical skill name (repo skills by their name).
     #[derive(Default)]
     struct SkAcc {
         in_repo: bool,
@@ -488,11 +590,9 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
         sk.entry(s.name.clone()).or_default().in_repo = true;
     }
 
-    // Section 3 accumulators: skill → file → (opened, first, via).
+    // Skill files: skill → file → row.
     let mut files: HashMap<String, BTreeMap<String, FileRow>> = HashMap::new();
     let mut file_invocations: HashMap<String, usize> = HashMap::new();
-    // Section 4: skill → per-invocation turn texts.
-    let mut turn_texts: HashMap<String, Vec<String>> = HashMap::new();
 
     for s in sessions {
         let mut listed_here: BTreeSet<String> = BTreeSet::new();
@@ -525,12 +625,11 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
                     }
                 }
             }
-            // Sections 3 and 4 for repo skills.
+            // Files opened, for repo skills.
             let Some(dir) = skill_name_of(param, ctx.skills) else { continue };
             *file_invocations.entry(dir.name.clone()).or_insert(0) += 1;
             let rows = files.entry(dir.name.clone()).or_default();
             let mut seen: BTreeSet<String> = BTreeSet::new();
-            let mut texts = String::new();
             for j in turn {
                 let c = &s.calls[j];
                 if c.name == "Skill" && j != *i {
@@ -539,10 +638,9 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
                         break;
                     }
                 }
-                texts.push_str(&call_text(c));
                 for (p, via) in opened_paths(c, s.cwd.as_deref()) {
                     let Some((owner, rel)) = map.skill_file(&p) else { continue };
-                    if owner.name != dir.name || !ctx.root.join(&rel).is_file() {
+                    if owner.name != dir.name || is_build_artifact(Path::new(&rel)) || !ctx.root.join(&rel).is_file() {
                         continue;
                     }
                     let first = seen.is_empty();
@@ -561,7 +659,6 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
                     }
                 }
             }
-            turn_texts.entry(dir.name.clone()).or_default().push(texts);
         }
         for k in listed_here {
             sk.entry(k).or_default().listed += 1;
@@ -584,7 +681,9 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
     let medians: HashMap<String, Option<u32>> =
         sk.iter().map(|(k, a)| (k.clone(), median(&mut a.injected.clone()))).collect();
     let other_listed = sk.values().filter(|a| !a.in_repo && a.invocations == 0).count();
-    let skills: Vec<SkillRow> = sk
+    let mut statics = static_skills(ctx.model);
+    let measured = !sessions.is_empty();
+    let mut skills: Vec<SkillRow> = sk
         .into_iter()
         .filter(|(_, a)| a.in_repo || a.invocations > 0)
         .map(|(k, mut a)| {
@@ -598,113 +697,74 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
                     .sum();
                 Some((sum / a.invocations as u64) as u32)
             };
-            SkillRow {
-                trigger_competitors: competitors.remove(&k).unwrap_or_default(),
-                skill: k,
-                in_repo: a.in_repo,
+            let usage = SkillUse {
                 listed_sessions: a.listed,
                 invoked_sessions: a.invoked_sessions,
                 invocations: a.invocations,
                 invoked_first: a.first,
                 injected_tokens: median(&mut a.injected),
-                then_invoked: a.then,
                 transitive_tokens: transitive,
-            }
+                then_invoked: a.then,
+                trigger_competitors: competitors.remove(&k).unwrap_or_default(),
+            };
+            let mut row = statics.remove(&k).unwrap_or_else(|| SkillRow {
+                skill: k.clone(),
+                in_repo: a.in_repo,
+                listing_tokens: None,
+                body_tokens: None,
+                md_files: 0,
+                md_tokens: 0,
+                other_files: 0,
+                measured: None,
+            });
+            row.measured = measured.then_some(usage);
+            row
         })
         .collect();
+    if measured {
+        skills.sort_by(|a, b| {
+            let k = |r: &SkillRow| r.measured.as_ref().map_or((0, 0), |m| (m.invocations, m.listed_sessions));
+            k(b).cmp(&k(a)).then(b.in_repo.cmp(&a.in_repo)).then(a.skill.cmp(&b.skill))
+        });
+    }
 
-    let skill_files: Vec<SkillFiles> = ctx
+    let mut skill_files: Vec<SkillFiles> = ctx
         .skills
         .iter()
-        .map(|d| {
+        .filter_map(|d| {
+            let invocations = file_invocations.get(&d.name).copied().unwrap_or(0);
+            if invocations == 0 {
+                return None;
+            }
             let mut rows = files.remove(&d.name).unwrap_or_default();
+            let skill_md = d.skill_md.to_string_lossy();
             for f in skill_dir_files(ctx.root, &d.dir) {
-                rows.entry(f.clone()).or_insert_with(|| FileRow {
-                    path: f,
-                    opened: 0,
-                    first_opened: 0,
-                    via: BTreeMap::new(),
-                });
+                // SKILL.md is injected on invoke: never list it as "not opened".
+                if f != skill_md {
+                    rows.entry(f.clone()).or_insert_with(|| FileRow {
+                        path: f,
+                        opened: 0,
+                        first_opened: 0,
+                        via: BTreeMap::new(),
+                    });
+                }
             }
-            SkillFiles {
-                skill: d.name.clone(),
-                dir: d.dir.to_string_lossy().into_owned(),
-                invocations: file_invocations.get(&d.name).copied().unwrap_or(0),
-                files: rows.into_values().collect(),
-            }
+            let mut files: Vec<FileRow> = rows.into_values().collect();
+            files.sort_by(|a, b| b.opened.cmp(&a.opened).then(a.path.cmp(&b.path)));
+            Some(SkillFiles { skill: d.name.clone(), dir: d.dir.to_string_lossy().into_owned(), invocations, files })
         })
         .collect();
-
-    let sections = ctx.sections.then(|| sections(ctx, &turn_texts));
+    skill_files.sort_by(|a, b| b.invocations.cmp(&a.invocations).then(a.skill.cmp(&b.skill)));
 
     Profile {
         version: VERSION,
         root: ctx.root.to_path_buf(),
         sessions: counts,
         gathered,
-        loaded: loaded(sessions, &map, ctx.model),
+        totals: totals(ctx.model),
+        sources: sources(sessions, &map, ctx.model),
         skills,
         other_listed,
         skill_files,
-        sections,
     }
-}
-
-/// Section 4: per SKILL.md section, the names it mentions and how many invocation turns
-/// mention any of them.
-fn sections(ctx: &Context, turns: &HashMap<String, Vec<String>>) -> Vec<SectionRow> {
-    let flag = regex::Regex::new(r"(?:^|[\s`(])(--[a-z][a-z0-9-]{2,})").expect("valid regex");
-    let mut out = Vec::new();
-    for d in ctx.skills {
-        let texts = turns.get(&d.name).map(Vec::as_slice).unwrap_or(&[]);
-        let mut groups: BTreeMap<(u32, String), (BTreeSet<String>, u32)> = BTreeMap::new();
-        let mut first_line: BTreeMap<String, u32> = BTreeMap::new();
-        for it in ctx.model.items.iter().filter(|i| i.source == d.skill_md) {
-            if it.kind == ItemKind::Frontmatter {
-                continue;
-            }
-            let sec = if it.section.is_empty() { "(top)".to_string() } else { it.section.join(" › ") };
-            let line = *first_line.entry(sec.clone()).or_insert(it.lines.0);
-            let g = groups.entry((line, sec)).or_default();
-            g.1 += it.tokens;
-            for r in &it.refs {
-                if matches!(r.kind, RefKind::Url) || r.value.len() < 3 {
-                    continue;
-                }
-                let v = match r.kind {
-                    RefKind::Path | RefKind::Script => r.value.trim_start_matches("./").to_string(),
-                    _ => r.value.clone(),
-                };
-                g.0.insert(v);
-            }
-            for c in flag.captures_iter(&it.text) {
-                g.0.insert(c[1].to_string());
-            }
-        }
-        for ((line, section), (names, tokens)) in groups {
-            let mut matched: BTreeMap<String, usize> = BTreeMap::new();
-            let mut hot = 0;
-            for t in texts {
-                let hits: Vec<&String> = names.iter().filter(|n| t.contains(n.as_str())).collect();
-                if !hits.is_empty() {
-                    hot += 1;
-                }
-                for h in hits {
-                    *matched.entry(h.clone()).or_insert(0) += 1;
-                }
-            }
-            out.push(SectionRow {
-                skill: d.name.clone(),
-                source: d.skill_md.to_string_lossy().into_owned(),
-                section,
-                line,
-                names: names.into_iter().collect(),
-                hot,
-                invocations: texts.len(),
-                matched,
-                tokens,
-            });
-        }
-    }
-    out
 }

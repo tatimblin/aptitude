@@ -79,6 +79,17 @@ pub fn installed_line(i: &super::collect::Installed) -> String {
         plural(i.scanned, "session log"),
         i.days_of_logs,
     );
+    for m in &i.via_cache {
+        let at = if m.commit == "worktree" { "the working tree".to_string() } else { format!("repo@{}", m.commit) };
+        o.push_str(&format!("  {}: {} via plugin cache (matches {at})\n", m.skill, plural(m.invocations, "invocation")));
+    }
+    if i.cache_unmatched > 0 {
+        o.push_str(&format!(
+            "  {} plugin-cache {} named a repo skill but matched no version of its SKILL.md (not counted)\n",
+            i.cache_unmatched,
+            if i.cache_unmatched == 1 { "copy" } else { "copies" }
+        ));
+    }
     if i.sessions > 0 && i.project_names.is_empty() {
         o.push_str("  (--show-projects names them)\n");
     }

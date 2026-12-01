@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [features]
 default = ["yaml", "kiro"]
-yaml = ["dep:serde_yaml"]
+yaml = ["dep:serde_yaml", "dep:flate2"]
 kiro = ["dep:rusqlite"]
 
 [dependencies]
@@ -38,6 +38,7 @@ async-trait = "0.1"
 rusqlite = { version = "0.31", features = ["bundled"], optional = true }
 uuid = { version = "1.29.3", features = ["v4"] }
 tempfile = "3"
+flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 proptest = "1"

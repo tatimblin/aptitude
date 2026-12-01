@@ -45,6 +45,11 @@ pub struct ProfileArgs {
     #[arg(long, requires = "installed")]
     pub show_projects: bool,
 
+    /// Also write a pprof profile (gzipped protobuf) to this file: skill › file › headings ›
+    /// item stacks; open with `go tool pprof -http=: FILE` from the repo root
+    #[arg(long, value_name = "FILE")]
+    pub pprof: Option<PathBuf>,
+
     /// Claude Code projects dir (default: ~/.claude/projects)
     #[arg(long, hide = true)]
     pub projects_dir: Option<PathBuf>,
@@ -97,6 +102,10 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
     let profile = measure::measure(&ctx, &sessions, gathered);
+    if let Some(out) = &args.pprof {
+        crate::profile::pprof::write(&profile, &model, &skills, scfg.chars_per_token, out)?;
+        eprintln!("wrote {} (open it from the repo root: go tool pprof -http=: {})", out.display(), out.display());
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&profile)?);
     } else if args.files {

@@ -170,9 +170,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Render placeholders in the text files under `root` (skipping `.git`). With `files`, only
-/// paths (relative to `root`) matching one of those globs are rendered. Files that are not
-/// UTF-8 are left alone. Returns how many files changed.
+/// Render placeholders in the text files under `root` (skipping `.git`), and in file names
+/// (`log/{{today-3d}}.md` becomes `log/2026-11-27.md`). With `files`, only paths (relative to
+/// `root`, before renaming) matching one of those globs are rendered. Files that are not
+/// UTF-8 keep their content but are still renamed. Returns how many files changed.
 pub fn render_tree(root: &Path, files: Option<&[String]>, now: i64) -> anyhow::Result<usize> {
     let patterns = match files {
         Some(globs) => Some(
@@ -189,6 +190,7 @@ pub fn render_tree(root: &Path, files: Option<&[String]>, now: i64) -> anyhow::R
         require_literal_leading_dot: false,
     };
     let mut changed = 0;
+    let mut renames = Vec::new();
     let walker = walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| e.file_name() != ".git");
@@ -204,6 +206,12 @@ pub fn render_tree(root: &Path, files: Option<&[String]>, now: i64) -> anyhow::R
                 continue;
             }
         }
+        if let Some(name) = entry.file_name().to_str().filter(|n| n.contains("{{")) {
+            let new_name = render(name, now);
+            if new_name != name && !new_name.contains('/') {
+                renames.push((entry.path().to_path_buf(), entry.path().with_file_name(new_name)));
+            }
+        }
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
         if !text.contains("{{") {
             continue;
@@ -214,6 +222,14 @@ pub fn render_tree(root: &Path, files: Option<&[String]>, now: i64) -> anyhow::R
                 .with_context(|| format!("Failed to write {}", entry.path().display()))?;
             changed += 1;
         }
+    }
+    for (from, to) in renames {
+        if to.exists() {
+            anyhow::bail!("template: renaming {} would overwrite {}", from.display(), to.display());
+        }
+        std::fs::rename(&from, &to)
+            .with_context(|| format!("Failed to rename {}", from.display()))?;
+        changed += 1;
     }
     Ok(changed)
 }
@@ -305,5 +321,16 @@ mod tests {
         assert_eq!(std::fs::read(r.join("bin.dat")).unwrap(), [0xff, 0xfe, b'{', b'{']);
 
         assert!(render_tree(r, Some(&["[".to_string()]), NOW).is_err());
+    }
+
+    #[test]
+    fn render_tree_renames_dated_file_names() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("log")).unwrap();
+        std::fs::write(d.path().join("log/{{today-3d}}.md"), "on {{today-3d}}").unwrap();
+        render_tree(d.path(), None, NOW).unwrap();
+        let p = d.path().join("log/2026-11-27.md");
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "on 2026-11-27");
+        assert!(!d.path().join("log/{{today-3d}}.md").exists());
     }
 }

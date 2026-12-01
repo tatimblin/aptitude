@@ -125,6 +125,10 @@ absolute path inline, never set a variable.
 The other assertions kept passing. In an interactive session, each of those
 failed calls is a permission prompt the user has to answer.
 
+Seven other skills in the same repo used the same shell-variable pattern. On the
+two that have tests exercising their scripts (n=3 per arm), the same fix took
+denied calls from 0.3 and 1.7 per run to 0 and cut weighted tokens 10% and 6%.
+
 ## What you can assert
 
 ```yaml

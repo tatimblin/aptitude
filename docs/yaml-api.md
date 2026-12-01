@@ -725,17 +725,26 @@ context gets a label (names for measurements, not verdicts):
 
 | Label | Meaning |
 |---|---|
-| `discriminates` | The rates differ by at least `stats.min_gap` (default 0.5). |
+| `discriminates` | The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`. |
 | `guard` | Passes in every run of both arms (typically `called: false`). |
-| `fails in both` / `no gap` | Neither. |
-| `insufficient data` | Fewer than `stats.min_runs` (default 2) runs in an arm. |
+| `fails in both` | Fails in every run of both arms. |
+| `no gap` | The pass rates differ by less than `stats.min_gap`. |
+| `insufficient data` | Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`. |
 | `invocation-proxy` | Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired. |
+| `changed` | `run --without` item column: as-is vs without the item measures as `discriminates`. |
+| `unchanged` | `run --without` item column: both arms have enough runs and as-is vs without the item does not measure as `discriminates`. |
 
-Each test also shows its as-is pass rate over the last `stats.last` (default 10) runs,
-marked `FLAKY` when it is strictly between 0 and 1.
+Defaults: `stats.min_gap` 0.5, `stats.min_runs` 3 runs per arm, `stats.max_p` 0.2. Output
+prints a legend of the labels that appear, every measurement shows `n=<runs>/arm` (marked
+`low n` below 5) and the Fisher p, and `--json` gives each label as `{name, why}`.
+
+Each test also shows its as-is pass rate over the last `stats.last` (default 10) runs on the
+current steering, marked `FLAKY` when it is strictly between 0 and 1. As-is runs of earlier
+steering are summarized on the same line ("earlier: 3/3 over 2 versions (latest <hash>, 3d
+ago)") and never count toward a label.
 
 ```yaml
-stats: { min_gap: 0.5, min_runs: 2, last: 10 }
+stats: { min_gap: 0.5, min_runs: 3, max_p: 0.2, last: 10 }
 ```
 
 `analyze` evaluates a test against an existing session log, with outcomes and

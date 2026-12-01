@@ -35,7 +35,7 @@ use crate::execute::{execute_test_with_options, RunOptions};
 use crate::experiment::{coverage, edit};
 use crate::ledger::{self, Arm};
 use crate::report::TestReport;
-use crate::stats::{measured_label, StatsConfig, Tally};
+use crate::stats::{fisher_p, measured_label, n_phrase, Label, StatsConfig, Tally};
 use crate::steering::{fnv1a32, Item, Load, SourceKind, SteeringModel, TestRef};
 use crate::workspace::Transform;
 use crate::yaml::{Assertion, ContextEntry, Test, TestOptions};
@@ -44,9 +44,6 @@ pub use crate::ledger::AssertionResult;
 
 /// `source` of the ledger records `run` writes.
 pub const SOURCE: &str = "run";
-
-/// The measured label that lets an assertion show a steering change.
-pub const DISCRIMINATES: &str = "discriminates";
 
 /// Max agent runs in flight at once within one test.
 const PARALLEL_RUNS: usize = 2;
@@ -133,6 +130,9 @@ pub struct RunRecord {
     pub assertions: Vec<AssertionResult>,
     /// Session tokens (deduplicated by message id), when the log was readable.
     pub tokens: Option<u64>,
+    /// Whether an installed skill was invoked (`None`: not recorded or not applicable).
+    #[serde(default)]
+    pub skill_invoked: Option<bool>,
 }
 
 impl RunRecord {
@@ -147,11 +147,12 @@ impl RunRecord {
                 .map(|a| AssertionResult { id: a.id.clone(), passed: a.passed })
                 .collect(),
             tokens,
+            skill_invoked: None,
         }
     }
 
     fn from_ledger(r: &ledger::RunRecord) -> Self {
-        RunRecord { passed: r.passed, assertions: r.assertions.clone(), tokens: r.tokens }
+        RunRecord { passed: r.passed, assertions: r.assertions.clone(), tokens: r.tokens, skill_invoked: r.skill_invoked }
     }
 
     fn assertion_passed(&self, id: &str) -> bool {
@@ -401,27 +402,66 @@ pub struct AssertionRow {
     /// `None` when the without-item arm did not run.
     pub without_item: Option<Tally>,
     /// As-is vs without context ([`measured_label`]).
-    pub context: String,
-    /// As-is vs without the item, when that arm ran.
-    pub item: Option<String>,
+    pub context: Label,
+    /// As-is vs without the item ([`item_label`]: `changed`, `unchanged` or
+    /// `insufficient data`), when that arm ran.
+    pub item: Option<Label>,
     /// The item's terms this assertion checks (information only; see [`overlap`]).
     pub overlap: Vec<String>,
+    /// An `invocation-proxy` ([`crate::stats::invocation_proxies`]): it passes only if the
+    /// skill fired.
+    #[serde(default)]
+    pub proxy: bool,
 }
 
 impl AssertionRow {
     /// It discriminates as-is vs without context, so it can show the item's effect.
     pub fn discriminates(&self) -> bool {
-        self.context == DISCRIMINATES
+        self.context == Label::Discriminates
     }
 
     /// It discriminates and removing the item changed it.
     pub fn changed(&self) -> bool {
-        self.discriminates() && self.item.as_deref() == Some(DISCRIMINATES)
+        self.discriminates() && self.item == Some(Label::Changed)
     }
 
     /// Selectable: discriminates, or not enough data to say.
     fn selectable(&self) -> bool {
-        self.discriminates() || self.context == "insufficient data"
+        self.discriminates() || self.context == Label::InsufficientData
+    }
+
+    /// The context cell: `discriminates`, or `discriminates, invocation-proxy`.
+    fn context_cell(&self) -> String {
+        if self.proxy {
+            format!("{}, {}", self.context, Label::InvocationProxy)
+        } else {
+            self.context.to_string()
+        }
+    }
+
+    /// The labels this row shows, for the legend.
+    fn labels(&self) -> impl Iterator<Item = Label> {
+        [Some(self.context), self.proxy.then_some(Label::InvocationProxy), self.item].into_iter().flatten()
+    }
+}
+
+/// The item column: as-is vs without the item, in its own vocabulary. A measured gap is
+/// `changed`, too few runs (or a single-run gap above `stats.max_p`) is `insufficient data`,
+/// anything else `unchanged`. Never `guard`.
+pub fn item_label(as_is: Tally, without_item: Tally, cfg: &StatsConfig) -> Label {
+    match measured_label(as_is, without_item, cfg) {
+        Label::Discriminates => Label::Changed,
+        Label::InsufficientData => Label::InsufficientData,
+        _ => Label::Unchanged,
+    }
+}
+
+/// Mark the rows of `test` (repo-relative, under `root`) that are invocation proxies.
+fn mark_proxies(root: &Path, test: &Path, rows: &mut [AssertionRow]) {
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let proxies = crate::stats::invocation_proxies(root, test, &ids);
+    for r in rows {
+        r.proxy = proxies.iter().any(|p| id_matches(p, &r.id));
     }
 }
 
@@ -442,9 +482,10 @@ pub fn rows(
             let w = tally(without, &id);
             let v = variant.map(|v| tally(v, &id));
             AssertionRow {
-                context: measured_label(a, w, cfg).to_string(),
-                item: v.map(|v| measured_label(a, v, cfg).to_string()),
+                context: measured_label(a, w, cfg),
+                item: v.map(|v| item_label(a, v, cfg)),
                 overlap: overlap_of(&id),
+                proxy: false,
                 as_is: a,
                 without_context: w,
                 without_item: v,
@@ -456,7 +497,7 @@ pub fn rows(
 
 /// `a: guard; b: no gap`.
 fn labels_phrase(rows: &[AssertionRow]) -> String {
-    rows.iter().map(|r| format!("{}: {}", r.id, r.context)).collect::<Vec<_>>().join("; ")
+    rows.iter().map(|r| format!("{}: {}", r.id, r.context_cell())).collect::<Vec<_>>().join("; ")
 }
 
 /// How one test came out.
@@ -533,22 +574,37 @@ pub fn judge(
 }
 
 /// Pass counts of one discriminating assertion, as-is and without the item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssertionCounts {
     pub assertion: String,
     pub as_is: Tally,
     pub without_item: Tally,
+    /// Two-sided Fisher exact p of as-is vs without the item.
+    pub p: f64,
+}
+
+impl AssertionCounts {
+    pub fn new(assertion: &str, as_is: Tally, without_item: Tally) -> Self {
+        AssertionCounts { assertion: assertion.into(), as_is, without_item, p: fisher_p(as_is, without_item) }
+    }
 }
 
 /// A test whose discriminating assertions did not change, with their counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoChange {
     pub test: PathBuf,
     pub assertions: Vec<AssertionCounts>,
+    /// Every discriminating assertion is an invocation proxy: the skill still fired, which
+    /// says little about the item.
+    #[serde(default)]
+    pub proxy_only: bool,
 }
 
+/// What a no-change verdict adds when every discriminating assertion is an invocation proxy.
+pub const PROXY_ONLY: &str = "the skill still fired; this says little about the item";
+
 /// What removing the item did, over all tests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Verdict {
     /// A discriminating assertion discriminates without the item too.
@@ -559,21 +615,43 @@ pub enum Verdict {
     NotMeasured { reason: String },
 }
 
-/// `(a, b): as-is 2/2, without the item 2/2`, or per assertion when the counts differ.
+/// `(a, b): as-is 2/2, without the item 2/2, p=1.00`, or per assertion when the counts
+/// differ.
 fn counts_phrase(a: &[AssertionCounts]) -> String {
     let ids: Vec<&str> = a.iter().map(|c| c.assertion.as_str()).collect();
     match a.first() {
         Some(f) if a.iter().all(|c| c.as_is == f.as_is && c.without_item == f.without_item) => {
-            format!("({}): as-is {}, without the item {}", ids.join(", "), f.as_is, f.without_item)
+            format!("({}): as-is {}, without the item {}, p={:.2}", ids.join(", "), f.as_is, f.without_item, f.p)
         }
         _ => {
             let per: Vec<String> = a
                 .iter()
-                .map(|c| format!("{}: as-is {}, without the item {}", c.assertion, c.as_is, c.without_item))
+                .map(|c| format!("{}: as-is {}, without the item {}, p={:.2}", c.assertion, c.as_is, c.without_item, c.p))
                 .collect();
             format!("({})", per.join("; "))
         }
     }
+}
+
+/// `; n=3/arm, low n` over the as-is and without-item runs of `counts` (smallest arms).
+fn counts_n<'a>(counts: impl IntoIterator<Item = &'a AssertionCounts>) -> String {
+    let (mut a, mut v) = (u32::MAX, u32::MAX);
+    for c in counts {
+        a = a.min(c.as_is.runs);
+        v = v.min(c.without_item.runs);
+    }
+    if a == u32::MAX {
+        return String::new();
+    }
+    format!("; {}", n_phrase(a, v))
+}
+
+fn no_change_phrase(t: &NoChange) -> String {
+    let mut s = counts_phrase(&t.assertions);
+    if t.proxy_only {
+        s.push_str(&format!(" ({PROXY_ONLY})"));
+    }
+    s
 }
 
 impl Verdict {
@@ -583,18 +661,21 @@ impl Verdict {
             Verdict::Changed { test, assertions } => {
                 let r: Vec<String> = assertions
                     .iter()
-                    .map(|r| format!("\"{}\" ({} -> {})", r.assertion, r.as_is, r.without_item))
+                    .map(|r| format!("\"{}\" ({} -> {}, p={:.2})", r.assertion, r.as_is, r.without_item, r.p))
                     .collect();
-                format!("changed: without the item, {} in {}", r.join(", "), test.display())
+                format!("changed: without the item, {} in {}{}", r.join(", "), test.display(), counts_n(assertions))
             }
-            Verdict::NoChange { tests } => match tests.as_slice() {
-                [t] => format!("no change in discriminating assertions {}", counts_phrase(&t.assertions)),
-                _ => {
-                    let per: Vec<String> =
-                        tests.iter().map(|t| format!("{} {}", t.test.display(), counts_phrase(&t.assertions))).collect();
-                    format!("no change in discriminating assertions of {} tests: {}", tests.len(), per.join("; "))
+            Verdict::NoChange { tests } => {
+                let n = counts_n(tests.iter().flat_map(|t| &t.assertions));
+                match tests.as_slice() {
+                    [t] => format!("no change in discriminating assertions {}{n}", no_change_phrase(t)),
+                    _ => {
+                        let per: Vec<String> =
+                            tests.iter().map(|t| format!("{} {}", t.test.display(), no_change_phrase(t))).collect();
+                        format!("no change in discriminating assertions of {} tests: {}{n}", tests.len(), per.join("; "))
+                    }
                 }
-            },
+            }
             Verdict::NotMeasured { reason } => format!("not measured: {reason}"),
         }
     }
@@ -609,7 +690,7 @@ pub fn decide(outcomes: &[TestOutcome]) -> Verdict {
         o.assertions
             .iter()
             .filter(|a| pred(a))
-            .filter_map(|a| Some(AssertionCounts { assertion: a.id.clone(), as_is: a.as_is, without_item: a.without_item? }))
+            .filter_map(|a| Some(AssertionCounts::new(&a.id, a.as_is, a.without_item?)))
             .collect()
     };
     if let Some(o) = outcomes.iter().find(|o| o.status == TestStatus::Changed) {
@@ -618,7 +699,11 @@ pub fn decide(outcomes: &[TestOutcome]) -> Verdict {
     let measured: Vec<NoChange> = outcomes
         .iter()
         .filter(|o| o.status == TestStatus::NoChange)
-        .map(|o| NoChange { test: o.test.clone(), assertions: counts(o, AssertionRow::discriminates) })
+        .map(|o| NoChange {
+            test: o.test.clone(),
+            assertions: counts(o, AssertionRow::discriminates),
+            proxy_only: o.assertions.iter().filter(|a| a.discriminates()).all(|a| a.proxy),
+        })
         .collect();
     if !measured.is_empty() {
         return Verdict::NoChange { tests: measured };
@@ -825,6 +910,8 @@ pub struct VariantReport {
     pub verdict: Verdict,
     /// Runs per arm.
     pub runs: u32,
+    /// `runs` is below [`crate::stats::LOW_N`].
+    pub low_n: bool,
     /// `covering` (no path) or `path`.
     pub selection: String,
     pub tests: Vec<TestOutcome>,
@@ -908,9 +995,10 @@ impl AssertionTerms {
                 as_is: Tally::default(),
                 without_context: Tally::default(),
                 without_item: None,
-                context: "insufficient data".into(),
+                context: Label::InsufficientData,
                 item: None,
                 overlap: o.clone(),
+                proxy: false,
             })
             .collect()
     }
@@ -932,9 +1020,24 @@ struct TestSetup {
     steering: Steering,
     item_id: String,
     terms: AssertionTerms,
+    /// The repo root (for [`mark_proxies`]).
+    root: PathBuf,
 }
 
 impl TestSetup {
+    /// `Some(N)` when every one of the N as-is runs of this steering that recorded it shows
+    /// no installed skill invoked (N > 0).
+    fn never_invoked(&self, store: &Store) -> Option<usize> {
+        let runs = store.runs(&self.tref.test_path, &Arm::AsIs, &self.steering, usize::MAX);
+        let known: Vec<bool> = runs.iter().filter_map(|r| r.record.skill_invoked).collect();
+        (!known.is_empty() && known.iter().all(|i| !i)).then_some(known.len())
+    }
+
+    /// Why covering selection skips this test before looking at labels.
+    fn skip_reason(&self, store: &Store) -> Option<String> {
+        self.never_invoked(store).map(|n| format!("skill never invoked in {n} as-is run{}", if n == 1 { "" } else { "s" }))
+    }
+
     /// Reusable runs of each arm (at most `n`).
     fn reusable(&self, store: &Store, n: usize) -> [Vec<Reused>; 3] {
         let arm = |k: RunKind| store.runs(&self.tref.test_path, &k.arm(&self.item_id), &self.steering, n);
@@ -948,6 +1051,7 @@ impl TestSetup {
         let variant = (!have[2].is_empty()).then(|| recs(&have[2]));
         let mut rows = rows(&recs(&have[0]), &recs(&have[1]), variant.as_deref(), &|id| self.terms.of(id), cfg);
         rows.extend(self.terms.unmeasured(&rows));
+        mark_proxies(&self.root, &self.tref.test_path, &mut rows);
         rows
     }
 }
@@ -1011,6 +1115,7 @@ pub fn measure(
         target: target_of(item),
         verdict: Verdict::NotMeasured { reason: format!("no aptitude test covers {}", item.source.display()) },
         runs: opts.runs,
+        low_n: opts.runs < crate::stats::LOW_N,
         selection: opts.selection.name().into(),
         tests: Vec::new(),
         skipped: Vec::new(),
@@ -1039,7 +1144,9 @@ pub fn measure(
     let mut selected = Vec::new();
     for s in setups {
         if opts.selection == Selection::Covering {
-            if let Some(reason) = not_selected(&s.prior_rows(&s.reusable(&store, n), &opts.stats)) {
+            let reason =
+                s.skip_reason(&store).or_else(|| not_selected(&s.prior_rows(&s.reusable(&store, n), &opts.stats)));
+            if let Some(reason) = reason {
                 report.skipped.push(SkippedTest { test: s.tref.test_path.clone(), name: s.tref.name.clone(), reason });
                 continue;
             }
@@ -1048,7 +1155,7 @@ pub fn measure(
     }
     if selected.is_empty() && !report.skipped.is_empty() {
         report.verdict = Verdict::NotMeasured {
-            reason: "no covering test has an assertion that discriminates or lacks data; nothing was run \
+            reason: "every covering test was skipped (see \"not run\"); nothing was run \
                      (pass a test path to run it anyway)"
                 .into(),
         };
@@ -1098,6 +1205,7 @@ fn setup_test(
         steering,
         item_id: item.id.clone(),
         terms,
+        root: root.to_path_buf(),
     }))
 }
 
@@ -1124,11 +1232,14 @@ fn run_test(
     let ov = |id: &str| setup.terms.of(id);
     let as_is = arm(RunKind::AsIs)?;
     let without = arm(RunKind::WithoutContext)?;
-    if !rows(&as_is, &without, None, &ov, &opts.stats).iter().any(AssertionRow::discriminates) {
-        return Ok(judge(&setup.tref, &as_is, &without, None, &ov, &opts.stats));
-    }
-    let variant = arm(RunKind::WithoutItem)?;
-    Ok(judge(&setup.tref, &as_is, &without, Some(&variant), &ov, &opts.stats))
+    let mut outcome = if !rows(&as_is, &without, None, &ov, &opts.stats).iter().any(AssertionRow::discriminates) {
+        judge(&setup.tref, &as_is, &without, None, &ov, &opts.stats)
+    } else {
+        let variant = arm(RunKind::WithoutItem)?;
+        judge(&setup.tref, &as_is, &without, Some(&variant), &ov, &opts.stats)
+    };
+    mark_proxies(&setup.root, &setup.tref.test_path, &mut outcome.assertions);
+    Ok(outcome)
 }
 
 /// Make sure `n` runs of `kind` exist: reuse what the ledger has (partial included) and run
@@ -1228,25 +1339,41 @@ fn fmt_opt(t: &Option<Tally>) -> String {
     t.map(|t| t.to_string()).unwrap_or_else(|| "-".into())
 }
 
+/// Width of the context column for `rows`.
+fn context_width<'a>(rows: impl IntoIterator<Item = &'a AssertionRow>) -> usize {
+    rows.into_iter().map(|r| r.context_cell().len()).max().unwrap_or(0).max(17)
+}
+
 /// The test row, then one row per assertion: counts per arm and both labels.
-fn render_rows(s: &mut String, test: &Path, counts: [String; 3], state: &str, rows: &[AssertionRow]) {
+fn render_rows(s: &mut String, test: &Path, counts: [String; 3], state: &str, rows: &[AssertionRow], cw: usize) {
     s.push_str(&format!("  {:<44}  {:>5}  {:>7}  {:>8}  {state}\n", test.display(), counts[0], counts[1], counts[2]));
     for r in rows {
         let over = if r.overlap.is_empty() { String::new() } else { format!("  checks {}", fmt_terms(&r.overlap)) };
         s.push_str(&format!(
-            "      {:<40}  {:>5}  {:>7}  {:>8}  {:<17}  {}{over}\n",
+            "      {:<40}  {:>5}  {:>7}  {:>8}  {:<cw$}  {}{over}\n",
             r.id,
             r.as_is.to_string(),
             r.without_context.to_string(),
             fmt_opt(&r.without_item),
-            r.context,
-            r.item.as_deref().unwrap_or("-"),
+            r.context_cell(),
+            r.item.map(Label::name).unwrap_or("-"),
         ));
     }
 }
 
-fn table_head() -> String {
-    format!("\n  {:<44}  as-is  w/o ctx  w/o item  context            item\n", "test / assertion")
+fn table_head(cw: usize) -> String {
+    format!("\n  {:<44}  as-is  w/o ctx  w/o item  {:<cw$}  item\n", "test / assertion", "context")
+}
+
+/// The legend of the labels `rows` show, and the thresholds behind them.
+fn render_legend<'a>(rows: impl IntoIterator<Item = &'a AssertionRow>, cfg: &StatsConfig) -> String {
+    let mut s = String::from("\n");
+    s.push_str(&crate::stats::legend(rows.into_iter().flat_map(AssertionRow::labels)));
+    s.push_str(&format!(
+        "  (context: as-is vs without context; item: as-is vs without the item; min_gap {}, min_runs {}, max_p {})\n",
+        cfg.min_gap, cfg.min_runs, cfg.max_p
+    ));
+    s
 }
 
 fn render_reuse(stats: &RunStats) -> String {
@@ -1296,23 +1423,27 @@ pub fn render_text(r: &VariantReport) -> String {
     }
     s.push_str(&format!("  {}\n", savings_line(&r.savings)));
     if !r.tests.is_empty() {
-        s.push_str(&table_head());
+        let cw = context_width(r.tests.iter().flat_map(|t| &t.assertions));
+        s.push_str(&table_head(cw));
         for t in &r.tests {
+            let n = || n_phrase(t.as_is.runs, t.without_item.map(|v| v.runs).unwrap_or(0));
+            let proxy_only = {
+                let mut d = t.assertions.iter().filter(|a| a.discriminates()).peekable();
+                d.peek().is_some() && d.all(|a| a.proxy)
+            };
             let state = match &t.status {
-                TestStatus::Changed => "changed".to_string(),
-                TestStatus::NoChange => "no change".to_string(),
+                TestStatus::Changed => format!("changed ({})", n()),
+                TestStatus::NoChange if proxy_only => format!("no change ({}; {PROXY_ONLY})", n()),
+                TestStatus::NoChange => format!("no change ({})", n()),
                 TestStatus::NotMeasured { reason } => format!("not measured: {reason}"),
             };
             let counts = [t.as_is.to_string(), t.without_context.to_string(), fmt_opt(&t.without_item)];
-            render_rows(&mut s, &t.test, counts, &state, &t.assertions);
+            render_rows(&mut s, &t.test, counts, &state, &t.assertions, cw);
         }
-        s.push_str(&format!(
-            "  (labels: as-is vs without context, and as-is vs without the item; min_gap {}, min_runs {})\n",
-            r.stats_config.min_gap, r.stats_config.min_runs
-        ));
+        s.push_str(&render_legend(r.tests.iter().flat_map(|t| &t.assertions), &r.stats_config));
     }
     if !r.skipped.is_empty() {
-        s.push_str("\n  not run (no assertion discriminates or lacks data):\n");
+        s.push_str("\n  not run:\n");
         for k in &r.skipped {
             s.push_str(&format!("    {}: {}\n", k.test.display(), k.reason));
         }
@@ -1552,6 +1683,8 @@ pub struct VariantPlan {
     pub planned_runs: u32,
     pub reused: RunStats,
     pub warnings: Vec<String>,
+    /// Label thresholds used.
+    pub stats_config: StatsConfig,
 }
 
 /// Plan the runs for `item_id` without running anything or writing the ledger.
@@ -1600,7 +1733,7 @@ pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &VariantOpt
         (p.as_is, p.without_context, p.without_item) = (whole(&have[0]), whole(&have[1]), whole(&have[2]));
         p.assertions = setup.prior_rows(&have, &opts.stats);
         if opts.selection == Selection::Covering {
-            p.not_selected = not_selected(&p.assertions);
+            p.not_selected = setup.skip_reason(&store).or_else(|| not_selected(&p.assertions));
         }
         if p.not_selected.is_none() {
             let missing = |i: usize| (n - have[i].len()) as u32;
@@ -1625,6 +1758,7 @@ pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &VariantOpt
         assertion_overlap: union_overlap(&setups, &item_terms),
         item_terms,
         warnings,
+        stats_config: opts.stats,
     })
 }
 
@@ -1643,7 +1777,8 @@ pub fn render_plan_text(p: &VariantPlan) -> String {
         };
         s.push_str(&format!("  tests: {} considered; selection: {sel}\n", p.tests.len()));
         s.push_str(&format!("  {}\n", overlap_line(&p.item_terms, &p.assertion_overlap)));
-        s.push_str(&table_head());
+        let cw = context_width(p.tests.iter().flat_map(|t| &t.assertions));
+        s.push_str(&table_head(cw));
         for t in &p.tests {
             let state = match (&t.not_measurable, &t.not_selected) {
                 (Some(r), _) => format!("not measurable: {r}"),
@@ -1651,8 +1786,9 @@ pub fn render_plan_text(p: &VariantPlan) -> String {
                 (None, None) => format!("selected, up to {} new run(s)", t.planned_runs),
             };
             let counts = [t.as_is.to_string(), t.without_context.to_string(), t.without_item.to_string()];
-            render_rows(&mut s, &t.test, counts, &state, &t.assertions);
+            render_rows(&mut s, &t.test, counts, &state, &t.assertions, cw);
         }
+        s.push_str(&render_legend(p.tests.iter().flat_map(|t| &t.assertions), &p.stats_config));
     }
     for w in &p.warnings {
         s.push_str(&format!("  warning: {w}\n"));
@@ -1676,6 +1812,7 @@ mod tests {
             passed,
             assertions: asserts.iter().map(|(id, p)| AssertionResult { id: id.to_string(), passed: *p }).collect(),
             tokens: None,
+            skill_invoked: None,
         }
     }
 
@@ -1700,26 +1837,30 @@ mod tests {
         Vec::new()
     }
 
+    /// Two runs per arm suffice and a single-run gap counts.
     fn cfg() -> StatsConfig {
-        StatsConfig::default()
+        StatsConfig { min_runs: 2, max_p: 1.0, ..Default::default() }
     }
 
     #[test]
     fn rows_use_the_stats_vocabulary() {
         let r = rows(&recs2(3, 3, 3), &recs2(0, 3, 3), Some(&recs2(0, 3, 3)), &no_overlap, &cfg());
-        assert_eq!((r[0].context.as_str(), r[0].item.as_deref()), ("discriminates", Some("discriminates")));
+        assert_eq!((r[0].context, r[0].item), (Label::Discriminates, Some(Label::Changed)));
         assert!(r[0].changed());
-        assert_eq!((r[1].context.as_str(), r[1].item.as_deref()), ("guard", Some("guard")));
+        // The item column has its own vocabulary: never `guard`.
+        assert_eq!((r[1].context, r[1].item), (Label::Guard, Some(Label::Unchanged)));
         // Failing everywhere; too few runs.
         let r = rows(&recs(0, 2), &recs(0, 2), None, &no_overlap, &cfg());
-        assert_eq!((r[0].context.as_str(), r[0].item.as_deref()), ("fails in both", None));
+        assert_eq!((r[0].context, r[0].item), (Label::FailsInBoth, None));
         let r = rows(&recs(1, 1), &recs(0, 1), None, &no_overlap, &cfg());
-        assert_eq!(r[0].context, "insufficient data");
+        assert_eq!(r[0].context, Label::InsufficientData);
+        let r = rows(&recs(2, 2), &recs(0, 2), Some(&recs(2, 1)), &no_overlap, &cfg());
+        assert_eq!(r[0].item, Some(Label::InsufficientData));
         // A variant run missing an assertion counts as a failure of it.
         let v = vec![rec(true, &[]), rec(true, &[("a", true)])];
         let r = rows(&recs(2, 2), &recs(0, 2), Some(&v), &no_overlap, &cfg());
         assert_eq!(r[0].without_item, Some(c(1, 2)));
-        assert_eq!(r[0].item.as_deref(), Some("discriminates"));
+        assert_eq!(r[0].item, Some(Label::Changed));
     }
 
     #[test]
@@ -1732,24 +1873,31 @@ mod tests {
         match decide(&[o]) {
             Verdict::Changed { test, assertions } => {
                 assert_eq!(test, PathBuf::from("tests/a.yaml"));
-                assert_eq!(assertions, vec![AssertionCounts { assertion: "a".into(), as_is: c(3, 3), without_item: c(0, 3) }]);
+                assert_eq!(assertions, vec![AssertionCounts::new("a", c(3, 3), c(0, 3))]);
+                assert!((assertions[0].p - 0.1).abs() < 1e-9);
             }
             v => panic!("{v:?}"),
         }
         // No change.
         let o = j(&t, &recs(3, 3), &recs(0, 3), &recs(3, 3));
         let v = decide(std::slice::from_ref(&o));
-        assert_eq!(v.summary(), "no change in discriminating assertions (a): as-is 3/3, without the item 3/3");
+        assert_eq!(
+            v.summary(),
+            "no change in discriminating assertions (a): as-is 3/3, without the item 3/3, p=1.00; n=3/arm, low n"
+        );
         // Two discriminating assertions with the same counts share one phrase.
         let o2 = j(&t, &recs2(2, 2, 2), &recs2(0, 0, 2), &recs2(2, 2, 2));
-        assert_eq!(decide(&[o2]).summary(), "no change in discriminating assertions (a, b): as-is 2/2, without the item 2/2");
+        assert_eq!(
+            decide(&[o2]).summary(),
+            "no change in discriminating assertions (a, b): as-is 2/2, without the item 2/2, p=1.00; n=2/arm, low n"
+        );
         // A gap under min_gap is no change; several tests are listed per test.
         let o3 = j(&tref("tests/c.yaml"), &recs(3, 4), &recs(0, 4), &recs(2, 4));
         assert_eq!(o3.status, TestStatus::NoChange);
         assert_eq!(
             decide(&[o.clone(), o3]).summary(),
-            "no change in discriminating assertions of 2 tests: tests/a.yaml (a): as-is 3/3, without the item 3/3; \
-             tests/c.yaml (a): as-is 3/4, without the item 2/4"
+            "no change in discriminating assertions of 2 tests: tests/a.yaml (a): as-is 3/3, without the item 3/3, p=1.00; \
+             tests/c.yaml (a): as-is 3/4, without the item 2/4, p=1.00; n=3/arm, low n"
         );
         // A changing test wins over a no-change one.
         let r = j(&tref("tests/b.yaml"), &recs(3, 3), &recs(0, 3), &recs(1, 3));
@@ -1869,7 +2017,7 @@ mod tests {
             runs,
             cli: haiku(),
             config: Config::default(),
-            stats: StatsConfig { min_runs: 1, ..Default::default() },
+            stats: StatsConfig { min_runs: 1, max_p: 1.0, ..Default::default() },
             persist: false,
             selection: Selection::Tests(vec!["tests/a/t.aptitude.yaml".into()]),
         }
@@ -1894,18 +2042,28 @@ mod tests {
         let r = measure(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(3), &stub, &|_| {}).unwrap();
         let want = NoChange {
             test: "tests/a/t.aptitude.yaml".into(),
-            assertions: vec![AssertionCounts { assertion: "uses-pnpm".into(), as_is: c(3, 3), without_item: c(3, 3) }],
+            assertions: vec![AssertionCounts::new("uses-pnpm", c(3, 3), c(3, 3))],
+            proxy_only: false,
         };
         assert_eq!(r.verdict, Verdict::NoChange { tests: vec![want] });
         let text = render_text(&r);
-        assert!(text.contains("no change in discriminating assertions (uses-pnpm): as-is 3/3, without the item 3/3"), "{text}");
+        assert!(
+            text.contains("no change in discriminating assertions (uses-pnpm): as-is 3/3, without the item 3/3, p=1.00; n=3/arm, low n"),
+            "{text}"
+        );
         assert!(text.contains("CLAUDE.md:4  - Write clean code."), "{text}");
-        assert!(text.contains("discriminates      guard"), "{text}");
+        assert!(text.contains("discriminates      unchanged"), "{text}");
+        assert!(text.contains("no change (n=3/arm, low n)"), "{text}");
+        // The legend lists exactly the labels shown.
+        assert!(text.contains(Label::Discriminates.why()) && text.contains(Label::Unchanged.why()), "{text}");
+        assert!(!text.contains(Label::Guard.why()) && !text.contains("guard"), "{text}");
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["result"], "no_change");
+        assert_eq!(json["low_n"], true);
         assert_eq!(json["tests"][0]["status"], "no_change");
-        assert_eq!(json["tests"][0]["assertions"][0]["context"], "discriminates");
-        assert_eq!(json["tests"][0]["assertions"][0]["item"], "guard");
+        assert_eq!(json["tests"][0]["assertions"][0]["context"]["name"], "discriminates");
+        assert_eq!(json["tests"][0]["assertions"][0]["item"]["name"], "unchanged");
+        assert_eq!(json["tests"][0]["assertions"][0]["item"]["why"], Label::Unchanged.why());
     }
 
     #[test]
@@ -2063,7 +2221,7 @@ mod tests {
         let blind = Stub::new(true, true);
         let o_b = VariantOptions {
             selection: Selection::Tests(vec!["tests/b/t.aptitude.yaml".into()]),
-            stats: StatsConfig { min_runs: 1, ..Default::default() },
+            stats: StatsConfig { min_runs: 1, max_p: 1.0, ..Default::default() },
             ..covering.clone()
         };
         measure(&m, &root, "CLAUDE.md#slugkit/pnpm", &o_b, &blind, &|_| {}).unwrap();
@@ -2085,6 +2243,69 @@ mod tests {
         assert_eq!((r.tests.len(), r.selection.as_str()), (1, "path"));
     }
 
+    /// `repo(None)` plus tests/s, which installs skill `s` and whose only assertion
+    /// (`uses-pnpm`) names a file that exists only inside the skill.
+    fn repo_with_skill_test() -> tempfile::TempDir {
+        let dir = repo(None);
+        let r = dir.path();
+        write(&r.join("skills/s/SKILL.md"), "---\nname: s\n---\n");
+        write(&r.join("skills/s/scripts/terminus.py"), "");
+        write(&r.join("tests/s/fixture/x"), "x");
+        write(
+            &r.join("tests/s/t.aptitude.yaml"),
+            "name: S\nprompt: p\nfixture: fixture\ncontext:\n  - {path: CLAUDE.md, from: ../../CLAUDE.md}\n  - {path: .claude/skills/s, from: ../../skills/s}\nassertions:\n  - id: uses-pnpm\n    tool: Bash\n    params: { command: \"terminus\\\\.py\" }\n",
+        );
+        dir
+    }
+
+    #[test]
+    fn invocation_proxies_are_marked_and_qualify_no_change() {
+        let dir = repo_with_skill_test();
+        let root = dir.path().canonicalize().unwrap();
+        let m = model(&root);
+        let o = VariantOptions { selection: Selection::Tests(vec!["tests/s/t.aptitude.yaml".into()]), ..opts(3) };
+        let r = measure(&m, &root, "CLAUDE.md#slugkit/filler", &o, &Stub::new(true, false), &|_| {}).unwrap();
+        let Verdict::NoChange { tests } = &r.verdict else { panic!("{r:?}") };
+        assert!(tests[0].proxy_only);
+        assert!(r.tests[0].assertions[0].proxy);
+        assert!(r.verdict.summary().contains(PROXY_ONLY), "{}", r.verdict.summary());
+        let text = render_text(&r);
+        assert!(text.contains("discriminates, invocation-proxy  unchanged"), "{text}");
+        assert!(text.contains(Label::InvocationProxy.why()), "{text}");
+        // A changed verdict is not qualified.
+        let r = measure(&m, &root, "CLAUDE.md#slugkit/pnpm", &o, &Stub::new(true, false), &|_| {}).unwrap();
+        assert!(matches!(r.verdict, Verdict::Changed { .. }) && !r.verdict.summary().contains(PROXY_ONLY), "{r:?}");
+    }
+
+    #[test]
+    fn covering_selection_skips_tests_whose_skill_never_fired() {
+        let dir = repo_with_skill_test();
+        let root = dir.path().canonicalize().unwrap();
+        let m = model(&root);
+        // Run tests/s as-is (the stub's runs have no session log: the skill never fired).
+        let only_s = opts_with(3, Selection::Tests(vec!["tests/s/t.aptitude.yaml".into()]));
+        measure(&m, &root, "CLAUDE.md#slugkit/filler", &only_s, &Stub::new(true, false), &|_| {}).unwrap();
+        assert!(ledger::read(&root).iter().filter(|r| r.arm == Arm::AsIs).all(|r| r.skill_invoked == Some(false)));
+
+        let covering = opts_with(3, Selection::Covering);
+        let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &covering).unwrap();
+        let s = p.tests.iter().find(|t| t.test.starts_with("tests/s")).unwrap();
+        assert_eq!(s.not_selected.as_deref(), Some("skill never invoked in 3 as-is runs"));
+        let a = p.tests.iter().find(|t| t.test.starts_with("tests/a")).unwrap();
+        assert_eq!(a.not_selected, None);
+
+        let stub = Stub::new(true, false);
+        let r = measure(&m, &root, "CLAUDE.md#slugkit/filler", &covering, &stub, &|_| {}).unwrap();
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].reason, "skill never invoked in 3 as-is runs");
+        assert_eq!(r.tests.len(), 1);
+        assert!(render_text(&r).contains("tests/s/t.aptitude.yaml: skill never invoked in 3 as-is runs"));
+        // A path runs it anyway.
+        let stub = Stub::new(true, false);
+        measure(&m, &root, "CLAUDE.md#slugkit/pnpm", &only_s, &stub, &|_| {}).unwrap();
+        assert!(stub.calls() > 0);
+    }
+
     #[test]
     fn plan_reports_reuse_without_running() {
         let dir = repo(None);
@@ -2100,7 +2321,7 @@ mod tests {
         measure(&m, &root, "CLAUDE.md#slugkit/pnpm", &o, &Stub::new(true, false), &|_| {}).unwrap();
         let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &o).unwrap();
         assert_eq!((p.planned_runs, p.reused.reused_runs), (2, 4));
-        assert_eq!(p.tests[0].assertions[0].context, "discriminates");
+        assert_eq!(p.tests[0].assertions[0].context, Label::Discriminates);
         let o3 = VariantOptions { runs: 3, ..o.clone() };
         let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &o3).unwrap();
         assert_eq!((p.planned_runs, p.reused.reused_runs), (5, 4));

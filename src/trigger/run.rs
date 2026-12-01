@@ -87,6 +87,71 @@ pub struct TriggerRunOptions {
     /// Spend cap over both passes (0 = none). The first pass is checked by
     /// [`TriggerPlan::check_budget`]; confirmation runs past the cap are skipped.
     pub max_runs: u32,
+    /// Append one [`crate::ledger::RunRecord`] per run here (`None`: no ledger).
+    pub ledger: Option<crate::evidence::LedgerTarget>,
+}
+
+/// Per-skill ledger fields: the repo-relative prompts file and the steering hash.
+struct LedgerCtx<'a> {
+    target: &'a crate::evidence::LedgerTarget,
+    skills: Vec<(std::path::PathBuf, String)>,
+}
+
+impl<'a> LedgerCtx<'a> {
+    fn new(plan: &TriggerPlan, opts: &'a TriggerRunOptions) -> Option<Self> {
+        let target = opts.ledger.as_ref()?;
+        let root = &target.root;
+        let loc = crate::lint::LintConfig::discover(root)
+            .ok()
+            .map(|(cfg, p)| super::PromptsLocation::from_config(p.as_deref(), root, &cfg.trigger.prompts));
+        let skills = plan
+            .skills
+            .iter()
+            .map(|(skill, _)| {
+                let prompts = loc.as_ref().and_then(|l| l.existing(skill));
+                let test_path = prompts
+                    .as_deref()
+                    .map(|p| crate::evidence::rel_to(root, p))
+                    .unwrap_or_else(|| crate::evidence::rel_to(root, &skill.dir.join("SKILL.md")));
+                let mut paths: Vec<&Path> = vec![skill.dir.as_path()];
+                paths.extend(opts.siblings.iter().filter(|s| s.name != skill.name).map(|s| s.dir.as_path()));
+                if let Some(p) = prompts.as_deref() {
+                    paths.push(p);
+                }
+                let labels = format!("trigger:{:?}:{}:{}", opts.model, opts.max_turns, opts.siblings.len());
+                (test_path, crate::evidence::content_hash(&[&labels], &paths))
+            })
+            .collect();
+        Some(Self { target, skills })
+    }
+
+    fn record(&self, plan: &TriggerPlan, job: &Job, ev: &RunEvidence, session_log: Option<std::path::PathBuf>, model: Option<String>) {
+        let (skill, _) = &plan.skills[job.skill];
+        let (test_path, hash) = &self.skills[job.skill];
+        let should = job.kind == PromptKind::Should;
+        let record = crate::ledger::RunRecord {
+            v: crate::ledger::VERSION,
+            ts: crate::evidence::now_secs(),
+            source: self.target.source.clone(),
+            test_path: test_path.clone(),
+            test_name: skill.name.clone(),
+            arm: crate::ledger::Arm::Trigger {
+                skill: skill.name.clone(),
+                expect: if should { "should" } else { "should_not" }.into(),
+            },
+            steering_hash: hash.clone(),
+            model,
+            session_log,
+            passed: ev.triggered == should,
+            assertions: Vec::new(),
+            skill_invoked: Some(ev.triggered),
+            skills_invoked: ev.skills_invoked.clone(),
+            tokens: Some(ev.tokens),
+        };
+        if let Some(w) = crate::evidence::append_record(&self.target.root, &record) {
+            eprintln!("warning: {w}");
+        }
+    }
 }
 
 /// One run's result.
@@ -144,15 +209,16 @@ pub fn execute(
         bail!("`claude` is not available on this system");
     }
 
+    let ledger = LedgerCtx::new(plan, opts);
     let first = jobs(plan);
-    let mut results = run_jobs(&harness, plan, &first, opts, 0, first.len(), on_done);
+    let mut results = run_jobs(&harness, plan, &first, opts, ledger.as_ref(), 0, first.len(), on_done);
 
     // Confirmation pass: rerun every prompt that disagreed with its expectation, so a
     // single miss is not reported as a property of the prompt.
     let (confirm, skipped) = confirm_jobs(plan, &results, opts.confirm_runs, opts.max_runs);
     if !confirm.is_empty() {
         let total = first.len() + confirm.len();
-        results.extend(run_jobs(&harness, plan, &confirm, opts, first.len(), total, on_done));
+        results.extend(run_jobs(&harness, plan, &confirm, opts, ledger.as_ref(), first.len(), total, on_done));
     }
     let mut report = build_report(plan, &results, opts);
     report.confirm_skipped = skipped;
@@ -160,11 +226,13 @@ pub fn execute(
 }
 
 /// Run `jobs` up to `opts.parallel` at a time. `on_done` gets `(offset + finished, total)`.
+#[allow(clippy::too_many_arguments)]
 fn run_jobs(
     harness: &AgentHarness,
     plan: &TriggerPlan,
     jobs: &[Job],
     opts: &TriggerRunOptions,
+    ledger: Option<&LedgerCtx<'_>>,
     offset: usize,
     total: usize,
     on_done: &(dyn Fn(usize, usize) + Sync),
@@ -185,7 +253,13 @@ fn run_jobs(
                 let Some(job) = jobs.get(i) else { break };
                 let (skill, _) = &plan.skills[job.skill];
                 let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
-                let outcome = run_once(harness, skill, prompt, opts).map_err(|e| format!("{e:#}"));
+                let outcome = run_once(harness, skill, prompt, opts).map(|(ev, log)| {
+                    if let Some(l) = ledger {
+                        l.record(plan, job, &ev, Some(log), opts.model.clone());
+                    }
+                    ev
+                });
+                let outcome = outcome.map_err(|e| format!("{e:#}"));
                 results.lock().unwrap()[i] = Some(RunResult {
                     skill: job.skill,
                     kind: job.kind,
@@ -246,7 +320,7 @@ fn run_once(
     skill: &TriggerSkill,
     prompt: &str,
     opts: &TriggerRunOptions,
-) -> anyhow::Result<RunEvidence> {
+) -> anyhow::Result<(RunEvidence, std::path::PathBuf)> {
     // In $TMPDIR, never under Claude's own temp dir (CLAUDE.md does not load there).
     let ws = tempfile::Builder::new()
         .prefix("aptitude-trigger-")
@@ -275,7 +349,7 @@ fn run_once(
     let log_path = out.session_log_path.context("run produced no session log")?;
     let log = std::fs::read_to_string(&log_path)
         .with_context(|| format!("Failed to read {}", log_path.display()))?;
-    evidence(&out.result.tool_calls, &log, &skill.name, out.exit_code)
+    Ok((evidence(&out.result.tool_calls, &log, &skill.name, out.exit_code)?, log_path))
 }
 
 /// A run's evidence, or an error when the agent failed: a non-zero exit code is a normal
@@ -616,5 +690,33 @@ mod tests {
         assert!(s.was_listed(), "skill not listed: {:?}", s.listed);
         assert!(s.should.triggered >= 1, "{s:?}");
         assert!(report.tokens > 0);
+    }
+
+    #[test]
+    fn ledger_records_trigger_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let dir = root.join("skills/k0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\nname: k0\n---\n").unwrap();
+        let p = TriggerPlan { skills: vec![(skill("k0", dir), TriggerPrompts { should: vec!["s".into()], should_not: vec!["n".into()] })], runs: 1 };
+        let opts = TriggerRunOptions {
+            model: Some("haiku".into()),
+            ledger: Some(crate::evidence::LedgerTarget { root: root.clone(), source: "trigger".into() }),
+            ..Default::default()
+        };
+        let ctx = LedgerCtx::new(&p, &opts).unwrap();
+        let ev = RunEvidence { triggered: true, skills_invoked: vec!["k0".into()], tokens: 7, ..Default::default() };
+        ctx.record(&p, &Job { skill: 0, kind: PromptKind::ShouldNot, prompt: 0 }, &ev, None, opts.model.clone());
+        let recs = crate::ledger::read(&root);
+        assert_eq!(recs.len(), 1);
+        let r = &recs[0];
+        assert_eq!(r.arm, crate::ledger::Arm::Trigger { skill: "k0".into(), expect: "should_not".into() });
+        assert!(!r.passed, "triggered on a should-not prompt");
+        assert_eq!((r.skill_invoked, r.tokens, r.source.as_str()), (Some(true), Some(7), "trigger"));
+        assert_eq!(r.test_path, PathBuf::from("skills/k0/SKILL.md"));
+        assert_eq!(r.steering_hash.len(), 8);
+        // No ledger target: nothing recorded.
+        assert!(LedgerCtx::new(&p, &TriggerRunOptions::default()).is_none());
     }
 }

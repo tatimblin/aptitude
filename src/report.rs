@@ -42,6 +42,9 @@ pub struct TestReport {
     pub stdout: Option<String>,
     /// Non-fatal issues found while running (e.g. the agent could read the test file).
     pub warnings: Vec<String>,
+    /// Facts about the run read from its session log (see [`crate::evidence`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::evidence::Evidence>,
 }
 
 impl TestReport {
@@ -82,6 +85,11 @@ mod tests {
             }),
             stdout: Some("done".to_string()),
             warnings: vec!["test file is inside the workdir".to_string()],
+            evidence: Some(crate::evidence::Evidence {
+                skills_installed: vec!["x".into()],
+                skill_not_invoked: true,
+                ..Default::default()
+            }),
         }
     }
 
@@ -91,6 +99,11 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let back: TestReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, back);
+        // Reports written before `evidence` existed still parse.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("evidence");
+        let old: TestReport = serde_json::from_value(v).unwrap();
+        assert_eq!(old.evidence, None);
     }
 
     #[test]

@@ -40,6 +40,7 @@ cargo run -- run <tests_directory/> [--pattern <glob>] [--no-recursive] [--list-
 #   run options: --permission-mode <m> --allowed-tools <t> --disallowed-tools <t>
 #                --model <m> --agent-arg <a> (repeatable) --fixture <dir>
 #                --without-context --keep-workdir --json
+#   run --stats <path>: assertion discrimination from .aptitude/runs.jsonl (no agent runs)
 
 # Analyze an existing session log against a test (no execution; workdir from the log's cwd)
 cargo run -- analyze <test.yaml> <session.jsonl> [--agent <name>]
@@ -94,6 +95,12 @@ assertions are written against canonical names regardless of which agent produce
   symlinks resolved), applies `Transform::Remove/Replace`, optional `git init` + commit,
   deletes on drop unless kept. `snapshot` / `diff` produce a `ChangeSet`.
 - **report.rs** — Serializable `TestReport` / `AssertionReport` (stable ids) / `ChangeSet`.
+- **evidence.rs** — Run evidence from the session log (`skill_not_invoked`, `script_errors`,
+  `denials` with the prescribing SKILL.md line, `outside_reads`, `unused_allow_rules`),
+  attached to `TestReport.evidence`; plus ledger-append helpers (`LedgerTarget`).
+- **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run).
+- **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
+  without-context rates, labels, flaky tests) for `run --stats` and `check`.
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
   `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
 - **parser.rs** — Parses Claude Code JSONL session logs into

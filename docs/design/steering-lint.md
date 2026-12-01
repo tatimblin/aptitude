@@ -246,7 +246,7 @@ Unset by default.
 |---|---|
 | `aptitude lint [paths]` | Static and cost rules; fast, no agent runs |
 | `aptitude prune` | Experiment rules; proposes edits, applies on confirm. `--dry-run` prints coverage, cached sensitivity, assertion overlap and planned runs; `--suggest-test` prints a test skeleton for the item (no LLM) |
-| `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not` |
+| `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not`. Trigger prompts run with sibling skills installed (`check.trigger_siblings`, default on). Prints run evidence per test and the assertion discrimination table from the run ledger |
 | `aptitude model` | Prints the steering model: a summary (always-loaded files, one line per skill, other sources, always-loaded total); `--files` lists every file; `--json` the full model |
 | `aptitude hook install` | Lint on steering writes |
 | `aptitude run` | Existing test runner, unchanged |

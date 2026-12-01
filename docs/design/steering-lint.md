@@ -24,7 +24,7 @@ CLAUDE.md
   12  stale        `scripts/deploy.sh` no longer exists
   21  misplaced    only mentions db/ files; move to db/CLAUDE.md
   30  duplicate    same rule as line 4
-  44  budget       CLAUDE.md costs 2,900 tokens per session (limit 2,000)
+  44  budget       always-loaded steering ~2,900 tokens per session, over your budget of 2,000
   50  unverified   no test covers this rule; check it with `aptitude prune CLAUDE.md:50`
 
 coverage: 12 of 30 rules are covered by a test
@@ -172,18 +172,19 @@ git URLs). Inline ignores with a reason.
 
 Built-in rules use the same public API.
 
-| Rule | Kind | Reports |
-|---|---|---|
-| `stale-ref` | static | A path, script or command that no longer exists |
-| `skill-repo-path` | static | A skill file naming a path by its repo location (`skills/x/references/a.md`, or another skill's folder), which won't exist once the skill is installed; fix rewrites own-skill paths to skill-relative |
-| `duplicate` | static | The same rule in two places |
-| `misplaced` | static | An always-loaded item whose refs all sit in one folder |
-| `budget` | cost | A source or the total always-loaded steering over a token limit |
-| `prose-deny` | static | A "never X" that a permission rule could enforce |
-| `overlong` | static | Skills over 500 lines, descriptions over the listing limit |
-| `coverage` | static | Rules that no aptitude test covers (via `context:`), with the `prune` command to check them |
-| `skill-trigger` | experiment | Trigger rate on generated should and shouldn't prompts |
-| `prune` | experiment | Items whose removal changed no test result |
+| Rule | Kind | Preset | Reports |
+|---|---|---|---|
+| `stale-ref` | static | facts | A path, script or command that no longer exists |
+| `skill-repo-path` | static | facts | A skill file naming a path by its repo location (`skills/x/references/a.md`, or another skill's folder), which won't exist once the skill is installed; fix rewrites own-skill paths to skill-relative |
+| `duplicate` | static | facts | The same rule in two places |
+| `budget` | cost | facts | Only with a `budget:` configured: a source or total over **your** limit, at `info` (raise with `rules: budget: warning`); worded as your threshold, not a defect. Silent with no limits: cost is shown by `aptitude model` |
+| `coverage` | static | facts | Only once the repo has aptitude tests: files no test covers (via `context:`), with the `prune` command to check them |
+| `overlong` | static | suggested | Skills over 500 lines, descriptions over the listing limit |
+| `misplaced` | static | none (by name) | An always-loaded item whose refs all sit in one folder. Out of `suggested`: no real finding on 20 repos |
+| `prose-deny` | static | none (by name) | A "never X" that a permission rule could enforce. Out of `suggested`: no real finding on 20 repos |
+| `conflict` | static | none (by name) | A prohibition and a directive about the same action that load together (word overlap). 0 true positives in 12 hand-labeled findings on real repos, so kept out of presets |
+| `skill-trigger` | experiment | | Trigger rate on generated should and shouldn't prompts |
+| `prune` | experiment | | Items whose removal changed no test result |
 
 ### 6.2 Facts, thresholds and opinions
 

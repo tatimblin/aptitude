@@ -88,10 +88,22 @@ pub fn generation_prompt(skill: &TriggerSkill) -> String {
          Skill body (first {n} lines):\n\
          <<<\n{body}\n>>>\n\
          \n\
-         Write test prompts as a user would type them to the agent:\n\
-         - \"should\": 8 realistic, varied user requests that should make the agent use this skill. \
-         Vary wording, length and directness; most should not name the skill.\n\
-         - \"should_not\": 8 near-miss requests in the same domain that should NOT use this skill.\n\
+         These prompts test recall: whether the skill still fires when a real user describes \
+         their need in their own words. Prompts that reuse the description's words only test \
+         string matching, so write them the way a real user would phrase the need:\n\
+         - Describe the situation or goal, not the skill. Be indirect: say what is going wrong \
+         or what they want done, as someone who has never read the description.\n\
+         - Use no product jargon or terms of art from the description; use the plain words a \
+         user would.\n\
+         - Never copy any sequence of 3 or more words from the description.\n\
+         - Mix lengths: some terse (under 10 words), some long with context, details or a \
+         pasted error.\n\
+         \n\
+         - \"should\": 8 such requests that should make the agent use this skill. Do not name \
+         the skill.\n\
+         - \"should_not\": 8 near-misses that sit in sibling or adjacent territory: they share \
+         the domain, tools or vocabulary of this skill, but the task is one a neighbouring \
+         skill or plain coding would handle, so this skill should NOT be used.\n\
          \n\
          Reply with only a JSON object, no prose: {{\"should\": [...], \"should_not\": [...]}}",
         name = skill.name,
@@ -121,14 +133,48 @@ pub fn parse_generated(reply: &str) -> anyhow::Result<TriggerPrompts> {
     Ok(p)
 }
 
+/// Length of the word sequence that marks a should-prompt as copied from the description.
+pub const ECHO_WORDS: usize = 4;
+
+/// Drop the should-prompts that share a sequence of [`ECHO_WORDS`] words (lowercase,
+/// punctuation ignored) with `description`: they test string matching, not whether the skill
+/// fires for a need phrased in the user's own words. Returns the kept prompts and how many
+/// were dropped. `should_not` is left alone.
+pub fn drop_description_echoes(p: TriggerPrompts, description: &str) -> (TriggerPrompts, usize) {
+    let grams = |text: &str| -> std::collections::HashSet<Vec<String>> {
+        let words: Vec<String> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect();
+        words.windows(ECHO_WORDS).map(<[String]>::to_vec).collect()
+    };
+    let desc = grams(description);
+    let before = p.should.len();
+    let should: Vec<String> =
+        p.should.into_iter().filter(|s| grams(s).is_disjoint(&desc)).collect();
+    let dropped = before - should.len();
+    (TriggerPrompts { should, should_not: p.should_not }, dropped)
+}
+
 /// Render a prompts file with the generated header.
 pub fn render_prompts_file(p: &TriggerPrompts) -> anyhow::Result<String> {
     Ok(format!("{GENERATED_HEADER}{}", serde_yaml::to_string(p)?))
 }
 
-/// Draft a prompts file for `skill` with the model and write it. Refuses to overwrite an
-/// existing file. Returns the path written.
-pub fn generate(skill: &TriggerSkill, model: Option<&str>) -> anyhow::Result<PathBuf> {
+/// What [`generate`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generated {
+    /// The prompts file written.
+    pub path: PathBuf,
+    /// Should-prompts dropped for copying the description (see [`drop_description_echoes`]).
+    pub dropped: usize,
+}
+
+/// Draft a prompts file for `skill` with the model and write it, after dropping
+/// should-prompts that copy the description. Refuses to overwrite an existing file.
+pub fn generate(skill: &TriggerSkill, model: Option<&str>) -> anyhow::Result<Generated> {
     let path = prompts_path(&skill.dir);
     if path.exists() {
         bail!(
@@ -142,9 +188,16 @@ pub fn generate(skill: &TriggerSkill, model: Option<&str>) -> anyhow::Result<Pat
         .context("prompt generation failed")?;
     let prompts = parse_generated(&reply)
         .with_context(|| format!("could not parse the generated prompts:\n{reply}"))?;
+    let (prompts, dropped) = drop_description_echoes(prompts, &skill.description);
+    if prompts.should.is_empty() {
+        bail!(
+            "all {dropped} generated should-prompts copied {ECHO_WORDS}+ words from the \
+             description; nothing written. Run --generate again or write them by hand."
+        );
+    }
     std::fs::write(&path, render_prompts_file(&prompts)?)
         .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(path)
+    Ok(Generated { path, dropped })
 }
 
 #[cfg(test)]
@@ -196,6 +249,44 @@ mod tests {
         let text = render_prompts_file(&p).unwrap();
         assert!(text.starts_with("# Drafted by aptitude trigger --generate"));
         assert_eq!(parse_prompts(&text).unwrap(), p);
+    }
+
+    #[test]
+    fn drops_should_prompts_that_copy_the_description() {
+        let desc = "Use when the user asks for a formal greeting, e.g. a letter opening.";
+        let p = TriggerPrompts {
+            should: vec![
+                "Write something for a formal greeting card".into(), // "for a formal greeting"
+                "The user ASKS for a Formal... greeting please".into(),  // case/punct ignored
+                "how do I open a letter to my landlord politely".into(), // 3-word overlaps only
+                "greet Ada".into(),
+            ],
+            should_not: vec!["the user asks for a formal greeting".into()],
+        };
+        let (kept, dropped) = drop_description_echoes(p, desc);
+        assert_eq!(dropped, 2);
+        assert_eq!(kept.should, ["how do I open a letter to my landlord politely", "greet Ada"]);
+        assert_eq!(kept.should_not.len(), 1, "should_not is never filtered");
+
+        let p = TriggerPrompts { should: vec!["a b c".into()], should_not: vec![] };
+        assert_eq!(drop_description_echoes(p.clone(), "").1, 0);
+        assert_eq!(drop_description_echoes(p, "a b c").1, 0, "shorter than 4 words");
+    }
+
+    #[test]
+    fn generation_prompt_asks_for_user_phrasing() {
+        let skill = TriggerSkill {
+            name: "n".into(),
+            dir: PathBuf::new(),
+            skill_md: PathBuf::new(),
+            description: "desc".into(),
+            description_line: 3,
+            body: String::new(),
+        };
+        let p = generation_prompt(&skill);
+        assert!(p.contains("3 or more words from the description"), "{p}");
+        assert!(p.contains("jargon") && p.contains("indirect") && p.contains("terse"), "{p}");
+        assert!(p.contains("sibling or adjacent territory"), "{p}");
     }
 
     #[test]

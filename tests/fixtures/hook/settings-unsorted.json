@@ -1,0 +1,28 @@
+{
+  "model": "sonnet",
+  "permissions": {
+    "deny": [
+      "Read(.env)"
+    ],
+    "allow": [
+      "Bash(make *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/guard.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "ZED": "1",
+    "ALPHA": "2"
+  }
+}

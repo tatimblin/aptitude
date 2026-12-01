@@ -9,6 +9,7 @@ use super::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::steering::{Item, Qualifier, Ref, Source, SourceKind, SteeringModel};
 
 mod budget;
+mod conflict;
 mod coverage;
 mod duplicate;
 mod filler;
@@ -24,6 +25,7 @@ mod stale_ref;
 pub(crate) mod testutil;
 
 pub use budget::Budget;
+pub use conflict::Conflict;
 pub use coverage::CoverageRule;
 pub use duplicate::Duplicate;
 pub use filler::Filler;
@@ -39,6 +41,8 @@ pub use stale_ref::StaleRef;
 pub const FACTS: &[&str] = &["aptitude:facts"];
 /// Opt-in preset enabling the opinion rules.
 pub const SUGGESTED: &[&str] = &["aptitude:suggested"];
+/// No preset: an opinion rule enabled only by name (`rules: <name>: info`).
+pub const NO_PRESET: &[&str] = &[];
 
 /// Every built-in rule.
 pub fn builtin() -> Vec<Box<dyn Rule>> {
@@ -49,6 +53,7 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(SkillRepoPath),
         Box::new(CoverageRule),
         Box::new(Duplicate),
+        Box::new(Conflict),
         Box::new(Budget),
         Box::new(Misplaced),
         Box::new(ProseDeny),
@@ -91,6 +96,42 @@ pub(crate) fn items_of<'m>(
     path: &'m Path,
 ) -> impl Iterator<Item = &'m Item> {
     model.items.iter().filter(move |i| i.source == path)
+}
+
+/// Bullets and paragraphs of `.md` sources, grouped by what loads together: all
+/// always-loaded sources form one group, and each skill's files (SKILL.md and its other md
+/// files) another. Each group is sorted by (source, line). On-demand sources outside a skill
+/// (nested CLAUDE.md, path-scoped rules) are left out.
+pub(crate) fn load_groups(model: &SteeringModel) -> Vec<Vec<&Item>> {
+    use crate::steering::{ItemKind, Load};
+    // Group key: None = always loaded; Some(skill) = that skill's files.
+    let mut groups: std::collections::BTreeMap<Option<&str>, Vec<&Item>> = Default::default();
+    for item in &model.items {
+        if !matches!(item.kind, ItemKind::Bullet | ItemKind::Paragraph) {
+            continue;
+        }
+        let Some(src) = model.source(&item.source) else {
+            continue;
+        };
+        if !is_md(src) {
+            continue;
+        }
+        let key = if let Some(skill) = src.skill.as_deref() {
+            Some(skill)
+        } else if src.load == Load::Always {
+            None
+        } else {
+            continue;
+        };
+        groups.entry(key).or_default().push(item);
+    }
+    groups
+        .into_values()
+        .map(|mut items| {
+            items.sort_by(|a, b| (&a.source, a.lines.0).cmp(&(&b.source, b.lines.0)));
+            items
+        })
+        .collect()
 }
 
 /// Read a repo-relative file from disk; `None` if unreadable.
@@ -167,11 +208,6 @@ pub(crate) fn line_at(item: &Item, at: usize) -> u32 {
     item.lines.0 + item.text[..at.min(item.text.len())].matches('\n').count() as u32
 }
 
-/// `a` raised to at least `b`.
-pub(crate) fn at_least(a: Severity, b: Severity) -> Severity {
-    a.max(b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,15 +218,32 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 11);
+        assert_eq!(rules.len(), 12);
         for r in &rules {
             assert!(!r.description().is_empty());
-            assert_eq!(r.presets().len(), 1);
             match r.layer() {
-                Layer::Opinion => assert_eq!(r.presets(), SUGGESTED, "{}", r.name()),
+                // Opinion rules are opt-in: `aptitude:suggested`, or by name only.
+                Layer::Opinion => assert!(
+                    r.presets() == SUGGESTED || r.presets() == NO_PRESET,
+                    "{}",
+                    r.name()
+                ),
                 _ => assert_eq!(r.presets(), FACTS, "{}", r.name()),
             }
         }
+    }
+
+    #[test]
+    fn suggested_preset_membership() {
+        let suggested: Vec<_> = builtin()
+            .iter()
+            .filter(|r| r.presets() == SUGGESTED)
+            .map(|r| r.name())
+            .collect();
+        // `misplaced` and `prose-deny` found nothing real on 20 repos: by name only.
+        assert!(!suggested.contains(&"misplaced"), "{suggested:?}");
+        assert!(!suggested.contains(&"prose-deny"), "{suggested:?}");
+        assert!(suggested.contains(&"filler"), "{suggested:?}");
     }
 
     #[test]

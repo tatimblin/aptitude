@@ -159,8 +159,28 @@ pub fn run_cov(
     params: &str,
     coverage: Option<&Coverage>,
 ) -> Vec<Diagnostic> {
+    run_full(rule, model, params, coverage, rule.default_severity())
+}
+
+/// As [`run`], with the severity set by config.
+pub fn run_sev(
+    rule: &dyn Rule,
+    model: &SteeringModel,
+    params: &str,
+    severity: crate::lint::diagnostic::Severity,
+) -> Vec<Diagnostic> {
+    run_full(rule, model, params, None, severity)
+}
+
+fn run_full(
+    rule: &dyn Rule,
+    model: &SteeringModel,
+    params: &str,
+    coverage: Option<&Coverage>,
+    severity: crate::lint::diagnostic::Severity,
+) -> Vec<Diagnostic> {
     let rc = RuleConfig {
-        severity: rule.default_severity(),
+        severity,
         params: if params.is_empty() {
             serde_yaml::Value::Null
         } else {

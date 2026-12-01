@@ -2,10 +2,13 @@
 //!
 //! `install` adds, under `hooks.PostToolUse` of `.claude/settings.json` (repo root) or
 //! `~/.claude/settings.json` (`--user`), the entry
-//! `{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "<exe> lint --hook"}]}`.
-//! Our entry is recognized by a command whose executable is named `aptitude` followed by
-//! ` lint --hook` (another tool's `x lint --hook` is left alone); re-installing updates its
-//! path instead of adding another. Everything else in the file is preserved. `uninstall`
+//! `{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "aptitude lint --hook"}]}`.
+//! The command is the bare, portable `aptitude lint --hook` when an `aptitude` is on `$PATH`;
+//! otherwise (or with `--absolute`) it is this binary's absolute path, which only works on
+//! this machine. Our entry is recognized by a command whose executable is named `aptitude`
+//! (bare or a path) followed by ` lint --hook` (another tool's `x lint --hook` is left
+//! alone); re-installing updates its command instead of adding another. Everything else in
+//! the file is preserved, including key order. `uninstall`
 //! removes only our hook, plus any containers it leaves empty. A file that isn't valid JSON
 //! (or doesn't have the expected shape) is an error and is never written.
 
@@ -30,6 +33,9 @@ pub enum HookCmd {
         /// Install into the user settings (~/.claude/settings.json) instead of the project's
         #[arg(long)]
         user: bool,
+        /// Write this binary's absolute path instead of the portable `aptitude lint --hook`
+        #[arg(long)]
+        absolute: bool,
     },
     /// Remove the hook added by `install`
     Uninstall,
@@ -57,20 +63,24 @@ pub enum Change {
 
 /// Run `aptitude hook`; returns the exit code.
 pub fn run(args: &HookArgs) -> anyhow::Result<i32> {
-    let (user, install_it) = match args.cmd {
-        HookCmd::Install { user } => (user, true),
-        HookCmd::Uninstall => (false, false),
+    let (user, absolute, install_it) = match args.cmd {
+        HookCmd::Install { user, absolute } => (user, absolute, true),
+        HookCmd::Uninstall => (false, false, false),
     };
     let path = settings_path(user)?;
     let shown = path.display();
     if install_it {
         let exe = std::env::current_exe().context("Failed to locate the aptitude executable")?;
         let exe = exe.canonicalize().unwrap_or(exe);
-        let command = hook_command(&exe);
+        let on_path = find_on_path("aptitude", std::env::var_os("PATH").as_deref());
+        let (command, note) = choose_command(&exe, on_path.as_deref(), absolute);
         match install(&path, &command)? {
             Change::Added => println!("{shown}: added PostToolUse hook ({MATCHER}): {command}"),
             Change::Updated(old) => println!("{shown}: updated PostToolUse hook: {old} -> {command}"),
             _ => println!("{shown}: PostToolUse hook already installed: {command}"),
+        }
+        if let Some(note) = note {
+            println!("note: {note}");
         }
     } else {
         match uninstall(&path)? {
@@ -79,6 +89,53 @@ pub fn run(args: &HookArgs) -> anyhow::Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// The portable hook command, resolved through `$PATH`.
+pub const BARE_COMMAND: &str = "aptitude lint --hook";
+
+/// Pick the hook command. With an `aptitude` on `$PATH` (`on_path`) and no `--absolute`, the
+/// bare [`BARE_COMMAND`], which works for everyone sharing the settings file. Otherwise the
+/// absolute path of `exe` and a note that it is machine-specific.
+pub fn choose_command(exe: &Path, on_path: Option<&Path>, absolute: bool) -> (String, Option<String>) {
+    if let (Some(found), false) = (on_path, absolute) {
+        let same = found.canonicalize().is_ok_and(|f| f == exe);
+        let note = (!same).then(|| {
+            format!(
+                "`aptitude` on PATH is {}, not this binary ({}); the hook will run that one",
+                found.display(),
+                exe.display()
+            )
+        });
+        return (BARE_COMMAND.to_string(), note);
+    }
+    let why = if absolute { "--absolute given" } else { "no `aptitude` on PATH" };
+    (
+        hook_command(exe),
+        Some(format!(
+            "{why}: the hook uses this binary's absolute path, which is machine-specific; \
+             others sharing this settings file need `aptitude` on their PATH and to re-run \
+             `aptitude hook install`"
+        )),
+    )
+}
+
+/// The first executable file named `name` in the `PATH`-style list `path`.
+pub fn find_on_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let names = if cfg!(windows) { vec![format!("{name}.exe")] } else { vec![name.to_string()] };
+    std::env::split_paths(path?)
+        .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| is_executable(p)))
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
 }
 
 /// `.claude/settings.json` at the repo root (nearest `.git` ancestor of the cwd), or
@@ -176,10 +233,10 @@ pub fn uninstall(path: &Path) -> anyhow::Result<Change> {
     let obj = root.as_object_mut().expect("checked");
     let hooks = obj["hooks"].as_object_mut().expect("checked");
     if hooks["PostToolUse"].as_array().is_some_and(Vec::is_empty) {
-        hooks.remove("PostToolUse");
+        hooks.shift_remove("PostToolUse");
     }
     if hooks.is_empty() {
-        obj.remove("hooks");
+        obj.shift_remove("hooks");
     }
     write_settings(path, &root)?;
     Ok(Change::Removed(removed))
@@ -262,6 +319,69 @@ mod tests {
         assert_eq!(hook_command(Path::new("/opt/bin/aptitude")), CMD);
         assert_eq!(hook_command(Path::new("/My Apps/aptitude")), "'/My Apps/aptitude' lint --hook");
         assert_eq!(hook_command(Path::new("/a'b/apt")), r"'/a'\''b/apt' lint --hook");
+    }
+
+    #[test]
+    fn install_round_trips_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        std::fs::copy(format!("{FIXTURES}/settings-unsorted.json"), &p).unwrap();
+        let original = std::fs::read_to_string(&p).unwrap();
+
+        assert_eq!(install(&p, BARE_COMMAND).unwrap(), Change::Added);
+        let text = std::fs::read_to_string(&p).unwrap();
+        let keys: Vec<_> = read(&p).as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["model", "permissions", "hooks", "env"]);
+        let pos = |s: &str| text.find(s).unwrap();
+        assert!(pos("\"deny\"") < pos("\"allow\""), "{text}");
+        assert!(pos("\"ZED\"") < pos("\"ALPHA\""), "{text}");
+        assert!(pos("\"PreToolUse\"") < pos("\"PostToolUse\""), "{text}");
+        assert!(pos("\"matcher\": \"Bash\"") < pos("\"hooks\": [\n          {\n            \"type\""));
+
+        assert_eq!(uninstall(&p).unwrap(), Change::Removed(1));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn portable_command_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().canonicalize().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let on_path = bin.join("aptitude");
+        std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&on_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_var = std::env::join_paths([dir.path().join("empty"), bin.clone()]).unwrap();
+        assert_eq!(find_on_path("aptitude", Some(&path_var)), Some(on_path.clone()));
+        assert_eq!(find_on_path("aptitude", Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(find_on_path("aptitude", None), None);
+
+        // Same binary on PATH: bare command, no note.
+        assert_eq!(choose_command(&on_path, Some(&on_path), false), (BARE_COMMAND.into(), None));
+        // A different aptitude on PATH: still bare, with a note naming it.
+        let other = Path::new("/opt/bin/aptitude");
+        let (cmd, note) = choose_command(other, Some(&on_path), false);
+        assert_eq!(cmd, BARE_COMMAND);
+        assert!(note.unwrap().contains(&on_path.display().to_string()));
+        // None on PATH, or --absolute: the absolute path, flagged as machine-specific.
+        let (cmd, note) = choose_command(other, None, false);
+        assert_eq!(cmd, CMD);
+        assert!(note.unwrap().contains("machine-specific"));
+        let (cmd, note) = choose_command(&on_path, Some(&on_path), true);
+        assert_eq!(cmd, hook_command(&on_path));
+        assert!(note.unwrap().contains("--absolute"));
+
+        // Both forms are ours: switching between them updates in place.
+        assert!(is_ours(BARE_COMMAND) && is_ours(CMD));
+        let p = dir.path().join("settings.json");
+        assert_eq!(install(&p, CMD).unwrap(), Change::Added);
+        assert_eq!(install(&p, BARE_COMMAND).unwrap(), Change::Updated(CMD.into()));
+        assert_eq!(install(&p, CMD).unwrap(), Change::Updated(BARE_COMMAND.into()));
+        assert_eq!(read(&p)["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(uninstall(&p).unwrap(), Change::Removed(1));
     }
 
     #[test]

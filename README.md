@@ -140,11 +140,13 @@ aptitude trigger <skill> [--generate | --from-logs] [--runs N] [--with-siblings]
 ```
 
 - `lint` runs fact rules by default (stale paths and scripts, duplicates, orphaned skill
-  files, skill frontmatter, repo paths inside skills, token budgets, test coverage). Opinions
-  (filler, prose bans, placement, length) are opt-in via `extends: [aptitude:suggested]`.
+  files, skill frontmatter, repo paths inside skills, test coverage once the repo has tests,
+  and token budgets if you set any). Opinions (filler, length) are opt-in via
+  `extends: [aptitude:suggested]`; `misplaced`, `prose-deny` and `conflict` only by name.
   Your own rules are a few lines of YAML in `.aptitude.yaml` or a script.
 - `hook install` adds a PostToolUse hook: when the agent edits steering, it is told about
-  new problems in that file right away, and usually fixes them.
+  new problems in that file right away, and usually fixes them. It writes the portable
+  `aptitude lint --hook` when `aptitude` is on your PATH (`--absolute` for this binary's path).
 - `prune` removes one item, runs the tests that cover it with and without it, and reports
   what changed. It never claims more than it measured.
 - `trigger` measures how often a skill fires for prompts that should and shouldn't use it.

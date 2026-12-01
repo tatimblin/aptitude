@@ -7,7 +7,8 @@ use crate::steering::SourceKind;
 const NAME: &str = "coverage";
 
 /// One finding per CLAUDE.md, `.claude/rules` file or `SKILL.md` that no test covers.
-/// Reports nothing when coverage was not computed (`ctx.coverage` is `None`). Coverage is per
+/// Reports nothing when coverage was not computed (`ctx.coverage` is `None`) or when no test
+/// in the repo covers any steering (a repo without aptitude tests). Coverage is per
 /// file, so the finding points at `aptitude prune` to check individual items.
 pub struct CoverageRule;
 
@@ -29,7 +30,9 @@ impl Rule for CoverageRule {
     }
 
     fn check(&self, ctx: &Ctx) -> Vec<Diagnostic> {
-        let Some(cov) = ctx.coverage else {
+        // No tests in the repo cover anything: "uncovered" would be true of every file and
+        // tell the user nothing.
+        let Some(cov) = ctx.coverage.filter(|c| c.has_tests()) else {
             return Vec::new();
         };
         ctx.model
@@ -102,5 +105,16 @@ mod tests {
             .source("CLAUDE.md", SourceKind::ClaudeMd)
             .build();
         assert!(run(&CoverageRule, &m, "").is_empty());
+    }
+
+    #[test]
+    fn no_tests_in_repo_no_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = ModelBuilder::new(dir.path())
+            .source("CLAUDE.md", SourceKind::ClaudeMd)
+            .skill("skills/s")
+            .build();
+        let empty = Coverage::default();
+        assert!(run_cov(&CoverageRule, &m, "", Some(&empty)).is_empty());
     }
 }

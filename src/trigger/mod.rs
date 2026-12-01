@@ -17,6 +17,7 @@ pub mod skills;
 
 pub use detect::{analyze, session_tokens, skill_matches, RunEvidence, BUILTIN_SKILLS};
 pub use prompts::{
+    drop_description_echoes, Generated,
     generate, load_prompts, parse_generated, parse_prompts, prompts_path, TriggerPrompts,
     PROMPTS_FILE,
 };

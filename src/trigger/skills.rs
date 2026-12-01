@@ -1,7 +1,5 @@
-//! Minimal skill discovery for `aptitude trigger`.
-//!
-//! Kept local on purpose: `steering::discover::skills` is being built in parallel and the
-//! two will be unified later.
+//! Skill loading for `aptitude trigger`. Discovery itself is `steering::discover::skills`;
+//! this module adds what `trigger` needs from each `SKILL.md` (description, its line, body).
 
 use std::path::{Path, PathBuf};
 
@@ -24,19 +22,12 @@ pub struct TriggerSkill {
     pub body: String,
 }
 
-/// Find the skills under `root`: `skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`,
-/// sorted by name.
+/// Find the skills under `root` (via [`crate::steering::discover::skills`]), sorted by name.
 pub fn find_skills(root: &Path) -> anyhow::Result<Vec<TriggerSkill>> {
-    let mut out = Vec::new();
-    for base in [root.join("skills"), root.join(".claude").join("skills")] {
-        let Ok(entries) = std::fs::read_dir(&base) else { continue };
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if dir.join("SKILL.md").is_file() {
-                out.push(load_skill(&dir, root)?);
-            }
-        }
-    }
+    let mut out = crate::steering::discover::skills(root)?
+        .iter()
+        .map(|s| load_skill(&root.join(&s.dir), root))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.dir.cmp(&b.dir)));
     Ok(out)
 }

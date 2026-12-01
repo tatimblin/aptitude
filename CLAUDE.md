@@ -56,7 +56,7 @@ scripts/ab.sh <test.yaml> [N]
 # Steering lint (docs/design/steering-lint.md)
 cargo run -- model [path] [--files] [--json]
 cargo run -- lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R] [--hook]
-cargo run -- hook install|uninstall [--user]
+cargo run -- hook install|uninstall [--user] [--absolute]   # bare `aptitude` if on PATH
 cargo run -- prune <file:line | item-id> [--runs N] [--model M] [--apply] [--json]
 cargo run -- trigger <skill> [--all] [--generate | --from-logs] [--runs N] [--with-siblings]
 ```
@@ -122,7 +122,8 @@ assertions are written against canonical names regardless of which agent produce
   and resolves refs conservatively (Missing only when clearly missing), assigns load modes.
 - **lint/** — `diagnostic.rs` (Diagnostic, Edit, Rule trait), `engine.rs` (preset/extends/rules
   resolution with origins), YAML and script rules, inline ignores, text/JSON/SARIF output;
-  `rules/` holds the built-ins (facts on by default; opinions in `aptitude:suggested`).
+  `rules/` holds the built-ins (facts on by default; opinions in `aptitude:suggested` or
+  by name only: `misplaced`, `prose-deny`, `conflict`).
 - **experiment/** — `coverage` (tests' `context:` → sources), `edit` (typed edits → transforms),
   `prune` (sensitivity check, variant runs, cached per-test verdicts).
 - **trigger/** — skill trigger rates: prompts file, `--generate`, `--from-logs` mining, runs.

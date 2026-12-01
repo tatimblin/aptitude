@@ -1,12 +1,11 @@
 //! `duplicate`: the same rule written twice where both copies load together.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use serde::Deserialize;
 
-use super::{is_md, params, word_count, FACTS};
+use super::{load_groups, params, word_count, FACTS};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
-use crate::steering::{Item, ItemKind, Load};
 
 const NAME: &str = "duplicate";
 
@@ -63,31 +62,8 @@ impl Rule for Duplicate {
         };
         let model = ctx.model;
 
-        // Group key: None = always loaded; Some(skill) = that skill's files.
-        let mut groups: BTreeMap<Option<&str>, Vec<&Item>> = BTreeMap::new();
-        for item in &model.items {
-            if !matches!(item.kind, ItemKind::Bullet | ItemKind::Paragraph) {
-                continue;
-            }
-            let Some(src) = model.source(&item.source) else {
-                continue;
-            };
-            if !is_md(src) {
-                continue;
-            }
-            let key = if let Some(skill) = src.skill.as_deref() {
-                Some(skill)
-            } else if src.load == Load::Always {
-                None
-            } else {
-                continue;
-            };
-            groups.entry(key).or_default().push(item);
-        }
-
         let mut out = Vec::new();
-        for mut items in groups.into_values() {
-            items.sort_by(|a, b| (&a.source, a.lines.0).cmp(&(&b.source, b.lines.0)));
+        for items in load_groups(model) {
             let shingles: Vec<Option<HashSet<String>>> = items
                 .iter()
                 .map(|i| {
@@ -173,7 +149,7 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 mod tests {
     use super::super::testutil::*;
     use super::*;
-    use crate::steering::SourceKind;
+    use crate::steering::{ItemKind, Load, SourceKind};
 
     const RULE: &str = "- Always run the full test suite before you open a pull request";
 

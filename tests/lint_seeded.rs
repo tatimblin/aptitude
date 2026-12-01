@@ -43,4 +43,14 @@ fn seeded_fixture_reports_exactly_the_planted_defects() {
         .collect();
     want.sort();
     assert_eq!(got, want);
+
+    // A budget finding is the user's threshold, not a defect.
+    let budget = result.diagnostics.iter().find(|d| d.rule == "budget").unwrap();
+    assert!(
+        budget.message.contains("over your budget of 50 (a threshold you set, not a defect"),
+        "{}",
+        budget.message
+    );
+    // No tests in this repo: coverage stays quiet rather than flagging every file.
+    assert!(!result.diagnostics.iter().any(|d| d.rule == "coverage"));
 }

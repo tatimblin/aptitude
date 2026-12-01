@@ -140,7 +140,14 @@ fn generate(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> 
         }
         eprintln!("Drafting prompts for {}…", s.name);
         let written = trigger::generate(s, args.model.as_deref())?;
-        println!("wrote {}", written.display());
+        println!("wrote {}", written.path.display());
+        if written.dropped > 0 {
+            println!(
+                "  dropped {} should-prompt(s) that copied {}+ words from the description",
+                written.dropped,
+                trigger::prompts::ECHO_WORDS
+            );
+        }
     }
     eprintln!("Review the prompts, then run `aptitude trigger <skill>`.");
     Ok(0)

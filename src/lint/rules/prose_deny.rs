@@ -3,7 +3,7 @@
 use regex::Regex;
 use serde_json::Value;
 
-use super::{line_at, read, SUGGESTED};
+use super::{line_at, read, NO_PRESET};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
 use crate::steering::refs::is_known_cli;
 use crate::steering::{Item, ItemKind, RefKind, SourceKind};
@@ -30,7 +30,7 @@ impl Rule for ProseDeny {
         Severity::Info
     }
     fn presets(&self) -> &'static [&'static str] {
-        SUGGESTED
+        NO_PRESET
     }
     fn description(&self) -> &'static str {
         "A prose ban on a command that a permission deny rule could enforce"

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use super::{strip_prefixes, SUGGESTED};
+use super::{strip_prefixes, NO_PRESET};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
 use crate::steering::{ItemKind, Load, RefKind, Resolved};
 
@@ -30,7 +30,7 @@ impl Rule for Misplaced {
         Severity::Info
     }
     fn presets(&self) -> &'static [&'static str] {
-        SUGGESTED
+        NO_PRESET
     }
     fn description(&self) -> &'static str {
         "An always-loaded item whose paths all sit in one folder; it could load only there"

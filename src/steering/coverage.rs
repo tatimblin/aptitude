@@ -19,6 +19,11 @@ impl Coverage {
     pub fn covers(&self, path: &Path) -> &[TestRef] {
         self.by_source.get(path).map(Vec::as_slice).unwrap_or(&[])
     }
+
+    /// True if at least one test covers at least one source (some `TestRef` exists).
+    pub fn has_tests(&self) -> bool {
+        self.by_source.values().any(|v| !v.is_empty())
+    }
 }
 
 /// A pointer to one aptitude test.

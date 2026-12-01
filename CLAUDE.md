@@ -160,7 +160,9 @@ assertions are written against canonical names regardless of which agent produce
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
   logs (skills listed/invoked, skill files opened); `session.rs` reads logs; `pprof.rs` writes
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
-  hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants).
+  hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
+  names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report
+  the hot-line share (traced / ties / no match).
 - **cli/** — `lint`, `profile`, `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
   `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
 

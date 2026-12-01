@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use super::attrib::Attribution;
 use super::measure::{is_build_artifact, kind_str, load_str, Profile, SkillRow, SourceRow};
 use crate::steering::SteeringModel;
 
@@ -45,7 +46,37 @@ fn counts(m: &BTreeMap<String, usize>) -> String {
     v.iter().map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ")
 }
 
-fn header(p: &Profile) -> String {
+/// How many of the considered tool calls were traced to one steering line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct HotLines {
+    /// Tool calls considered (Bash and the path tools).
+    pub considered: u64,
+    /// Of those, traced to a unique best-matching line.
+    pub traced: u64,
+    /// Not traced: two or more lines tied.
+    pub ties: u64,
+    /// Not traced: no line matched.
+    pub no_match: u64,
+}
+
+impl HotLines {
+    /// The counts of `a`.
+    pub fn of(a: &Attribution) -> Self {
+        let unattributed = a.unattributed.min(a.considered);
+        let ties = a.ties.min(unattributed);
+        HotLines { considered: a.considered, traced: a.considered - unattributed, ties, no_match: unattributed - ties }
+    }
+
+    /// `62 of 112 tool calls traced to a steering line (15 ties, 35 no match)`.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} of {} tool calls traced to a steering line ({} ties, {} no match)",
+            self.traced, self.considered, self.ties, self.no_match
+        )
+    }
+}
+
+fn header(p: &Profile, hot: Option<&HotLines>) -> String {
     let mut o = format!("profile of {}", p.root.display());
     if p.sessions.total == 0 {
         o.push_str(": static view (no session logs found; --sessions <glob> reads others)\n");
@@ -59,6 +90,9 @@ fn header(p: &Profile) -> String {
             if p.sessions.installed > 0 { format!(", {} in other projects", p.sessions.installed) } else { String::new() }
         ));
         o.push_str("Measured columns are counts from session logs.\n");
+        if let Some(h) = hot {
+            o.push_str(&format!("hot lines: {}\n", h.summary()));
+        }
     }
     if let Some(i) = &p.gathered.installed {
         o.push_str(&installed_line(i));
@@ -164,8 +198,13 @@ const NAME_UNOPENED: usize = 5;
 
 /// The default text report.
 pub fn text(p: &Profile) -> String {
+    text_with(p, None)
+}
+
+/// The default text report, with the hot-line share in the header when sessions were read.
+pub fn text_with(p: &Profile, hot: Option<&HotLines>) -> String {
     let measured = p.sessions.total > 0;
-    let mut o = header(p);
+    let mut o = header(p, hot);
 
     o.push_str(&format!("\nsteering files ({})\n", p.sources.len()));
     if p.sources.is_empty() {

@@ -138,6 +138,7 @@ aptitude run --stats                                   # assertion discriminatio
 aptitude run ... --list-tests                          # the plan: runs, reused runs, est. tokens
 aptitude profile [path]                                # sources, load mode, cost; usage from logs
 aptitude profile --pprof profile.pb.gz                 # flame graph: skill › file › heading › item
+aptitude profile --pprof p.pb.gz --pprof-base main     # + static profiles at main and now, for -diff_base
 aptitude profile --installed                           # + this repo's skills used in other projects
 
 aptitude analyze <test.yaml> <session.jsonl>           # assert on an existing session log
@@ -152,8 +153,10 @@ what is shown.
 `aptitude profile --pprof profile.pb.gz` writes a real pprof profile: open it with
 `go tool pprof -http=: profile.pb.gz` from the repo root and the flame graph goes from each
 skill into its files, their headings and the lines under them, weighted by tokens (or
-invocations, opens, loads). The source view shows the values on the markdown lines. See
-[docs/profile.md](docs/profile.md#pprof).
+invocations, opens, loads, the tool calls and reads traced to each line, residency cost, and
+the measured effect of removing an item). Files reached through a reference hang under the
+reference line; the source view shows the values on the markdown lines; samples are labeled
+by origin, test and arm (`-tagfocus=arm=as_is`). See [docs/profile.md](docs/profile.md#pprof).
 
 ### `aptitude run`
 

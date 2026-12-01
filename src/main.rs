@@ -1038,8 +1038,7 @@ mod run_cmd {
         println!("Found {} tool calls", tool_calls.len());
         println!();
         for call in &tool_calls {
-            let params_preview =
-                call.params.get("file_path").or_else(|| call.params.get("command")).and_then(|v| v.as_str()).unwrap_or("");
+            let params_preview = call.target();
             let time = call.timestamp.get(11..19).unwrap_or("??:??:??");
             println!("[{}] {}: {}", time, call.name, params_preview);
         }

@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use super::attrib::{Attribution, Labels, LineHits};
 use super::measure::{is_build_artifact, Profile};
+use super::render::HotLines;
 use crate::ledger::{Arm, RunRecord};
 use crate::steering::{ItemKind, RefKind, SkillDir, SourceKind, SteeringModel};
 
@@ -112,8 +113,11 @@ impl Builder {
         i
     }
 
-    /// The location of function (`name`, `filename`, `start_line`) at `line`.
+    /// The location of function (`name`, `filename`, `start_line`) at `line`. The name is
+    /// stored [`shield`]ed; `filename` as is.
     pub fn frame(&mut self, name: &str, filename: &str, start_line: i64, line: i64) -> u64 {
+        let name = shield(name);
+        let name = name.as_str();
         let key = (name.to_string(), filename.to_string(), start_line);
         let fid = match self.fn_idx.get(&key) {
             Some(id) => *id,
@@ -222,7 +226,8 @@ impl Builder {
             let mut m = Vec::new();
             field_varint(&mut m, 1, *id);
             field_varint(&mut m, 2, *name as u64);
-            field_varint(&mut m, 3, *name as u64);
+            // No system_name: pprof treats a function whose name equals its system name as
+            // mangled and "demangles" it, cutting `<…>` and `(…)` out of names with `<>[]`.
             field_varint(&mut m, 4, *file as u64);
             field_varint(&mut m, 5, *start as u64);
             field_bytes(&mut out, 5, &m);
@@ -279,6 +284,80 @@ fn field_packed(out: &mut Vec<u8>, field: u32, vals: impl Iterator<Item = u64>) 
         varint(&mut m, v);
     }
     field_bytes(out, field, &m);
+}
+
+/// A frame name as pprof displays it intact. pprof's UI takes names for Go/C++/Java
+/// symbols: the flame graph shortens `a/b/c.d` to `c.d` and offers every suffix after a `.`
+/// or `::` for narrow boxes (`SKILL.md` shows as `md`), and `/v2/` is dropped as a Go module
+/// version. So every `.` becomes `․` (U+2024 ONE DOT LEADER), `::` becomes `∶∶` (U+2236),
+/// and a `/` before `v<digits>/` or `v<digits>.` becomes `∕` (U+2215). They look the same;
+/// a regexp `.` still matches them (`-list 'SKILL.md'`), a literal `\.` does not.
+pub fn shield(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '.' => out.push('\u{2024}'),
+            ':' if chars.get(i + 1) == Some(&':') => {
+                out.push_str("\u{2236}\u{2236}");
+                i += 1;
+            }
+            '/' if go_version_at(&chars, i + 1) => out.push('\u{2215}'),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `v<digits>` followed by `/` or `.` starts at `i` (what pprof's Go version regexp strips).
+fn go_version_at(chars: &[char], i: usize) -> bool {
+    if chars.get(i) != Some(&'v') {
+        return false;
+    }
+    let digits = chars[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && matches!(chars.get(i + 1 + digits), Some('/' | '.'))
+}
+
+/// An item's frame name: headings by their line, code blocks by their first command
+/// ([`code_name`]), everything else (a table: its header row) by [`leaf_name`].
+pub fn item_name(kind: ItemKind, text: &str) -> String {
+    match kind {
+        ItemKind::Heading => text.lines().next().unwrap_or("").trim().to_string(),
+        ItemKind::Code => code_name(text),
+        _ => leaf_name(text),
+    }
+}
+
+/// A code block's frame name: its first non-empty, non-comment line, `$ `-prefixed in a
+/// shell block (fence language `bash`, `sh`, `shell`, `zsh`, `console`), cut like
+/// [`leaf_name`]. A block of comments only is named by its first comment.
+pub fn code_name(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let fence = lines.first().map(|l| l.trim_start()).filter(|l| l.starts_with("```") || l.starts_with("~~~"));
+    let lang = fence.map(|f| f.trim_start_matches(['`', '~']).split_whitespace().next().unwrap_or("").to_lowercase());
+    if fence.is_some() {
+        lines.remove(0);
+        let closing = |l: &&str| {
+            let t = l.trim();
+            !t.is_empty() && (t.chars().all(|c| c == '`') || t.chars().all(|c| c == '~'))
+        };
+        if lines.last().is_some_and(closing) {
+            lines.pop();
+        }
+    }
+    let shell = lang.as_deref().is_some_and(|l| ["bash", "sh", "shell", "zsh", "console", "terminal"].contains(&l));
+    let is_comment = |l: &str| l.starts_with('#') || l.starts_with("//");
+    let body: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let Some(first) = body.iter().find(|l| !is_comment(l)).or_else(|| body.first()) else {
+        return leaf_name(&format!("```{}", lang.unwrap_or_default()));
+    };
+    if shell && !is_comment(first) {
+        leaf_name(&format!("$ {}", first.trim_start_matches('$').trim_start()))
+    } else {
+        leaf_name(first)
+    }
 }
 
 /// An item's frame name: its first non-blank line, whitespace collapsed, at most
@@ -407,13 +486,11 @@ fn layout(model: &SteeringModel, path: &str, filename: &str, tokens: u32, cpt: f
         headings.truncate(it.section.len());
         let is_heading = it.kind == ItemKind::Heading;
         let mut chain = headings.clone();
+        let name = item_name(it.kind, &it.text);
         if is_heading {
-            let name = it.text.lines().next().unwrap_or("").trim().to_string();
             headings.push((name.clone(), start));
-            chain.push((name, start));
-        } else {
-            chain.push((leaf_name(&it.text), start));
         }
+        chain.push((name, start));
         let mut w = line_weights(&it.text);
         let span = (it.lines.1 - it.lines.0 + 1) as usize;
         w.resize(span.max(1), 0);
@@ -490,6 +567,34 @@ fn marker(b: &mut Builder, stack: &[u64], what: &str, file: &str) {
     b.add(&s, TOKENS, 1);
 }
 
+/// Unused-file markers across groups: emitted once per profile, unlabeled, for the files
+/// no group used.
+#[derive(Default)]
+struct Markers {
+    used: HashSet<String>,
+    /// Path → (stack, marker name) where it was first seen unused.
+    unused: BTreeMap<String, (Vec<u64>, &'static str)>,
+}
+
+impl Markers {
+    fn unused(&mut self, path: &str, stack: &[u64], what: &'static str) {
+        self.unused.entry(path.to_string()).or_insert_with(|| (stack.to_vec(), what));
+    }
+
+    fn used(&mut self, path: &str) {
+        self.used.insert(path.to_string());
+    }
+
+    fn emit(&self, b: &mut Builder) {
+        b.set_labels(&[]);
+        for (path, (stack, what)) in &self.unused {
+            if !self.used.contains(path) {
+                marker(b, stack, what, path);
+            }
+        }
+    }
+}
+
 // ---- groups ----
 
 /// The sessions of one label combination, measured and attributed.
@@ -548,6 +653,7 @@ struct State<'a> {
     /// Whether any group measured loads (else the static `loaded` view is emitted once).
     any_loads_measured: bool,
     static_loaded_done: bool,
+    markers: Markers,
 }
 
 impl<'a> State<'a> {
@@ -665,9 +771,10 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
         let ff = lay.file_frame(b, 1);
         let ex = take(&md);
         if measured && invocations == 0 {
-            marker(b, &[sf, ff], "(not invoked)", &md);
+            st.markers.unused(&md, &[sf, ff], "(not invoked)");
             emit(b, &[sf], &lay, 0, &ex);
         } else {
+            st.markers.used(&md);
             let mult = if measured { invocations } else { 1 };
             if measured {
                 b.add(&[sf, ff], LOADS, mult);
@@ -725,12 +832,13 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
             };
             if opens == 0 {
                 let ff = lay.file_frame(b, 1);
-                marker(b, &[sf, ff], "(not opened)", &path);
+                st.markers.unused(&path, &[sf, ff], "(not opened)");
                 emit(b, &[sf], &lay, 0, &ex);
                 placed.insert(path.clone(), vec![sf]);
                 st.remember(&path, &[sf]);
                 continue;
             }
+            st.markers.used(&path);
             // Parts: one per edge from a placed file, then direct.
             let edges: Vec<(String, u32, i64)> =
                 incoming.get(&path).map(|es| es.iter().filter(|e| placed.contains_key(&e.0)).cloned().collect()).unwrap_or_default();
@@ -798,10 +906,11 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
         st.remember(&r.source, &[loaded]);
         let loads = r.measured.as_ref().map_or(0, |m| m.loads as i64);
         if loads_measured && loads == 0 {
-            marker(b, &[loaded, ff], "(not loaded)", &r.source);
+            st.markers.unused(&r.source, &[loaded, ff], "(not loaded)");
             emit(b, &[loaded], &lay, 0, &ex);
             continue;
         }
+        st.markers.used(&r.source);
         let mult = if loads_measured { loads } else { i64::from(static_tokens) };
         if loads_measured {
             b.add(&[loaded, ff], LOADS, mult);
@@ -927,10 +1036,12 @@ pub fn build_groups(groups: &[Group], inp: &Inputs) -> Builder {
         placed: HashMap::new(),
         any_loads_measured: groups.iter().any(|g| g.profile.sessions.total > g.profile.sessions.installed),
         static_loaded_done: false,
+        markers: Markers::default(),
     };
     for g in groups {
         emit_group(&mut b, &mut st, g);
     }
+    st.markers.emit(&mut b);
     emit_effects(&mut b, &mut st);
     b
 }
@@ -941,18 +1052,19 @@ pub fn build(p: &Profile, model: &SteeringModel, skills: &[SkillDir], cpt: f64) 
     build_groups(&[Group::unlabeled(p.clone())], &inp)
 }
 
-/// The comment of a profile of `p`.
-pub fn comment(p: &Profile) -> String {
+/// The comment of a profile of `p`, with the hot-line share when given.
+pub fn comment(p: &Profile, hot: Option<&HotLines>) -> String {
     if p.sessions.total == 0 {
         format!("aptitude {} profile: static view (tokens x 1); tokens are estimates", env!("CARGO_PKG_VERSION"))
     } else {
         format!(
-            "aptitude {} profile: {} sessions ({} user, {} runs, {} other projects); tokens are estimates",
+            "aptitude {} profile: {} sessions ({} user, {} runs, {} other projects){}; tokens are estimates",
             env!("CARGO_PKG_VERSION"),
             p.sessions.total,
             p.sessions.user,
             p.sessions.runs,
-            p.sessions.installed
+            p.sessions.installed,
+            hot.map(|h| format!("; hot lines: {}", h.summary())).unwrap_or_default()
         )
     }
 }
@@ -971,7 +1083,7 @@ pub fn finish(b: &mut Builder, comment: &str) -> anyhow::Result<Vec<u8>> {
 
 /// The gzipped profile bytes for `p` (unlabeled).
 pub fn bytes(p: &Profile, model: &SteeringModel, skills: &[SkillDir], cpt: f64) -> anyhow::Result<Vec<u8>> {
-    finish(&mut build(p, model, skills, cpt), &comment(p))
+    finish(&mut build(p, model, skills, cpt), &comment(p, None))
 }
 
 /// The gzipped profile bytes of `groups`.
@@ -1082,7 +1194,10 @@ mod tests {
         let types = msgs(1).iter().map(|fs| strings[num(fs, 1) as usize].clone()).collect();
         let funcs: HashMap<u64, (String, String)> = msgs(5)
             .iter()
-            .map(|fs| (num(fs, 1), (strings[num(fs, 2) as usize].clone(), strings[num(fs, 4) as usize].clone())))
+            .map(|fs| {
+                assert_eq!(num(fs, 3), 0, "no system_name: pprof would demangle the name");
+                (num(fs, 1), (plain(&strings[num(fs, 2) as usize]), strings[num(fs, 4) as usize].clone()))
+            })
             .collect();
         let locs: HashMap<u64, (String, String, i64)> = msgs(4)
             .iter()
@@ -1177,6 +1292,10 @@ mod tests {
         s.iter().map(|x| x.1[idx]).sum()
     }
 
+    fn is_marker(s: &Sample) -> bool {
+        s.0.last().is_some_and(|f| f.0.starts_with("(not "))
+    }
+
     fn names(s: &Sample) -> Vec<&str> {
         s.0.iter().map(|f| f.0.as_str()).collect()
     }
@@ -1255,8 +1374,8 @@ mod tests {
             .map(|x| x.1[TOKENS])
             .sum();
         assert_eq!(md, item_tokens(&f.model, "skills/foo/SKILL.md") * 3);
-        // Labels on every sample of the group.
-        assert!(s.iter().all(|x| x.2.iter().any(|l| l.0 == "arm" && l.1 == "as_is")));
+        // Labels on every sample of the group (unused-file markers are unlabeled).
+        assert!(s.iter().filter(|x| !is_marker(x)).all(|x| x.2.iter().any(|l| l.0 == "arm" && l.1 == "as_is")));
     }
 
     #[test]
@@ -1350,11 +1469,104 @@ mod tests {
         for (v, p) in &w {
             assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("out.arm-{v}.pb.gz"));
             let (_, s) = decode(&std::fs::read(p).unwrap());
-            assert!(s.iter().all(|x| x.2.iter().any(|l| l.0 == "arm" && &l.1 == v)));
+            assert!(s.iter().filter(|x| !is_marker(x)).all(|x| x.2.iter().any(|l| l.0 == "arm" && &l.1 == v)));
         }
         assert!(write_split(vec![], &inp, "nope", &out).is_err());
         assert_eq!(sibling(Path::new("a/p.pb.gz"), "base"), Path::new("a/p.base.pb.gz"));
         assert_eq!(sibling(Path::new("p.prof"), "static"), Path::new("p.static.pb.gz"));
+    }
+
+    /// A shielded name back to plain text.
+    fn plain(s: &str) -> String {
+        s.replace('\u{2024}', ".").replace('\u{2236}', ":").replace('\u{2215}', "/")
+    }
+
+    /// Every function name in `gz`, as encoded.
+    fn raw_names(gz: &[u8]) -> Vec<String> {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).unwrap();
+        let top = fields(&raw);
+        let strings: Vec<String> =
+            top.iter().filter(|x| x.0 == 6).map(|x| String::from_utf8(x.2.clone()).unwrap()).collect();
+        top.iter().filter(|x| x.0 == 5).map(|x| strings[num(&fields(&x.2), 2) as usize].clone()).collect()
+    }
+
+    #[test]
+    fn names_survive_pprof_shortening() {
+        // pprof's ShortenFunctionName / suffix split fire on `.`, `::` and `/v2/`.
+        assert_eq!(shield("skills/foo/SKILL.md"), "skills/foo/SKILL\u{2024}md");
+        assert_eq!(shield("a::b"), "a\u{2236}\u{2236}b");
+        assert_eq!(shield("api/v2/x and v1. /v/x"), "api\u{2215}v2/x and v1\u{2024} /v/x");
+        assert_eq!(plain(&shield("→ references/x.md")), "→ references/x.md");
+        let f = fx();
+        let gz = bytes(&f.p, &f.model, &f.skills, 4.0).unwrap();
+        let names = raw_names(&gz);
+        assert!(names.iter().any(|n| n == "skills/foo/SKILL\u{2024}md"), "{names:?}");
+        assert!(names.iter().all(|n| !n.contains('.') && !n.contains("::")), "{names:?}");
+        // The filename stays the real path, for the source view.
+        let (_, s) = decode(&gz);
+        assert!(s.iter().any(|x| x.0.iter().any(|f| f.1 == "skills/foo/SKILL.md")));
+    }
+
+    #[test]
+    fn code_blocks_are_named_by_their_first_command() {
+        let c = |t: &str| item_name(ItemKind::Code, t);
+        assert_eq!(c("```bash\n# check it\n\nclaude plugin details local-routine\n```"), "$ claude plugin details local-routine");
+        assert_eq!(c("```console\n$ make check\n```"), "$ make check");
+        assert_eq!(c("```python\n# setup\nimport os\n```"), "import os");
+        assert_eq!(c("```\n— added by assistant\n```"), "— added by assistant");
+        assert_eq!(c("```bash\n# only a comment\n```"), "# only a comment");
+        assert_eq!(c("```yaml\n```"), "```yaml");
+        assert_eq!(c("    indented code"), "indented code");
+        assert_eq!(c(&format!("```sh\n{}\n```", "x".repeat(80))).chars().count(), LEAF_CHARS + 1);
+        assert_eq!(item_name(ItemKind::Table, "| a | b |\n|---|---|\n| 1 | 2 |"), "| a | b |");
+        assert_eq!(item_name(ItemKind::Heading, "## Run  \n"), "## Run");
+    }
+
+    #[test]
+    fn unused_markers_once_per_profile_and_only_when_unused_everywhere() {
+        let f = fx();
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        // scripts/run.py has no row: never opened, in every group.
+        let gs: Vec<Group> = ["as_is", "without_context", "variant"]
+            .iter()
+            .map(|a| Group { labels: Some(labels(a)), profile: measured(f.p.clone()), attrib: Attribution::default() })
+            .collect();
+        let (_, s) = decode(&bytes_groups(&gs, &inp, "t").unwrap());
+        let markers: Vec<&Sample> = s.iter().filter(|x| is_marker(x)).collect();
+        assert_eq!(markers.len(), 1, "one marker, not one per group");
+        assert_eq!(names(markers[0]), ["skill:foo", "skills/foo/scripts/run.py", "(not opened)"]);
+        assert_eq!(markers[0].1[TOKENS], 1);
+        assert!(markers[0].2.is_empty(), "unlabeled");
+        // Opened in one group: no marker at all.
+        let mut opened = measured(f.p.clone());
+        opened.skill_files[0].files.push(FileRow {
+            path: "skills/foo/scripts/run.py".into(),
+            opened: 1,
+            first_opened: 0,
+            via: [("Read".to_string(), 1)].into_iter().collect(),
+        });
+        let mut gs = gs;
+        gs[1].profile = opened;
+        let (_, s) = decode(&bytes_groups(&gs, &inp, "t").unwrap());
+        assert!(!s.iter().any(is_marker));
+    }
+
+    #[test]
+    fn comment_carries_the_hot_line_share() {
+        let f = fx();
+        assert!(!comment(&f.p, None).contains("hot lines"));
+        let p = measured(f.p.clone());
+        let a = Attribution { considered: 112, unattributed: 50, ties: 15, ..Default::default() };
+        let h = HotLines::of(&a);
+        assert_eq!((h.traced, h.ties, h.no_match), (62, 15, 35));
+        let line = "hot lines: 62 of 112 tool calls traced to a steering line (15 ties, 35 no match)";
+        assert!(comment(&p, Some(&h)).contains(line));
+        // The text report: the line in the header, the rest unchanged.
+        let with = super::super::render::text_with(&p, Some(&h));
+        assert!(with.contains(&format!("{line}\n")));
+        assert_eq!(with.replace(&format!("{line}\n"), ""), super::super::render::text(&p));
     }
 
     /// `go tool pprof` reads the labels and sample types (needs Go).
@@ -1375,7 +1587,13 @@ mod tests {
             String::from_utf8_lossy(&o.stdout).into_owned()
         };
         assert!(go(&["-tags"]).contains("as_is"));
-        assert!(go(&["-top", "-sample_index=reads"]).contains("- Use make."));
+        // Names print intact (the `.` is a look-alike) and a regexp `.` still matches it.
+        assert!(go(&["-top", "-sample_index=reads"]).contains("- Use make\u{2024}"));
+        assert!(go(&["-top", "-focus=Use make.$", "-sample_index=reads"]).contains("Use make"));
+        // The documented per-line recipe: the items of one file.
+        let list = go(&["-list", ".", "-show=skills/foo/SKILL\\.md$"]);
+        assert!(list.contains("ROUTINE") && list.contains("in skills/foo/SKILL.md"), "{list}");
+        assert!(!list.contains("in CLAUDE.md"), "{list}");
         assert!(go(&["-top", "-tagfocus=arm=as_is"]).contains("tokens"));
         assert!(go(&["-raw"]).contains("effect/percent"));
         assert!(!go(&["-top", "-tagignore=origin=run"]).contains("Use make"));

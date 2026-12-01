@@ -54,12 +54,18 @@ All tokens are estimates (`chars / steering.chars_per_token`).
 
 The last line is the always-loaded total: always-loaded files plus skill listings.
 
+With logs, the header also says how many tool calls the hot-line attribution (pprof's
+`actions` and `reads`, below) could place: `hot lines: 62 of 112 tool calls traced to a
+steering line (15 ties, 35 no match)`. Only Bash and the path tools are considered; a call
+is traced when one line is its unique best match, and the rest are ties (two or more lines
+matched equally) or no match.
+
 `--files` lists every steering file (`path kind load tokens items`), plus a `used` column
 with logs: `loaded in N/M sessions`, `invoked N times` (SKILL.md) or `opened in N/M
 invocations` (skill files).
 
 `--json` prints the summary above (sources, skills, skill files, totals, session counts),
-not the item model.
+not the item model. With logs it adds `hot_lines`: `{considered, traced, ties, no_match}`.
 
 ## Other projects (`--installed`)
 
@@ -91,8 +97,10 @@ go tool pprof -http=: profile.pb.gz        # from the repo root
 `--pprof` also writes the profile as a gzipped pprof protobuf, from the same data as the
 report: the steering model, plus whatever sessions were read (your sessions, ledger runs,
 and other projects with `--installed`; nothing else), plus the run ledger for `effect`.
-Without logs it is the static view. The text and `--json` output do not change. After
-writing, aptitude prints the `go tool pprof` commands that open what it wrote.
+Without logs it is the static view. The text and `--json` output do not change. The
+profile's comment (`-comments`, or the header of `-top`) carries the session counts and the
+hot-line share. After writing, aptitude prints the `go tool pprof` commands that open what
+it wrote.
 
 ### Stacks
 
@@ -107,17 +115,36 @@ other › <file> › …
 ```
 
 One frame per heading on the path to the item, named by the heading line; the leaf is the
-item (bullet, paragraph, code block, table), named by its first ~50 characters. A heading's
+item, named by its first ~50 characters: a bullet or paragraph by its first line, a table by
+its header row, a code block by its first non-empty, non-comment line (`$ `-prefixed in a
+`bash`/`sh`/`shell`/`zsh`/`console` block, e.g. `$ claude plugin details local-routine`). A heading's
 own tokens sit on its frame. `(listing)` is the skill's listing entry (name + description,
 line 1). `loaded` holds CLAUDE.md, rules, AGENTS.md and files from outside the repo that the
 sessions loaded. `other` holds attributed lines of files placed nowhere else.
 
+**Names.** pprof's UI takes frame names for Go, C++ or Java symbols: the flame graph would
+shorten `skills/x/SKILL.md` to `SKILL.md`, show only `md` in a narrow box, and cut `(…)` or
+`<…>` out of names with brackets. So in frame names every `.` is written as `․` (U+2024),
+`::` as `∶∶` and the `/` of `/v2/` as `∕`; they look the same and names render whole in the
+flame graph, `-top` and `-list`. A regexp `.` matches them (`-focus='SKILL.md'` works),
+a literal `\.` does not. Each frame's `filename` is the real repo path.
+
 **Lines.** Every frame of a repo file has `filename` = the repo-relative path. An item's
 values are spread over its lines (by characters per line; the parts sum to the item's
 value), one location per line of the same function, so the flame graph shows one box per
-item while `go tool pprof -list <regexp> profile.pb.gz` and the source view (run from the
-repo root) put a value on each markdown line. Scripts have no items: their tokens are spread
-over their lines on the file frame. Hot lines and reads sit on their exact line.
+item while `-list` and the source view (run from the repo root) put a value on each
+markdown line. `-list` matches function names (the headings and items), not files, so pick
+a file's frames with `-show`, which also matches the filename:
+
+```
+go tool pprof -list . -show='skills/local-routine/SKILL\.md$' profile.pb.gz   # one file, per line
+go tool pprof -list . -show='SKILL\.md$' profile.pb.gz                       # every SKILL.md
+go tool pprof -list '^## Workflow$' profile.pb.gz                            # one heading
+```
+
+In the web UI, VIEW › Source does the same for the current focus. Scripts have no items:
+their tokens are spread over their lines on the file frame. Hot lines and reads sit on their
+exact line.
 
 **References.** A skill file reached through a reference is a child of that reference:
 `SKILL.md › ## Heading › → references/x.md › references/x.md › …`, where the `→` frame is at
@@ -155,7 +182,11 @@ placed.
 
 With session logs, a file never opened, a file never loaded and a skill never invoked still
 appear, as a 1-token `(not opened)`, `(not loaded)` or `(not invoked)` leaf: a narrow sliver
-rather than a missing box.
+rather than a missing box. Each marker is emitted once per profile, without labels, and only
+when no session group used the file.
+
+`effect` 0 means "tested, no change", and `-top` hides zero values. To list every tested
+item, 0 included, with its runs: `go tool pprof -traces -sample_index=effect -tagfocus=n=1: profile.pb.gz`.
 
 ### Labels
 
@@ -191,13 +222,16 @@ heading and item even when lines moved. A renamed heading shows as one removed a
 
 ```
 aptitude profile --runs --pprof p.pb.gz --pprof-split arm
-go tool pprof -http=: -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz
+go tool pprof -http=: -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz   # what the steering adds
+go tool pprof -http=: -diff_base p.arm-variant.pb.gz p.arm-as_is.pb.gz           # what the removed item adds
 go tool pprof -top -sample_index=actions -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz
 ```
 
 `--pprof-split <label>` (one of `origin`, `test`, `arm`, `model`, `steering_hash`) also
 writes one file per value of that label, `<stem>.<label>-<value>.pb.gz` (`none` for groups
 without it), for measured diffs between arms or models. `effect` is in the main file only.
+For `arm`, aptitude suggests the two diffs above when both files exist; the `trigger` arm
+comes from other tests (trigger files), so it is never paired with `as_is`.
 
 ### What is not measurable
 

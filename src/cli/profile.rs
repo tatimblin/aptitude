@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::lint::LintConfig;
 use crate::profile::collect::{self, Sources};
 use crate::profile::measure::{self, Context};
-use crate::profile::render;
+use crate::profile::render::{self, HotLines};
 use crate::profile::session::Session;
 use crate::profile::{attrib, attrib::Labels, collect::Gathered, pprof, Profile};
 use std::collections::BTreeMap;
@@ -116,15 +116,21 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
     let profile = measure::measure(&ctx, &sessions, gathered);
+    // The share of tool calls traced to a steering line (only when sessions were read).
+    let hot = (!sessions.is_empty()).then(|| HotLines::of(&attrib::attribute(&ctx, &sessions)));
     if let Some(out) = &args.pprof {
-        write_pprof(args, &ctx, &sessions, &profile, scfg.chars_per_token, &scfg, out)?;
+        write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), scfg.chars_per_token, &scfg, out)?;
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&profile)?);
+        let mut v = serde_json::to_value(&profile)?;
+        if let (Some(h), Some(obj)) = (&hot, v.as_object_mut()) {
+            obj.insert("hot_lines".into(), serde_json::to_value(h)?);
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
     } else if args.files {
         print!("{}", render::files(&profile, &model));
     } else {
-        print!("{}", render::text(&profile));
+        print!("{}", render::text_with(&profile, hot.as_ref()));
     }
     Ok(0)
 }
@@ -155,23 +161,25 @@ fn groups(ctx: &Context, sessions: &[Session], overall: &Profile) -> Vec<pprof::
 }
 
 /// `--pprof` (with `--pprof-base` / `--pprof-split`): write the files and print how to open them.
+#[allow(clippy::too_many_arguments)]
 fn write_pprof(
     args: &ProfileArgs,
     ctx: &Context,
     sessions: &[Session],
     profile: &Profile,
+    hot: Option<&HotLines>,
     cpt: f64,
     scfg: &steering::SteeringConfig,
     out: &Path,
 ) -> anyhow::Result<()> {
     let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
     let gs = groups(ctx, sessions, profile);
-    std::fs::write(out, pprof::bytes_groups(&gs, &inp, &pprof::comment(profile))?)?;
+    std::fs::write(out, pprof::bytes_groups(&gs, &inp, &pprof::comment(profile, hot))?)?;
     let o = out.display();
     eprintln!("wrote {o}; from the repo root:");
     eprintln!("  go tool pprof -http=: {o}");
     eprintln!("  go tool pprof -top -sample_index=reads {o}      # also actions, denials, errors, token_calls, weighted_cost, effect");
-    eprintln!("  go tool pprof -list 'SKILL.md' {o}               # per-line values");
+    eprintln!("  go tool pprof -list . -show='SKILL\\.md$' {o}    # per-line values of every SKILL.md");
     if !sessions.is_empty() {
         eprintln!("  go tool pprof -http=: -tagroot=origin,test {o}   # group by session label");
         eprintln!("  go tool pprof -top -tagfocus=arm=as_is {o}");
@@ -200,12 +208,50 @@ fn write_pprof(
         let written = pprof::write_split(gs, &inp, key, out)?;
         let paths: Vec<String> = written.iter().map(|(_, p)| p.display().to_string()).collect();
         eprintln!("wrote {} file(s), one per {key}: {}", paths.len(), paths.join(", "));
-        if paths.len() >= 2 {
-            eprintln!("  go tool pprof -http=: -diff_base {} {}", paths[0], paths[1]);
+        for (base, new) in split_diffs(key, &written) {
+            eprintln!("  go tool pprof -http=: -diff_base {} {}", base.display(), new.display());
         }
         for p in &paths {
             eprintln!("  go tool pprof -top -sample_index=actions {p}");
         }
     }
     Ok(())
+}
+
+/// `(base, new)` pairs worth diffing among the `--pprof-split` files: for `arm`, what the
+/// steering adds (`without_context` → `as_is`) and what the removed item adds (`variant` →
+/// `as_is`), never `trigger` (other tests); for other labels, the first two values.
+fn split_diffs(key: &str, written: &[(String, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let get = |v: &str| written.iter().find(|(x, _)| x == v).map(|(_, p)| p.clone());
+    if key != "arm" {
+        return match written {
+            [a, b, ..] => vec![(a.1.clone(), b.1.clone())],
+            _ => vec![],
+        };
+    }
+    let Some(as_is) = get("as_is") else { return vec![] };
+    ["without_context", "variant"].iter().filter_map(|base| get(base).map(|b| (b, as_is.clone()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_diffs_pair_arms_with_as_is_never_trigger() {
+        let w = |vs: &[&str]| -> Vec<(String, PathBuf)> {
+            vs.iter().map(|v| (v.to_string(), PathBuf::from(format!("p.arm-{v}.pb.gz")))).collect()
+        };
+        let pairs = |key: &str, vs: &[&str]| -> Vec<(String, String)> {
+            split_diffs(key, &w(vs)).into_iter().map(|(a, b)| (a.display().to_string(), b.display().to_string())).collect()
+        };
+        let p = |a: &str, b: &str| (format!("p.arm-{a}.pb.gz"), format!("p.arm-{b}.pb.gz"));
+        assert_eq!(
+            pairs("arm", &["as_is", "trigger", "variant", "without_context"]),
+            [p("without_context", "as_is"), p("variant", "as_is")]
+        );
+        assert_eq!(pairs("arm", &["as_is", "trigger"]), []);
+        assert_eq!(pairs("arm", &["trigger", "without_context"]), []);
+        assert_eq!(pairs("model", &["a", "b", "c"]), [p("a", "b")]);
+    }
 }

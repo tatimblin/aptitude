@@ -393,7 +393,9 @@ fn decode(gz: &[u8]) -> Decoded {
     let types: Vec<String> = msgs(1).iter().map(|fs| strings[num(fs, 1) as usize].clone()).collect();
     let mut funcs = std::collections::HashMap::new();
     for fs in msgs(5) {
-        funcs.insert(num(&fs, 1), (strings[num(&fs, 2) as usize].clone(), strings[num(&fs, 4) as usize].clone()));
+        // Names are shielded for pprof's UI (`.` → `․`); compare against the plain text.
+        let name = strings[num(&fs, 2) as usize].replace('\u{2024}', ".");
+        funcs.insert(num(&fs, 1), (name, strings[num(&fs, 4) as usize].clone()));
     }
     let mut locs = std::collections::HashMap::new();
     for fs in msgs(4) {

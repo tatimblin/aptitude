@@ -87,6 +87,44 @@ scripts/ab.sh examples/pnpm/test.aptitude.yaml 5
 it trigger, is it followed, does it stay quiet when irrelevant), subagent
 delegation, test-first workflows, protected files and reply format.
 
+## A real fix, measured
+
+`local-routine` is a skill that schedules prompts through a `SessionStart` hook.
+Its step 1 tells the agent to confirm the hook is registered before adding a
+routine. Every test run passed, but the run evidence and `profile --pprof`
+(sample type `denials`) put 2 failed tool calls per run on the same two lines
+of step 1:
+
+```
+  • denied: Bash `claude plugin details local-routine 2>&1 | head -20; echo ---; grep …`
+      [This Bash command contains multiple operations. The following part requires approval…]
+  • denied: Bash `grep -A5 '"SessionStart"' ~/.claude/settings.json`
+      [grep in '~/.claude/settings.json' was blocked…]
+```
+
+**Fix 1:** one `local_routine.py status` command that checks both ways the hook
+can be registered and prints one verdict. A new assertion (no hook check may be
+denied) failed in 7/7 existing runs (replayed with `aptitude analyze`, no new
+runs) and passed in only 1/6 new ones. The evidence said why:
+
+```
+  • denied: Bash `SKILL_DIR=…/local-routine; python3 "$SKILL_DIR"/scripts/local_routine.py status`
+      [A variable set in this command can't be checked before it runs]
+```
+
+The skill's own "Resolving script paths" section told the agent to set a shell
+variable, so *every* script command needed approval. **Fix 2:** write the
+absolute path inline, never set a variable.
+
+| sonnet, per run | runs | hook check | tool calls | failed calls | API calls | weighted tokens |
+|---|---|---|---|---|---|---|
+| before | 7 | 0/7 | 5.1 | 2.0 | 5.0 | 32.4k |
+| fix 1 | 6 | 1/6 | 4.3 | 0.8 | 4.8 | 26.9k |
+| fix 2 | 6 | 6/6 | 3.5 | 0.0 | 4.0 | 22.0k (−32%) |
+
+The other assertions kept passing. In an interactive session, each of those
+failed calls is a permission prompt the user has to answer.
+
 ## What you can assert
 
 ```yaml

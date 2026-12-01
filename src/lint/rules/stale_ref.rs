@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{params, ref_candidates, FACTS};
-use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
+use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
 use crate::steering::{Qualifier, RefKind, Resolved};
 
 const NAME: &str = "stale-ref";
@@ -64,7 +64,9 @@ impl Rule for StaleRef {
                 // Fenced refs are usually examples, but a fenced command that runs a script
                 // out of the skill's own folder (`"$SKILL_DIR"/scripts/x.py`) is the real thing.
                 let skill_local = matches!(r.qualifier, Some(Qualifier::SkillDir | Qualifier::PluginRoot));
-                if r.resolved != Resolved::Missing || (r.in_fence && !skill_local) {
+                // A drawn layout tree (`├── store/`) in a fence is a claim about the repo.
+                let tree = r.in_fence && crate::steering::is_layout_tree(&item.text);
+                if r.resolved != Resolved::Missing || (r.in_fence && !skill_local && !tree) {
                     continue;
                 }
                 if !reported.insert((r.kind, r.value.as_str())) {
@@ -78,16 +80,35 @@ impl Rule for StaleRef {
                             .or_insert_with(|| last_seen(ctx.root, &cands))
                             .clone();
                         match last {
-                            Some((sha, deleted)) => ctx.diag(
+                            Some((sha, true)) => match renamed_to(ctx.root, &sha, &cands) {
+                                Some((cand, new)) => {
+                                    let mut d = ctx.diag(
+                                        NAME,
+                                        Layer::Fact,
+                                        &item.source,
+                                        r.line,
+                                        format!("`{}` no longer exists (renamed to `{new}` in {sha})", r.value),
+                                    );
+                                    d.evidence.push(format!("renamed to {new}"));
+                                    if let Some(text) = replace_written(&item.text, &r.value, &cand, &new) {
+                                        d.fixes.push(Edit::Replace { item: item.id.clone(), text });
+                                    }
+                                    d
+                                }
+                                None => ctx.diag(
+                                    NAME,
+                                    Layer::Fact,
+                                    &item.source,
+                                    r.line,
+                                    format!("`{}` no longer exists (deleted in {sha})", r.value),
+                                ),
+                            },
+                            Some((sha, false)) => ctx.diag(
                                 NAME,
                                 Layer::Fact,
                                 &item.source,
                                 r.line,
-                                if deleted {
-                                    format!("`{}` no longer exists (deleted in {sha})", r.value)
-                                } else {
-                                    format!("`{}` no longer exists (last seen in {sha})", r.value)
-                                },
+                                format!("`{}` no longer exists (last seen in {sha})", r.value),
                             ),
                             None if !p.unresolved => continue,
                             None => {
@@ -138,6 +159,76 @@ fn last_seen(root: &Path, paths: &[PathBuf]) -> Option<(String, bool)> {
     let sha = git_log(root, paths, &[])?;
     let deleted = git_log(root, paths, &["--diff-filter=D"]).is_some_and(|d| d == sha);
     Some((sha, deleted))
+}
+
+/// If commit `sha` renamed one of `paths` (a file, or every file of a directory to one new
+/// directory), the matching path and its new name, provided the new name still exists.
+fn renamed_to(root: &Path, sha: &str, paths: &[PathBuf]) -> Option<(PathBuf, String)> {
+    let out = Command::new("git")
+        .args(["show", "-M", "--diff-filter=R", "--name-status", "--format=", sha])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pairs: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let status = f.next()?;
+            status.starts_with('R').then_some(())?;
+            Some((f.next()?, f.next()?))
+        })
+        .collect();
+    for p in paths {
+        let ps = crate::steering::rel_path_str(p);
+        let ps = ps.trim_end_matches('/');
+        if let Some((_, new)) = pairs.iter().find(|(old, _)| *old == ps) {
+            if root.join(new).exists() {
+                return Some((p.clone(), (*new).to_string()));
+            }
+        }
+        // A directory: every renamed file under it moved to the same new directory.
+        let prefix = format!("{ps}/");
+        let dirs: std::collections::BTreeSet<&str> = pairs
+            .iter()
+            .filter_map(|(old, new)| new.strip_suffix(old.strip_prefix(&prefix)?)?.strip_suffix('/'))
+            .collect();
+        if dirs.len() == 1 {
+            let new = dirs.into_iter().next().unwrap_or_default();
+            if !new.is_empty() && root.join(new).is_dir() {
+                return Some((p.clone(), format!("{new}/")));
+            }
+        }
+    }
+    None
+}
+
+/// The item text with the written form of `value` (which named the repo path `cand`)
+/// replaced by the matching form of `new`. The written form is the longest `/`-suffix of
+/// `value` that appears in a code span or link in the text; the replacement keeps the same
+/// base when `new` lives under it, else it is the full repo-relative `new`.
+fn replace_written(text: &str, value: &str, cand: &Path, new: &str) -> Option<String> {
+    let segs: Vec<&str> = value.trim_end_matches('/').split('/').collect();
+    let dir = value.ends_with('/');
+    let cand = crate::steering::rel_path_str(cand);
+    let cand = cand.trim_end_matches('/');
+    for i in 0..segs.len() {
+        let written = segs[i..].join("/");
+        let written = if dir { format!("{written}/") } else { written };
+        let bare = written.trim_end_matches('/');
+        let Some(base) = cand.strip_suffix(bare) else { continue };
+        let new_written = new.strip_prefix(base).filter(|_| !base.is_empty()).unwrap_or(new);
+        for (open, close) in [("`", "`"), ("(", ")")] {
+            let needle = format!("{open}{written}{close}");
+            if text.contains(&needle) {
+                return Some(text.replacen(&needle, &format!("{open}{new_written}{close}"), 1));
+            }
+        }
+    }
+    None
 }
 
 fn git_log(root: &Path, paths: &[PathBuf], extra: &[&str]) -> Option<String> {
@@ -223,6 +314,54 @@ mod tests {
             (3, Path::new("CLAUDE.md"))
         );
         assert!(d[0].item_id.is_some());
+    }
+
+    #[test]
+    fn renamed_file_has_new_name_and_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        write(root, "app/store/memory-store.ts", "export const memory = 1;\n// enough content to detect a rename\n");
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "add"]);
+        std::fs::create_dir_all(root.join("app/test/support")).unwrap();
+        git(root, &["mv", "app/store/memory-store.ts", "app/test/support/memory-store.ts"]);
+        git(root, &["commit", "-qm", "move"]);
+
+        let text = "  - `store/` the seam: `memory-store.ts` (tests)";
+        let m = ModelBuilder::new(root)
+            .source("CLAUDE.md", SourceKind::ClaudeMd)
+            .item_refs(
+                ItemKind::Bullet,
+                4,
+                text,
+                vec![rf(RefKind::Path, "app/store/memory-store.ts", 4, Resolved::Missing)],
+            )
+            .build();
+        let d = run(&StaleRef, &m, "");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(
+            d[0].message.contains("renamed to `app/test/support/memory-store.ts` in "),
+            "{}",
+            d[0].message
+        );
+        assert_eq!(d[0].evidence, ["renamed to app/test/support/memory-store.ts"]);
+        assert_eq!(
+            d[0].fixes,
+            [Edit::Replace {
+                item: m.items[0].id.clone(),
+                text: "  - `store/` the seam: `app/test/support/memory-store.ts` (tests)".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn replace_keeps_base() {
+        assert_eq!(
+            replace_written("see [a](docs/a.md)", "docs/a.md", Path::new("pkg/docs/a.md"), "pkg/docs/b.md").as_deref(),
+            Some("see [a](docs/b.md)")
+        );
+        assert_eq!(replace_written("no span here", "x.md", Path::new("x.md"), "y.md"), None);
     }
 
     #[test]

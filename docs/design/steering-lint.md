@@ -174,7 +174,10 @@ Built-in rules use the same public API.
 
 | Rule | Kind | Preset | Reports |
 |---|---|---|---|
-| `stale-ref` | static | facts | A path, script or command that no longer exists |
+| `stale-ref` | static | facts | A path, script or command that no longer exists. Paths in a layout map (nested bullets that lead with a directory span, or a drawn/indented tree) are joined to their parent first; a path git saw renamed gets "renamed to" and a replace fix |
+| `flag-drift` | static | facts | A skill's markdown runs `scripts/X` with a `--flag` X does not declare (argparse/click literals, `parseArgs` keys, shell `case` arms; comments and docstrings don't count) |
+| `env-undocumented` | static | facts | An environment variable a skill's scripts read that none of its `.md` files mention: `warning` when read without a fallback, `info` with one; `allow:` replaces the default list (PATH, HOME, ..., CLAUDE_*) |
+| `skill-dependency` | static | facts | At `info`: a skill that runs another skill's script, points into its folder, invokes or names it. With coverage, a `warning` for each test that installs the skill but not the one it calls |
 | `skill-repo-path` | static | facts | A skill file naming a path by its repo location (`skills/x/references/a.md`, or another skill's folder), which won't exist once the skill is installed; fix rewrites own-skill paths to skill-relative |
 | `duplicate` | static | facts | The same rule in two places |
 | `budget` | cost | facts | Only with a `budget:` configured: a source or total over **your** limit, at `info` (raise with `rules: budget: warning`); worded as your threshold, not a defect. Silent with no limits: cost is shown by `aptitude model` |
@@ -206,7 +209,9 @@ rules:
 ```
 
 Every finding names where its rule came from (`filler (team-style.yaml)`), so measured facts
-are never confused with someone's style.
+are never confused with someone's style. An `extends:` list that never reaches
+`aptitude:facts` (directly or through an extended file) gets one `info` notice, since
+`extends:` replaces the default; `extends: []` is taken as deliberate and gets none.
 
 A heuristic `conflict` rule (a prohibition and a directive about the same action, by word
 overlap) was built and removed: 0 true positives in 12 hand-labeled findings on real repos.

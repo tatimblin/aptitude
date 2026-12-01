@@ -96,13 +96,13 @@ const KNOWN_CLIS: &[&str] = &[
 ];
 
 /// Interpreters whose first non-flag argument is a script.
-const INTERPRETERS: &[&str] = &[
+pub(crate) const INTERPRETERS: &[&str] = &[
     "node", "python", "python3", "bash", "sh", "zsh", "deno", "bun", "ruby", "perl", "tsx",
     "ts-node",
 ];
 
 /// Fence languages whose lines are shell commands.
-const SHELL_LANGS: &[&str] = &[
+pub(crate) const SHELL_LANGS: &[&str] = &[
     "bash",
     "sh",
     "shell",
@@ -195,7 +195,7 @@ const KNOWN_EXTS: &[&str] = &[
 ];
 
 /// File names without an extension that still look like files.
-const KNOWN_NAMES: &[&str] = &[
+pub(crate) const KNOWN_NAMES: &[&str] = &[
     "Makefile",
     "GNUmakefile",
     "Dockerfile",
@@ -352,23 +352,23 @@ fn ext(s: &str) -> Option<&str> {
 }
 
 /// A path whose file stem is a stock placeholder (`./x.js`, `src/foo.ts`, `example.md`).
-fn is_placeholder_name(s: &str) -> bool {
+pub(crate) fn is_placeholder_name(s: &str) -> bool {
     let name = final_segment(s);
     let stem = name.split('.').next().unwrap_or(name);
     (stem.len() == 1 && stem.chars().all(|c| c.is_ascii_alphabetic()))
         || matches!(stem, "foo" | "bar" | "baz" | "example" | "sample")
 }
 
-fn has_known_ext(s: &str) -> bool {
+pub(crate) fn has_known_ext(s: &str) -> bool {
     ext(s).is_some_and(|e| KNOWN_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn final_segment(s: &str) -> &str {
+pub(crate) fn final_segment(s: &str) -> &str {
     s.trim_end_matches('/').rsplit('/').next().unwrap_or(s)
 }
 
 /// Does `s` look like a file path?
-fn is_pathlike(s: &str) -> bool {
+pub(crate) fn is_pathlike(s: &str) -> bool {
     if s.is_empty() || s.starts_with('-') || s.chars().any(char::is_whitespace) {
         return false;
     }
@@ -387,7 +387,7 @@ fn is_pathlike(s: &str) -> bool {
     has_known_ext(s) || KNOWN_NAMES.contains(&s)
 }
 
-fn is_script_path(s: &str) -> bool {
+pub(crate) fn is_script_path(s: &str) -> bool {
     let segs: Vec<&str> = s.split('/').collect();
     segs.len() > 1 && segs[..segs.len() - 1].contains(&"scripts")
 }
@@ -397,7 +397,7 @@ fn has_script_ext(s: &str) -> bool {
 }
 
 /// Lexically join `rel` onto repo-relative `base`; `None` if it escapes the repo.
-fn join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in base.join(rel).components() {
         match c {
@@ -416,7 +416,7 @@ fn join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
 
 /// Split a shell command line into segments (on `&&`, `||`, `;`, `|`) of unquoted words.
 /// Stops at an unquoted `#` comment.
-fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
+pub(crate) fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
     let mut segs = vec![Vec::new()];
     let mut word = String::new();
     let mut in_word = false;
@@ -468,7 +468,7 @@ fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
     segs
 }
 
-fn is_env_assignment(w: &str) -> bool {
+pub(crate) fn is_env_assignment(w: &str) -> bool {
     let Some((name, _)) = w.split_once('=') else {
         return false;
     };
@@ -488,7 +488,7 @@ fn is_command_name(w: &str) -> bool {
 }
 
 /// Inline backtick spans of a line, as `(content)`.
-fn inline_spans(line: &str) -> Vec<String> {
+pub(crate) fn inline_spans(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -540,6 +540,11 @@ impl Resolver {
         }
     }
 
+    /// The repo root.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Repo files and directories by final name (`/`-separated repo-relative paths).
     fn index(&self) -> &HashMap<String, Vec<String>> {
         self.index.get_or_init(|| {
@@ -579,7 +584,7 @@ impl Resolver {
     }
 
     /// True if git ignores `rel` (build output, runtime state); false outside git.
-    fn git_ignored(&self, rel: &str) -> bool {
+    pub(crate) fn git_ignored(&self, rel: &str) -> bool {
         Command::new("git")
             .args(["check-ignore", "-q", "--"])
             .arg(rel)
@@ -588,7 +593,7 @@ impl Resolver {
             .is_ok_and(|o| o.status.success())
     }
 
-    fn exists(&self, rel: &Path) -> bool {
+    pub(crate) fn exists(&self, rel: &Path) -> bool {
         self.root.join(rel).exists()
     }
 
@@ -635,7 +640,7 @@ impl Resolver {
         out
     }
 
-    fn mk(
+    pub(crate) fn mk(
         kind: RefKind,
         value: &str,
         line: u32,

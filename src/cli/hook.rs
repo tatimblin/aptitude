@@ -17,40 +17,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
 
-/// Arguments of the old `aptitude hook` command. A shim for `main.rs` until it drops the
-/// `Hook` variant; use `aptitude lint --install-hook` / `--uninstall-hook`.
-#[derive(clap::Args, Debug, Clone)]
-pub struct HookArgs {
-    /// Hook action
-    #[command(subcommand)]
-    pub cmd: HookCmd,
-}
-
-/// Subcommands of the old `aptitude hook` (shim).
-#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum HookCmd {
-    /// Same as `aptitude lint --install-hook [--user]`
-    Install {
-        /// Install into the user settings (~/.claude/settings.json) instead of the project's
-        #[arg(long)]
-        user: bool,
-    },
-    /// Same as `aptitude lint --uninstall-hook [--user]`
-    Uninstall {
-        /// Remove from the user settings (~/.claude/settings.json) instead of the project's
-        #[arg(long)]
-        user: bool,
-    },
-}
-
-/// Run the old `aptitude hook` (shim); returns the exit code.
-pub fn run(args: &HookArgs) -> anyhow::Result<i32> {
-    match args.cmd {
-        HookCmd::Install { user } => run_install(user),
-        HookCmd::Uninstall { user } => run_uninstall(user),
-    }
-}
-
 /// Tools whose writes trigger the hook.
 pub const MATCHER: &str = "Edit|Write|MultiEdit";
 /// Marker that identifies our hook command.

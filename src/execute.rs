@@ -74,9 +74,6 @@ pub struct RunOptions<'a> {
     /// Append a [`crate::ledger::RunRecord`] for this run (arm `as_is`, or `without_context`
     /// with [`RunOptions::without_context`]). A ledger error becomes a report warning.
     pub ledger: Option<crate::ledger::LedgerTarget>,
-    /// Record the run in the ledger under this repo-relative test path instead of the test
-    /// file's own (for a copy of the test run elsewhere, e.g. inside a base tree).
-    pub ledger_test_path: Option<PathBuf>,
 }
 
 impl<'a> RunOptions<'a> {
@@ -186,7 +183,7 @@ pub fn execute_test_with_options(
     let steering = opts
         .ledger
         .as_ref()
-        .map(|_| format!("{:08x}", crate::experiment::prune::steering_hash(&test_path_abs, test_opts, &options)));
+        .map(|_| format!("{:08x}", crate::run::variant::steering_hash(&test_path_abs, test_opts, &options)));
 
     let harness = AgentHarness::new();
     let config = ExecutionConfig::new()
@@ -240,10 +237,7 @@ pub fn execute_test_with_options(
             v: crate::ledger::VERSION,
             ts: crate::evidence::now_secs(),
             source: target.source.clone(),
-            test_path: opts
-                .ledger_test_path
-                .clone()
-                .unwrap_or_else(|| crate::evidence::rel_to(&target.root, &test_path_abs)),
+            test_path: crate::evidence::rel_to(&target.root, &test_path_abs),
             test_name: test.name.clone(),
             arm: if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs },
             steering_hash,

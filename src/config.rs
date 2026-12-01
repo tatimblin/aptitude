@@ -13,11 +13,27 @@ use crate::agents::AgentOptions;
 const DEFAULT_CONFIG_STR: &str = include_str!("../default.aptitude.yaml");
 
 /// Parsed default config, initialized once on first access.
+#[cfg(feature = "yaml")]
 fn default_config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
         serde_yaml::from_str(DEFAULT_CONFIG_STR)
             .expect("embedded default.aptitude.yaml should be valid YAML")
+    })
+}
+
+/// The default config without the `yaml` feature: the values of `default.aptitude.yaml`.
+#[cfg(not(feature = "yaml"))]
+fn default_config() -> &'static Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    let _ = DEFAULT_CONFIG_STR;
+    CONFIG.get_or_init(|| Config {
+        test_pattern: "*.aptitude.{yaml,yml}".into(),
+        root: None,
+        recursive: true,
+        exclude: vec!["target".into(), "node_modules".into(), ".git".into()],
+        defaults: RunDefaults::default(),
+        ledger: true,
     })
 }
 
@@ -46,6 +62,15 @@ pub struct Config {
     /// Default run options, overridden by the test file and then the CLI.
     #[serde(default)]
     pub defaults: RunDefaults,
+
+    /// Record every agent run in the run ledger (`.aptitude/runs.jsonl`) and reuse earlier
+    /// runs from it. `ledger: false` turns both off. Default true.
+    #[serde(default = "default_ledger")]
+    pub ledger: bool,
+}
+
+fn default_ledger() -> bool {
+    true
 }
 
 // These field defaults read the embedded config, so the embedded file must set
@@ -218,12 +243,20 @@ pub fn find_config_file(start: &Path) -> Option<PathBuf> {
 fn load_config(path: &Path) -> Result<Config> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read config file: {:?}", path))?;
-    let config: Config = serde_yaml::from_str(&content)
-        .with_context(|| format!("Failed to parse config file: {:?}", path))?;
-    Ok(config)
+    #[cfg(feature = "yaml")]
+    {
+        let config: Config = serde_yaml::from_str(&content)
+            .with_context(|| format!("Failed to parse config file: {:?}", path))?;
+        Ok(config)
+    }
+    #[cfg(not(feature = "yaml"))]
+    {
+        let _ = content;
+        anyhow::bail!("reading {:?} needs the `yaml` feature", path)
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "yaml"))]
 mod tests {
     use super::*;
 
@@ -253,6 +286,9 @@ mod tests {
 
         let empty: Config = serde_yaml::from_str("{}").unwrap();
         assert!(empty.recursive);
+        assert!(empty.ledger, "the ledger is on by default");
+        let off: Config = serde_yaml::from_str("ledger: false\n").unwrap();
+        assert!(!off.ledger);
     }
 
     #[test]

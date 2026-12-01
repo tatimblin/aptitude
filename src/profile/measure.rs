@@ -390,9 +390,14 @@ fn sources(sessions: &[Session], map: &PathMap, model: &SteeringModel) -> Vec<So
     }
     // Always-loaded first, then the rest in model order.
     out.sort_by_key(|r| r.load.as_deref() != Some("always"));
-    // Files outside the repo, most sessions first.
+    // Files outside the repo, most sessions first. A repo file the model leaves out (a test
+    // fixture's CLAUDE.md, a configured exclude) was excluded on purpose: not shown.
     let mut outside: Vec<SourceRow> = acc
         .into_iter()
+        .filter(|(source, _)| {
+            let p = std::path::Path::new(source);
+            !(p.is_relative() && !source.starts_with('~') && model.root.join(p).exists())
+        })
         .map(|(source, a)| SourceRow {
             source,
             kind: None,

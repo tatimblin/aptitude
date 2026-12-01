@@ -19,14 +19,12 @@ pub struct LintConfig {
     /// Per-rule overrides: rule name → `off`, a severity string (`error`/`warning`/`info`),
     /// or a map with optional `severity` plus rule-specific params.
     pub rules: BTreeMap<String, serde_yaml::Value>,
-    /// Settings for `aptitude prune`.
+    /// `prune:` settings for `aptitude run --without`.
     pub prune: PruneConfig,
     /// Which files count as steering.
     pub steering: SteeringConfig,
-    /// Settings for `aptitude trigger`.
+    /// `trigger:` settings for trigger files in `aptitude run`.
     pub trigger: TriggerConfig,
-    /// `false` turns off the run ledger (`.aptitude/runs.jsonl`). Default: on.
-    pub ledger: Option<bool>,
 }
 
 impl Default for LintConfig {
@@ -37,32 +35,31 @@ impl Default for LintConfig {
             prune: PruneConfig::default(),
             steering: SteeringConfig::default(),
             trigger: TriggerConfig::default(),
-            ledger: None,
         }
     }
 }
 
-/// Settings for `aptitude prune`.
+/// `prune:` settings, used by `aptitude run --without`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PruneConfig {
-    /// Runs per variant (with and without the item). Default 3.
+    /// Runs per arm (as-is, without context, without the item) unless `--runs` is given.
+    /// Default 3.
     pub runs: u32,
-    /// What counts as a behavior change between variants. Default `["assertions"]`.
-    pub counts_as_change: Vec<String>,
 }
 
 impl Default for PruneConfig {
     fn default() -> Self {
-        Self { runs: 3, counts_as_change: vec!["assertions".to_string()] }
+        Self { runs: 3 }
     }
 }
 
-/// Settings for `aptitude trigger` (skill trigger-rate experiments).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `trigger:` settings: how `aptitude run` runs trigger prompts files, and the rates a skill
+/// must stay within.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TriggerConfig {
-    /// Runs per prompt. Default 3.
+    /// Runs per prompt unless `--runs` is given. Default 3.
     pub runs: u32,
     /// Max agent turns per run. Default 3.
     pub max_turns: u32,
@@ -76,6 +73,13 @@ pub struct TriggerConfig {
     /// Extra runs for each prompt whose first-pass outcomes disagreed with its expectation.
     /// Default 2; 0 disables.
     pub confirm_runs: u32,
+    /// A should-trigger rate below this fails the run. Default 0.8.
+    pub min_should: f64,
+    /// A should-not-trigger rate above this fails the run. Default 0.2.
+    pub max_should_not: f64,
+    /// Install every other skill of the repo next to the one under test, so competition
+    /// between skills shows up. Default true.
+    pub siblings: bool,
 }
 
 /// Default for [`TriggerConfig::prompts`].
@@ -89,7 +93,22 @@ impl Default for TriggerConfig {
             max_runs: 60,
             prompts: DEFAULT_PROMPTS_TEMPLATE.to_string(),
             confirm_runs: 2,
+            min_should: 0.8,
+            max_should_not: 0.2,
+            siblings: true,
         }
+    }
+}
+
+impl TriggerConfig {
+    /// The rate thresholds; an error when either is not a rate in `0..=1`.
+    pub fn thresholds(&self) -> anyhow::Result<crate::trigger::Thresholds> {
+        for (k, v) in [("min_should", self.min_should), ("max_should_not", self.max_should_not)] {
+            if !(0.0..=1.0).contains(&v) {
+                anyhow::bail!("trigger.{k} must be a rate between 0 and 1 (got {v})");
+            }
+        }
+        Ok(crate::trigger::Thresholds { min_should: self.min_should, max_should_not: self.max_should_not })
     }
 }
 
@@ -142,7 +161,7 @@ trigger: { max_runs: 10 }
         let c = LintConfig::load(&path).unwrap();
         assert_eq!(c.extends, vec!["aptitude:facts", "./team-style.yaml"]);
         assert_eq!(c.prune.runs, 5);
-        assert_eq!(c.prune.counts_as_change, vec!["assertions"]);
+        assert!(c.trigger.siblings && c.trigger.min_should == 0.8 && c.trigger.max_should_not == 0.2);
         assert_eq!(c.rules.len(), 2);
         assert_eq!(c.steering.chars_per_token, 3.5);
         assert_eq!(c.trigger, TriggerConfig { max_runs: 10, ..TriggerConfig::default() });

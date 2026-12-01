@@ -22,9 +22,6 @@ use serde_json::Value;
 
 use crate::parser::{ToolCall, ToolOutcome};
 
-// Moved to `crate::ledger`; re-exported for callers not yet updated.
-pub use crate::ledger::{append_record, content_hash, LedgerTarget};
-
 /// A skill a test installs into its workspace through `context:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledSkill {

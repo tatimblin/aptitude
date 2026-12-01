@@ -1,29 +1,21 @@
-//! Applying typed [`Edit`]s to steering text, and turning them into workspace
-//! [`Transform`]s for experiment variants.
+//! Removing a steering item from its text, and turning that into the workspace
+//! [`Transform`] for the `run --without` variant.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::lint::diagnostic::Edit;
 use crate::steering::{Item, SteeringModel};
 use crate::workspace::Transform;
 use crate::yaml::{ContextEntry, TestOptions};
 
-/// Apply a text edit to `text`, the full contents of `item`'s source file.
+/// Remove `item` from `text`, the full contents of its source file: its lines (1-based,
+/// inclusive) are deleted. If that leaves two blank lines meeting (or a blank line at the
+/// start or end of the file), one is dropped.
 ///
-/// - `Remove` deletes the item's lines (1-based, inclusive). If that leaves
-///   two blank lines meeting (or a blank line at the start or end of the
-///   file), one is dropped.
-///
-/// Errors if the edit names a different item, the line range is outside the
-/// file, or the lines no longer match `item.text` (stale model).
-pub fn apply(text: &str, item: &Item, edit: &Edit) -> Result<String> {
-    let Edit::Remove { item: edit_item } = edit;
-    if edit_item != &item.id {
-        bail!("edit is for item `{edit_item}`, not `{}`", item.id);
-    }
-
+/// Errors if the line range is outside the file, or the lines no longer match `item.text`
+/// (stale model).
+pub fn remove(text: &str, item: &Item) -> Result<String> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (start, end) = item.lines;
     if start == 0 || start > end || end as usize > lines.len() {
@@ -44,45 +36,30 @@ pub fn apply(text: &str, item: &Item, edit: &Edit) -> Result<String> {
         );
     }
 
-    let before = &lines[..s];
-    let after = &lines[e..];
-    let mut out = String::with_capacity(text.len());
-    match edit {
-        Edit::Remove { .. } => {
-            let is_blank = |l: &&str| l.trim().is_empty();
-            let prev_blank_or_bof = before.last().is_none_or(is_blank);
-            let next_blank = after.first().is_some_and(is_blank);
-            let mut before = before;
-            let mut after = after;
-            if prev_blank_or_bof && next_blank {
-                after = &after[1..];
-            } else if after.is_empty() && before.last().is_some_and(is_blank) {
-                before = &before[..before.len() - 1];
-            }
-            before.iter().for_each(|l| out.push_str(l));
-            after.iter().for_each(|l| out.push_str(l));
-        }
+    let is_blank = |l: &&str| l.trim().is_empty();
+    let mut before = &lines[..s];
+    let mut after = &lines[e..];
+    if before.last().is_none_or(is_blank) && after.first().is_some_and(is_blank) {
+        after = &after[1..];
+    } else if after.is_empty() && before.last().is_some_and(is_blank) {
+        before = &before[..before.len() - 1];
     }
+    let mut out = String::with_capacity(text.len());
+    before.iter().chain(after).for_each(|l| out.push_str(l));
     Ok(out)
 }
 
-/// Transforms that build the variant where `edit` is applied to item
-/// `item_id`: the item's source file (read from `root`) with the edit applied,
-/// written to `ws_rel_path` in the workspace (see [`workspace_path_for`]).
-pub fn variant_transforms(
-    model: &SteeringModel,
-    root: &Path,
-    item_id: &str,
-    edit: &Edit,
-    ws_rel_path: &Path,
-) -> Result<Vec<Transform>> {
+/// Transforms that build the variant without item `item_id`: the item's source file (read
+/// from `root`) with the item removed, written to `ws_rel_path` in the workspace (see
+/// [`workspace_path_for`]).
+pub fn removal_transforms(model: &SteeringModel, root: &Path, item_id: &str, ws_rel_path: &Path) -> Result<Vec<Transform>> {
     let item = model
         .item(item_id)
         .with_context(|| format!("no item with id `{item_id}` in the steering model"))?;
     let src = root.join(&item.source);
     let text = std::fs::read_to_string(&src)
         .with_context(|| format!("Failed to read steering source {}", src.display()))?;
-    let new_text = apply(&text, item, edit)?;
+    let new_text = remove(&text, item)?;
     Ok(vec![Transform::Replace(ws_rel_path.to_path_buf(), new_text)])
 }
 
@@ -142,40 +119,35 @@ mod tests {
         }
     }
 
-    fn remove() -> Edit {
-        Edit::Remove { item: "CLAUDE.md#x/00000000".into() }
-    }
-
     const DOC: &str = "# T\n\n- a\n- b\n- c\n\npara\n";
 
     #[test]
     fn remove_middle_first_last() {
-        assert_eq!(apply(DOC, &item((4, 4), "- b"), &remove()).unwrap(), "# T\n\n- a\n- c\n\npara\n");
+        assert_eq!(remove(DOC, &item((4, 4), "- b")).unwrap(), "# T\n\n- a\n- c\n\npara\n");
         // First line: the blank line it leaves at the top is dropped.
-        assert_eq!(apply(DOC, &item((1, 1), "# T"), &remove()).unwrap(), "- a\n- b\n- c\n\npara\n");
+        assert_eq!(remove(DOC, &item((1, 1), "# T")).unwrap(), "- a\n- b\n- c\n\npara\n");
         // Last line: the trailing blank line is dropped.
-        assert_eq!(apply(DOC, &item((7, 7), "para"), &remove()).unwrap(), "# T\n\n- a\n- b\n- c\n");
+        assert_eq!(remove(DOC, &item((7, 7), "para")).unwrap(), "# T\n\n- a\n- b\n- c\n");
     }
 
     #[test]
     fn remove_collapses_double_blank() {
         let doc = "a\n\nb\n\nc\n";
-        assert_eq!(apply(doc, &item((3, 3), "b"), &remove()).unwrap(), "a\n\nc\n");
+        assert_eq!(remove(doc, &item((3, 3), "b")).unwrap(), "a\n\nc\n");
         // A multi-line block.
-        assert_eq!(apply(DOC, &item((3, 5), "- a\n- b\n- c"), &remove()).unwrap(), "# T\n\npara\n");
+        assert_eq!(remove(DOC, &item((3, 5), "- a\n- b\n- c")).unwrap(), "# T\n\npara\n");
     }
 
     #[test]
-    fn apply_errors() {
-        assert!(apply(DOC, &item((4, 4), "- b"), &Edit::Remove { item: "other".into() }).is_err());
-        assert!(apply(DOC, &item((9, 9), "x"), &remove()).is_err());
-        assert!(apply(DOC, &item((0, 1), "x"), &remove()).is_err());
+    fn remove_errors() {
+        assert!(remove(DOC, &item((9, 9), "x")).is_err());
+        assert!(remove(DOC, &item((0, 1), "x")).is_err());
         // Stale model: the lines changed.
-        assert!(apply(DOC, &item((4, 4), "- something else"), &remove()).is_err());
+        assert!(remove(DOC, &item((4, 4), "- something else")).is_err());
     }
 
     #[test]
-    fn variant_transforms_reads_source_from_root() {
+    fn removal_transforms_reads_source_from_root() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("CLAUDE.md"), DOC).unwrap();
         let model = SteeringModel {
@@ -184,10 +156,9 @@ mod tests {
             sources: vec![],
             items: vec![item((4, 4), "- b")],
         };
-        let ts = variant_transforms(&model, dir.path(), "CLAUDE.md#x/00000000", &remove(), Path::new(".claude/CLAUDE.md"))
-            .unwrap();
+        let ts = removal_transforms(&model, dir.path(), "CLAUDE.md#x/00000000", Path::new(".claude/CLAUDE.md")).unwrap();
         assert_eq!(ts, vec![Transform::Replace(".claude/CLAUDE.md".into(), "# T\n\n- a\n- c\n\npara\n".into())]);
-        assert!(variant_transforms(&model, dir.path(), "nope", &remove(), Path::new("x")).is_err());
+        assert!(removal_transforms(&model, dir.path(), "nope", Path::new("x")).is_err());
     }
 
     #[test]

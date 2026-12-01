@@ -67,7 +67,7 @@ pub struct RunRecord {
     /// Which steering variant ran.
     pub arm: Arm,
     /// Hash (8 hex) of the steering the run saw: the test file, fixture, `context:` sources
-    /// and resolved run settings (see `experiment::prune::steering_hash`). Runs with equal
+    /// and resolved run settings (see `run::variant`). Runs with equal
     /// `(test_path, arm, steering_hash, model)` are repeats of the same experiment.
     pub steering_hash: String,
     /// Model passed to the agent, if any.
@@ -137,7 +137,7 @@ pub struct LedgerTarget {
 /// Whether the ledger is on for `root`: `ledger: false` in `.aptitude.yaml` turns it off. A
 /// config that fails to parse leaves it on (the run reports the config error elsewhere).
 pub fn enabled(root: &Path) -> bool {
-    crate::lint::LintConfig::discover(root).map_or(true, |(c, _)| c.ledger != Some(false))
+    crate::config::Config::discover(root).is_none_or(|(c, _)| c.ledger)
 }
 
 /// Append `record` unless the ledger is off; on failure return a warning instead of failing

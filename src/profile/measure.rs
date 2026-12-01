@@ -344,11 +344,11 @@ pub fn disagreement(declared: &Load, sessions: usize, startup: usize, total: usi
         Load::Unknown if sessions > 0 => Some(format!(
             "declared unknown; loaded in {sessions}/{total} sessions ({startup} at startup)"
         )),
-        Load::OnRead { .. } | Load::PathGlob { .. } | Load::OnDemand
-            if total >= 2 && startup == total =>
-        {
-            Some(format!("declared {}; loaded at startup in every session", load_str(declared)))
-        }
+        // Any startup load contradicts a not-at-startup declaration.
+        Load::OnRead { .. } | Load::PathGlob { .. } | Load::OnDemand if startup > 0 => Some(format!(
+            "declared {}; loaded at startup in {startup}/{total} sessions",
+            load_str(declared)
+        )),
         _ => None,
     }
 }

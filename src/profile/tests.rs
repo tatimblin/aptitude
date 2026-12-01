@@ -137,7 +137,8 @@ fn measures_loads_skills_and_files() {
     assert_eq!(claude.declared.as_deref(), Some("always"));
     assert!(claude.disagreement.as_deref().unwrap().contains("1/2"));
     let agents = p.loaded.iter().find(|l| l.source == "AGENTS.md").unwrap();
-    assert!(agents.disagreement.as_deref().unwrap().starts_with("declared unknown"));
+    // Root CLAUDE.md exists, so the model declares AGENTS.md on-demand; logs show it loaded.
+    assert!(agents.disagreement.as_deref().unwrap().starts_with("declared on_demand"), "{:?}", agents.disagreement);
 
     let foo = p.skills.iter().find(|s| s.skill == "foo").unwrap();
     assert_eq!((foo.listed_sessions, foo.invoked_sessions, foo.invocations, foo.invoked_first), (1, 1, 1, 1));
@@ -210,7 +211,8 @@ fn since_and_disagreement() {
     assert_eq!(collect::parse_since("2w").unwrap().as_secs(), 14 * 86_400);
     assert!(collect::parse_since("x").is_err());
     assert_eq!(disagreement(&Load::Always, 3, 3, 3), None);
-    assert!(disagreement(&Load::OnRead { dir: "db".into() }, 4, 4, 4).unwrap().contains("every session"));
+    assert!(disagreement(&Load::OnRead { dir: "db".into() }, 4, 4, 4).unwrap().contains("at startup in 4/4"));
+    assert!(disagreement(&Load::OnDemand, 2, 1, 4).unwrap().contains("at startup in 1/4"));
     assert_eq!(disagreement(&Load::OnRead { dir: "db".into() }, 1, 0, 4), None);
     assert_eq!(disagreement(&Load::Unknown, 0, 0, 4), None);
 }

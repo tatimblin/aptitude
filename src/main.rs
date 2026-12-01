@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use aptitude::agents::ToolNameMapping;
 use aptitude::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig};
-use aptitude::output::{OutputConfig, OutputFormatter};
+use aptitude::output::{paint, paint_err, OutputConfig, OutputFormatter};
 use aptitude::parser::ToolCall;
 use aptitude::streaming::{StreamEvent, StreamHandle};
 
@@ -12,7 +12,7 @@ use aptitude::streaming::{StreamEvent, StreamHandle};
 use aptitude::cli::{self, lint::LintArgs, profile::ProfileArgs};
 
 #[derive(Parser)]
-#[command(name = "aptitude")]
+#[command(name = "aptitude", version)]
 #[command(about = "Test harness for AI agent steering: lint it, run tests against it, profile its use", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -116,7 +116,7 @@ fn list_agents(harness: &AgentHarness) {
     println!("Registered agents:");
     for name in harness.registered_agents() {
         let available = harness.get_agent(AgentType::from_str(name).unwrap()).map(|a| a.is_available()).unwrap_or(false);
-        let status = if available { "\x1b[32mavailable\x1b[0m" } else { "\x1b[31mnot found\x1b[0m" };
+        let status = if available { paint("32", "available") } else { paint("31", "not found") };
         println!("  - {} ({})", name, status);
     }
     println!();
@@ -151,10 +151,10 @@ fn print_stream_event(event: &StreamEvent, formatter: &OutputFormatter, verbose:
         }
         StreamEvent::SessionDetected(path) => {
             let formatted = formatter.format_session_path(path, verbose);
-            println!("  \x1b[2m[session: {}]\x1b[0m", formatted);
+            println!("  {}", paint("2", &format!("[session: {formatted}]")));
         }
         StreamEvent::Error(msg) => {
-            eprintln!("  \x1b[33m[stream error: {}]\x1b[0m", msg);
+            eprintln!("  {}", paint_err("33", &format!("[stream error: {msg}]")));
         }
     }
 }
@@ -242,17 +242,18 @@ mod run_cmd {
     use aptitude::discovery::discover_tests;
     use aptitude::ledger::LedgerTarget;
     use aptitude::execute::{assertion_reports, execute_test_with_options, RunEvent, RunOptions};
-    use aptitude::output::{OutputConfig, OutputFormatter};
+    use aptitude::output::{paint, OutputConfig, OutputFormatter};
     use aptitude::report::{AssertionReport, TestReport};
     use aptitude::run::triggers::{self, LiveTriggerRunner, TriggerContext, TriggerFile, TriggerOutcome, TriggerSettings};
+    use aptitude::run::plan::{self, Limits, PlanRow, RunPlan};
     use aptitude::run::{changed, variant};
     use aptitude::yaml::{load_test_with_options, run_yaml_test_for_agent};
 
     /// Arguments of `aptitude run`.
     #[derive(clap::Args, Debug, Default)]
     pub struct RunArgs {
-        /// Test file, trigger file or directory (default: the current directory)
-        pub path: Option<PathBuf>,
+        /// Test files, trigger files or directories (default: the current directory)
+        pub path: Vec<PathBuf>,
 
         /// Test file pattern (overrides config; trigger files are skipped when set)
         #[arg(short, long, help_heading = "Test selection")]
@@ -275,9 +276,14 @@ mod run_cmd {
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "REF", help_heading = "Test selection")]
         pub changed: Option<String>,
 
-        /// Print what would run and stop (with --without: tests, cached runs and planned runs)
+        /// Print the plan (runs, reused runs, estimated tokens and their basis) and stop
         #[arg(long, help_heading = "Test selection")]
         pub list_tests: bool,
+
+        /// Most new agent runs this invocation may start (default: `run.max_runs`, 60). Over
+        /// it, print the plan, run nothing and exit 2
+        #[arg(long, value_name = "N", help_heading = "Test selection")]
+        pub max_runs: Option<u32>,
 
         /// Remove/replace the tests' `context:` paths in the workspace before running
         #[arg(long, help_heading = "Steering variants")]
@@ -363,8 +369,31 @@ mod run_cmd {
             }
         }
 
-        fn path(&self) -> PathBuf {
-            self.path.clone().unwrap_or_else(|| PathBuf::from("."))
+        /// The PATH arguments, deduplicated (default: the current directory).
+        fn paths(&self) -> Vec<PathBuf> {
+            let mut out: Vec<PathBuf> = Vec::new();
+            let mut seen = Vec::new();
+            for p in &self.path {
+                let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    out.push(p.clone());
+                }
+            }
+            if out.is_empty() {
+                out.push(PathBuf::from("."));
+            }
+            out
+        }
+
+        /// The one PATH of a mode that takes at most one (`--stats`, `--without`,
+        /// `--changed`).
+        fn single_path(&self, flag: &str) -> Result<PathBuf> {
+            let mut paths = self.paths();
+            if paths.len() > 1 {
+                anyhow::bail!("{flag} takes at most one PATH (got {}); run it once per path", paths.len());
+            }
+            Ok(paths.remove(0))
         }
     }
 
@@ -375,88 +404,139 @@ mod run_cmd {
         config: Config,
     }
 
+    /// The trigger files of one project.
+    struct TriggerGroup {
+        ctx: TriggerContext,
+        files: Vec<TriggerFile>,
+        config: Config,
+    }
+
+    /// What one `run` runs: test files (absolute, each with the config that applies to it)
+    /// and trigger files grouped by project.
+    #[derive(Default)]
+    struct Selected {
+        tests: Vec<(PathBuf, Config)>,
+        triggers: Vec<TriggerGroup>,
+        /// `Some(false)`: one test file was named; `Some(true)`: one trigger file; `None`:
+        /// anything else (keeps the single-file output and JSON shapes).
+        single: Option<bool>,
+        /// Where tests were looked for, for the "no test files" message.
+        searched: Vec<(String, PathBuf)>,
+    }
+
+    impl Selected {
+        fn add_test(&mut self, path: PathBuf, config: &Config) {
+            let key = path.canonicalize().unwrap_or(path);
+            if !self.tests.iter().any(|(p, _)| *p == key) {
+                self.tests.push((key, config.clone()));
+            }
+        }
+
+        /// The group of project `root`, loading its trigger context on first use.
+        fn group(&mut self, root: &Path, config: &Config) -> Option<&mut TriggerGroup> {
+            let i = match self.triggers.iter().position(|g| g.ctx.root == root) {
+                Some(i) => i,
+                None => {
+                    let ctx = trigger_context(root)?;
+                    self.triggers.push(TriggerGroup { ctx, files: Vec::new(), config: config.clone() });
+                    self.triggers.len() - 1
+                }
+            };
+            self.triggers.get_mut(i)
+        }
+
+        /// Add the trigger files `files` picks from the context of `root`.
+        fn add_triggers(&mut self, root: &Path, config: &Config, files: impl FnOnce(&TriggerContext) -> Vec<TriggerFile>) {
+            if let Some(g) = self.group(root, config) {
+                for f in files(&g.ctx) {
+                    if !g.files.iter().any(|h| h.path == f.path) {
+                        g.files.push(f);
+                    }
+                }
+            }
+        }
+
+        /// Drop the projects that ended up with no trigger files.
+        fn prune(&mut self) {
+            self.triggers.retain(|g| !g.files.is_empty());
+        }
+
+        fn is_empty(&self) -> bool {
+            self.tests.is_empty() && self.triggers.is_empty()
+        }
+    }
+
     /// Run `aptitude run`; returns the exit code.
     pub fn run(args: &RunArgs) -> Result<i32> {
         let agent = parse_agent_type(args.agent.as_deref())?;
         if args.runs == Some(0) {
             anyhow::bail!("--runs must be at least 1");
         }
-        let path = args.path();
         if args.stats {
-            return print_stats(args, &path);
+            return print_stats(args, &args.single_path("--stats")?);
         }
         if let Some(target) = &args.without {
+            args.single_path("--without")?;
             return run_without(args, target);
         }
         if let Some(base) = &args.changed {
-            return run_changed(args, base, agent);
+            let path = args.single_path("--changed")?;
+            return run_changed(args, &path, base, agent);
         }
+        let paths = args.paths();
+        let mut sel = Selected::default();
+        for path in &paths {
+            select_path(args, path, &mut sel)?;
+        }
+        sel.prune();
+        if paths.len() == 1 && paths[0].is_file() {
+            sel.single = Some(!sel.triggers.is_empty());
+        }
+        if sel.is_empty() && !args.list_tests {
+            println!();
+            for (pattern, dir) in &sel.searched {
+                println!("No test files found matching pattern '{}' in {:?}", pattern, dir);
+            }
+            return Ok(0);
+        }
+        let first = sel.tests.first().map(|(_, c)| c.clone()).or_else(|| sel.triggers.first().map(|g| g.config.clone()));
+        let config = match first {
+            Some(c) => c,
+            None => load_or_discover_config(&paths[0], args.config.as_deref())?.0,
+        };
+        let ctx = RunContext { args, agent, config };
+        execute_selection(&ctx, sel, None)
+    }
+
+    /// Add what `path` selects: a test file, a trigger file, or the tests and trigger files
+    /// under a directory.
+    fn select_path(args: &RunArgs, path: &Path, sel: &mut Selected) -> Result<()> {
         if path.is_file() {
             let start = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             let (config, _) = load_or_discover_config(start, args.config.as_deref())?;
-            let tctx = trigger_context(&project_root_of(&path));
-            if let Some(file) = tctx.as_ref().and_then(|c| c.file_at(&path)) {
-                if args.list_tests {
-                    println!("{}", path.display());
-                    return Ok(0);
-                }
-                let ctx = RunContext { args, agent, config };
-                let outcome = run_triggers(&ctx, tctx.as_ref().unwrap(), &[file])?;
-                return finish(&ctx, Vec::new(), outcome, Some(true));
+            let root = project_root_of(path);
+            let is_trigger = sel.group(&root, &config).and_then(|g| g.ctx.file_at(path)).is_some();
+            if is_trigger {
+                sel.add_triggers(&root, &config, |c| c.file_at(path).into_iter().collect());
+            } else {
+                sel.add_test(path.to_path_buf(), &config);
             }
-            if args.list_tests {
-                println!("{}", path.display());
-                return Ok(0);
-            }
-            let ctx = RunContext { args, agent, config };
-            let reports = run_tests(&ctx, &[path])?;
-            return finish(&ctx, reports, None, Some(false));
+            return Ok(());
         }
-
-        let (config, config_dir) = load_or_discover_config(&path, args.config.as_deref())?;
+        if !path.exists() {
+            anyhow::bail!("{}: no such file or directory", path.display());
+        }
+        let (config, config_dir) = load_or_discover_config(path, args.config.as_deref())?;
         let config = config.with_overrides(args.pattern.clone(), args.root.clone(), args.no_recursive);
-        let search_root = config.search_dir(&path, config_dir.as_deref());
-        let tests = discover_tests(&search_root, &config)?;
-        let (tctx, tfiles) = if args.pattern.is_some() {
-            (None, Vec::new())
-        } else {
-            let c = trigger_context(&project_root_of(&search_root));
-            let files = c.as_ref().map(|c| c.files_under(&search_root)).unwrap_or_default();
-            (c, files)
-        };
-        if args.list_tests {
-            println!();
-            println!("Discovered {} test file(s):", tests.len());
-            for p in &tests {
-                println!("  {}", p.display());
-            }
-            if !tfiles.is_empty() {
-                println!("Discovered {} trigger file(s):", tfiles.len());
-                let cwd = std::env::current_dir().and_then(|c| c.canonicalize()).unwrap_or_default();
-                for f in &tfiles {
-                    let shown = f.path.strip_prefix(&cwd).unwrap_or(&f.path);
-                    println!("  {}  ({})", shown.display(), f.skill.name);
-                }
-            }
-            println!();
-            return Ok(0);
+        let search_root = config.search_dir(path, config_dir.as_deref());
+        for t in discover_tests(&search_root, &config)? {
+            sel.add_test(t, &config);
         }
-        let ctx = RunContext { args, agent, config };
-        if tests.is_empty() && tfiles.is_empty() {
-            println!();
-            println!("No test files found matching pattern '{}' in {:?}", ctx.config.test_pattern, search_root);
-            return Ok(0);
+        sel.searched.push((config.test_pattern.clone(), search_root.clone()));
+        if args.pattern.is_none() {
+            sel.add_triggers(&project_root_of(&search_root), &config, |c| c.files_under(&search_root));
         }
-        if !args.json && !tests.is_empty() {
-            println!();
-            println!("Found {} test file(s) matching '{}'", tests.len(), ctx.config.test_pattern);
-        }
-        let reports = run_tests(&ctx, &tests)?;
-        let outcome = match (&tctx, tfiles.is_empty()) {
-            (Some(t), false) => run_triggers(&ctx, t, &tfiles)?,
-            _ => None,
-        };
-        finish(&ctx, reports, outcome, None)
+        Ok(())
     }
 
     /// The trigger context of `root`, or `None` (with a note on stderr) when it cannot load.
@@ -470,18 +550,142 @@ mod run_cmd {
         }
     }
 
-    /// Print the summary (or JSON) and return the exit code. `single`: `Some(false)` for one
-    /// test file, `Some(true)` for one trigger file, `None` for a directory.
-    fn finish(ctx: &RunContext, reports: Vec<TestReport>, triggers: Option<TriggerOutcome>, single: Option<bool>) -> Result<i32> {
+    /// The trigger settings of the CLI and `config`.
+    fn trigger_settings(args: &RunArgs, config: &Config, root: &Path) -> TriggerSettings {
+        TriggerSettings {
+            runs: args.runs,
+            model: args.model.clone(),
+            allow_mcp: config.defaults.mcp == Some(McpMode::Allow),
+            ledger: config.ledger.then(|| LedgerTarget { root: root.to_path_buf(), source: "run".into() }),
+        }
+    }
+
+    /// The plan of `sel`: one row per test and trigger file, held to the caps of the run's
+    /// config (or `--max-runs`).
+    fn build_plan(ctx: &RunContext, sel: &Selected) -> Result<RunPlan> {
+        let args = ctx.args;
+        let mut ledgers: std::collections::HashMap<PathBuf, Vec<aptitude::ledger::RunRecord>> = Default::default();
+        let mut rows: Vec<PlanRow> = Vec::new();
+        let runs = args.runs.unwrap_or(1);
+        for (test, config) in &sel.tests {
+            let root = project_root_of(test);
+            let records = ledgers.entry(root.clone()).or_insert_with(|| aptitude::ledger::read(&root));
+            rows.push(plan::test_row(&root, records, config, &args.settings(), test, runs, args.without_context));
+        }
+        for g in &sel.triggers {
+            let root = &g.ctx.root;
+            let records = ledgers.entry(root.clone()).or_insert_with(|| aptitude::ledger::read(root));
+            let tplan = triggers::plan(&g.ctx, &g.files, &trigger_settings(args, &g.config, root))?;
+            for (f, (skill, prompts)) in g.files.iter().zip(&tplan.skills) {
+                rows.push(plan::trigger_row(
+                    root,
+                    records,
+                    &g.config,
+                    &f.path,
+                    &skill.name,
+                    prompts.len(),
+                    tplan.runs,
+                    g.ctx.cfg.confirm_runs,
+                    args.model.as_deref(),
+                ));
+            }
+        }
+        // Show paths as the user would type them: relative to the current directory.
+        let cwd = std::env::current_dir().and_then(|c| c.canonicalize()).unwrap_or_default();
+        let shown = |abs: &Path| abs.strip_prefix(&cwd).map(Path::to_path_buf).unwrap_or_else(|_| abs.to_path_buf());
+        let abs: Vec<PathBuf> = sel
+            .tests
+            .iter()
+            .map(|(t, _)| t.clone())
+            .chain(sel.triggers.iter().flat_map(|g| g.files.iter().map(|f| f.path.clone())))
+            .collect();
+        for (row, abs) in rows.iter_mut().zip(&abs) {
+            row.path = shown(abs);
+        }
+        Ok(RunPlan::new(rows, Limits::new(&ctx.config, args.max_runs)))
+    }
+
+    /// Plan, then (unless `--list-tests`, or the plan is over a cap) run the selection and
+    /// report. `header` goes above the plan (the `--changed` selection).
+    fn execute_selection(ctx: &RunContext, mut sel: Selected, header: Option<String>) -> Result<i32> {
+        let args = ctx.args;
+        let plan = build_plan(ctx, &sel)?;
+        let text = format!("{}{}", header.unwrap_or_default(), plan.render_text());
+        if args.list_tests {
+            if args.json {
+                print_json(&serde_json::json!({ "plan": plan }))?;
+            } else {
+                print!("{text}");
+            }
+            return Ok(0);
+        }
+        eprint!("{text}");
+        if plan.over() {
+            if args.json {
+                print_json(&serde_json::json!({ "plan": plan }))?;
+            }
+            return Ok(2);
+        }
+        let tests = std::mem::take(&mut sel.tests);
+        let mut reports = Vec::new();
+        for (path, config) in &tests {
+            let tctx = RunContext { args, agent: ctx.agent, config: config.clone() };
+            reports.extend(run_tests(&tctx, std::slice::from_ref(path), tests.len() > 1)?);
+        }
+        // Trigger confirmation reruns may use what the plan leaves under the cap.
+        let left = plan.runs_left();
+        let mut outcome: Option<TriggerOutcome> = None;
+        for g in &mut sel.triggers {
+            let first: u64 = plan
+                .rows
+                .iter()
+                .filter(|r| r.kind == plan::RowKind::Trigger)
+                .filter(|r| g.files.iter().any(|f| f.skill.name == r.name))
+                .map(|r| r.runs)
+                .sum();
+            g.ctx.cfg.max_runs = u32::try_from(first + left).unwrap_or(u32::MAX);
+            let settings = trigger_settings(args, &g.config, &g.ctx.root);
+            let o = triggers::run(&g.ctx, &g.files, &settings, &LiveTriggerRunner)?;
+            outcome = Some(match outcome {
+                None => o,
+                Some(mut acc) => {
+                    acc.report.skills.extend(o.report.skills);
+                    acc.report.tokens += o.report.tokens;
+                    acc.report.confirm_skipped += o.report.confirm_skipped;
+                    acc.passed &= o.passed;
+                    acc
+                }
+            });
+        }
+        finish(ctx, reports, outcome, sel.single, &plan)
+    }
+
+    /// Print the summary (or JSON, with the plan) and return the exit code. `single`:
+    /// `Some(false)` for one test file, `Some(true)` for one trigger file, `None` otherwise.
+    fn finish(
+        ctx: &RunContext,
+        reports: Vec<TestReport>,
+        triggers: Option<TriggerOutcome>,
+        single: Option<bool>,
+        plan: &RunPlan,
+    ) -> Result<i32> {
         let tests_ok = reports.iter().all(TestReport::passed);
         let triggers_ok = triggers.as_ref().is_none_or(|t| t.passed);
         if ctx.args.json {
-            match (single, &triggers) {
-                (Some(false), _) if reports.len() == 1 => print_json(&reports[0])?,
-                (Some(true), Some(t)) => print_json(t)?,
-                (_, Some(t)) => print_json(&serde_json::json!({ "tests": reports, "triggers": t }))?,
-                (_, None) => print_json(&reports)?,
-            }
+            let with_plan = |v: serde_json::Value| match v {
+                serde_json::Value::Object(mut m) => {
+                    m.insert("plan".into(), serde_json::to_value(plan).unwrap_or_default());
+                    serde_json::Value::Object(m)
+                }
+                other => other,
+            };
+            let value = match (single, &triggers) {
+                (Some(false), _) if reports.len() == 1 => with_plan(serde_json::to_value(&reports[0])?),
+                (Some(true), Some(t)) => with_plan(serde_json::to_value(t)?),
+                (_, Some(t)) => serde_json::json!({ "plan": plan, "tests": reports, "triggers": t }),
+                (_, None) => serde_json::json!({ "plan": plan, "tests": reports }),
+            };
+            print_json(&value)?;
         } else {
             if let Some(t) = &triggers {
                 println!();
@@ -501,8 +705,8 @@ mod run_cmd {
     }
 
     /// Run each test `--runs` times (with the live display unless `--json`). A test that
-    /// errors becomes a failing report.
-    fn run_tests(ctx: &RunContext, tests: &[PathBuf]) -> Result<Vec<TestReport>> {
+    /// errors becomes a failing report. `rule`: print a separator after each test.
+    fn run_tests(ctx: &RunContext, tests: &[PathBuf], rule: bool) -> Result<Vec<TestReport>> {
         let n = ctx.args.runs.unwrap_or(1);
         let mut out = Vec::new();
         for path in tests {
@@ -518,7 +722,7 @@ mod run_cmd {
                     match run_single_test(ctx, path) {
                         Ok(r) => r,
                         Err(e) => {
-                            println!("\x1b[31mError running {:?}: {:#}\x1b[0m", path, e);
+                            println!("{}", paint("31", &format!("Error running {:?}: {:#}", path, e)));
                             error_report(path, &e)
                         }
                     }
@@ -529,7 +733,7 @@ mod run_cmd {
             if n > 1 && !ctx.args.json {
                 println!("{}: {passed}/{n} runs passed", path.display());
             }
-            if tests.len() > 1 && !ctx.args.json {
+            if rule && !ctx.args.json {
                 println!();
                 println!("{}", "─".repeat(60));
             }
@@ -537,55 +741,34 @@ mod run_cmd {
         Ok(out)
     }
 
-    /// Run trigger files with the CLI's `--runs` / `--model`.
-    fn run_triggers(ctx: &RunContext, tctx: &TriggerContext, files: &[TriggerFile]) -> Result<Option<TriggerOutcome>> {
-        if files.is_empty() {
-            return Ok(None);
-        }
-        let settings = TriggerSettings {
-            runs: ctx.args.runs,
-            model: ctx.args.model.clone(),
-            allow_mcp: ctx.config.defaults.mcp == Some(McpMode::Allow),
-            ledger: ctx.config.ledger.then(|| LedgerTarget { root: tctx.root.clone(), source: "run".into() }),
-        };
-        triggers::run(tctx, files, &settings, &LiveTriggerRunner).map(Some)
-    }
-
     /// `--changed[=<ref>]`: the covering tests and trigger files of changed steering.
-    fn run_changed(args: &RunArgs, base: &str, agent: Option<AgentType>) -> Result<i32> {
-        let root = project_root_of(&args.path());
-        let plan = changed::plan(&root, Some(base).filter(|b| !b.is_empty()))?;
-        if args.list_tests {
-            print!("{}", changed::render(&plan));
-            return Ok(0);
-        }
-        eprint!("{}", changed::render(&plan));
+    fn run_changed(args: &RunArgs, path: &Path, base: &str, agent: Option<AgentType>) -> Result<i32> {
+        let root = project_root_of(path);
+        let cplan = changed::plan(&root, Some(base).filter(|b| !b.is_empty()))?;
         let (config, _) = load_or_discover_config(&root, args.config.as_deref())?;
+        let mut sel = Selected::default();
+        for t in &cplan.selection.tests {
+            sel.add_test(root.join(&t.test), &config);
+        }
+        let names: Vec<&str> = cplan.selection.skills.iter().map(|c| c.skill.name.as_str()).collect();
+        if !names.is_empty() {
+            sel.add_triggers(&root, &config, |c| c.files_of(&names));
+        }
+        sel.prune();
         let ctx = RunContext { args, agent, config };
-        let tests: Vec<PathBuf> = plan.selection.tests.iter().map(|t| root.join(&t.test)).collect();
-        let reports = run_tests(&ctx, &tests)?;
-        let names: Vec<&str> = plan.selection.skills.iter().map(|c| c.skill.name.as_str()).collect();
-        let outcome = match names.is_empty() {
-            true => None,
-            false => {
-                let tctx = TriggerContext::load(&root)?;
-                let files = tctx.files_of(&names);
-                run_triggers(&ctx, &tctx, &files)?
-            }
-        };
-        finish(&ctx, reports, outcome, None)
+        execute_selection(&ctx, sel, Some(changed::render(&cplan)))
     }
 
     /// `--without <item>`: the three-arm comparison (or its plan with `--list-tests`).
     fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
         let cwd = std::env::current_dir()?;
-        let start = args.path.as_deref().map(|p| cwd.join(p)).unwrap_or_else(|| cwd.clone());
+        let start = args.path.first().map(|p| cwd.join(p)).unwrap_or_else(|| cwd.clone());
         let root = project_root_of(&start);
         let (lint_cfg, cfg_path) = aptitude::lint::LintConfig::discover(&root)?;
         let (config, _) = load_or_discover_config(&root, args.config.as_deref())?;
         let model = aptitude::steering::build(&root, &aptitude::cli::steering_config(&root, &lint_cfg.steering))?;
         let item = variant::resolve_target(&model, &root, &cwd, target)?;
-        let selection = match &args.path {
+        let selection = match args.path.first() {
             None => variant::Selection::Covering,
             Some(p) => {
                 let files = if p.is_file() {
@@ -608,14 +791,31 @@ mod run_cmd {
             persist: config.ledger,
             selection,
         };
+        // The plan, with the run totals and caps of every selection kind.
+        let vplan = variant::plan(&model, &root, &item.id, &opts)?;
+        let totals = RunPlan::new(plan::without_rows(&aptitude::ledger::read(&root), &config, &vplan), Limits::new(&config, args.max_runs));
+        let text = format!("{}{}", variant::render_plan_text(&vplan), totals.render_totals());
+        let plan_json = || -> Result<serde_json::Value> {
+            let mut v = serde_json::to_value(&vplan)?;
+            if let serde_json::Value::Object(m) = &mut v {
+                m.insert("run_plan".into(), serde_json::to_value(&totals)?);
+            }
+            Ok(v)
+        };
         if args.list_tests {
-            let plan = variant::plan(&model, &root, &item.id, &opts)?;
             if args.json {
-                print_json(&plan)?;
+                print_json(&plan_json()?)?;
             } else {
-                print!("{}", variant::render_plan_text(&plan));
+                print!("{text}");
             }
             return Ok(0);
+        }
+        eprint!("{text}");
+        if totals.over() {
+            if args.json {
+                print_json(&plan_json()?)?;
+            }
+            return Ok(2);
         }
         let runner = variant::LiveRunner { config };
         let report = variant::measure(&model, &root, &item.id, &opts, &runner, &|l| eprintln!("  {l}"))?;
@@ -678,17 +878,17 @@ mod run_cmd {
         let mut failed = 0;
         for r in results {
             if r.passed {
-                println!("  \x1b[32m✓\x1b[0m {}", r.description);
+                println!("  {} {}", paint("32", "✓"), r.description);
                 passed += 1;
             } else {
-                println!("  \x1b[31m✗\x1b[0m {}", r.description);
+                println!("  {} {}", paint("31", "✗"), r.description);
                 println!("    └─ {}", r.message.as_deref().unwrap_or("unknown error"));
                 failed += 1;
             }
         }
         let color = if failed == 0 { "32" } else { "31" };
         println!();
-        println!("\x1b[{color}mResults: {}/{} passed\x1b[0m", passed, passed + failed);
+        println!("{}", paint(color, &format!("Results: {}/{} passed", passed, passed + failed)));
         failed == 0
     }
 
@@ -700,7 +900,7 @@ mod run_cmd {
         }
         println!("Run evidence:");
         for n in notes {
-            println!("  \x1b[33m•\x1b[0m {}", n);
+            println!("  {} {}", paint("33", "•"), n);
         }
         println!();
     }
@@ -784,7 +984,7 @@ mod run_cmd {
         drop(opts);
 
         for warning in &report.warnings {
-            println!("\x1b[33mWarning: {}\x1b[0m", warning);
+            println!("{}", paint("33", &format!("Warning: {}", warning)));
         }
         if !report.warnings.is_empty() {
             println!();

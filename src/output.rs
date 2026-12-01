@@ -40,6 +40,16 @@ pub fn paint(code: &str, text: &str) -> String {
     paint_if(color_enabled(), code, text)
 }
 
+/// Whether stderr gets ANSI color: only on a TTY, and never with `NO_COLOR` set.
+pub fn color_enabled_stderr() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// [`paint`] for text written to stderr.
+pub fn paint_err(code: &str, text: &str) -> String {
+    paint_if(color_enabled_stderr(), code, text)
+}
+
 /// [`paint`] with the decision made by the caller.
 pub fn paint_if(color: bool, code: &str, text: &str) -> String {
     if color {
@@ -97,7 +107,7 @@ impl Default for OutputConfig {
             tool_calls: OutputMode::OnFailure,
             response: OutputMode::OnFailure,
             truncate_at: 1000,
-            colors_enabled: std::io::stdout().is_terminal(),
+            colors_enabled: color_enabled(),
             hyperlinks_enabled: detect_hyperlinks(),
         }
     }
@@ -122,7 +132,7 @@ impl OutputConfig {
     /// Create a new output configuration with defaults.
     ///
     /// Default: `OnFailure` for both tool calls and response,
-    /// 1000 character truncation, colors auto-detected from TTY.
+    /// 1000 character truncation, colors on a TTY without `NO_COLOR` ([`color_enabled`]).
     pub fn new() -> Self {
         Self::default()
     }

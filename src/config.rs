@@ -34,6 +34,8 @@ fn default_config() -> &'static Config {
         exclude: vec!["target".into(), "node_modules".into(), ".git".into()],
         defaults: RunDefaults::default(),
         ledger: true,
+        run: RunConfig::default(),
+        trigger_alias: TriggerAlias::default(),
     })
 }
 
@@ -67,6 +69,57 @@ pub struct Config {
     /// runs from it. `ledger: false` turns both off. Default true.
     #[serde(default = "default_ledger")]
     pub ledger: bool,
+
+    /// `run:` spend limits and token estimates for `aptitude run`.
+    #[serde(default)]
+    pub run: RunConfig,
+
+    /// The `trigger:` keys this config reads: only `max_runs`, the old name of
+    /// `run.max_runs` (the rest of `trigger:` is read by the lint config).
+    #[serde(default, rename = "trigger")]
+    pub trigger_alias: TriggerAlias,
+}
+
+/// Default for [`RunConfig::max_runs`].
+pub const DEFAULT_MAX_RUNS: u32 = 60;
+
+/// The `run:` block of `.aptitude.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RunConfig {
+    /// Most new agent runs one `aptitude run` may start, over the whole plan (tests, trigger
+    /// prompts, `--without` arms). Over it, `run` prints the plan, runs nothing and exits 2.
+    /// `--max-runs` overrides. Default 60 (`trigger.max_runs` is read as an alias).
+    pub max_runs: Option<u32>,
+    /// Optional cap on the plan's estimated tokens, the same way. Off by default.
+    pub max_tokens: Option<u64>,
+    /// Tokens per run assumed for a test or trigger prompt with no ledger history.
+    pub default_tokens_per_run: DefaultTokens,
+    /// Prompt cache TTL for agent runs: `5m`, `1h` or `default` (see the agent adapter).
+    pub cache_ttl: Option<String>,
+}
+
+/// `run.default_tokens_per_run`: the estimate used when the ledger has no runs to go by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct DefaultTokens {
+    /// One YAML test run. Default 50,000.
+    pub test: u64,
+    /// One trigger prompt run. Default 35,000.
+    pub trigger: u64,
+}
+
+impl Default for DefaultTokens {
+    fn default() -> Self {
+        Self { test: 50_000, trigger: 35_000 }
+    }
+}
+
+/// `trigger.max_runs`, read as an alias of `run.max_runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TriggerAlias {
+    pub max_runs: Option<u32>,
 }
 
 fn default_ledger() -> bool {
@@ -197,6 +250,12 @@ impl Config {
         let config_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let config = load_config(path)?;
         Ok((config, config_dir))
+    }
+
+    /// The run cap: `run.max_runs`, else the old `trigger.max_runs`, else
+    /// [`DEFAULT_MAX_RUNS`].
+    pub fn max_runs(&self) -> u32 {
+        self.run.max_runs.or(self.trigger_alias.max_runs).unwrap_or(DEFAULT_MAX_RUNS)
     }
 
     /// Merge CLI overrides into this config.
@@ -362,6 +421,23 @@ mod tests {
         let config: Config = serde_yaml::from_str("defaults:\n  mcp: allow\n").unwrap();
         assert_eq!(config.defaults.mcp, Some(McpMode::Allow));
         assert!(serde_yaml::from_str::<Config>("defaults:\n  mcp: yes-please\n").is_err());
+    }
+
+    #[test]
+    fn run_block_and_max_runs_alias() {
+        let c = Config::default();
+        assert_eq!(c.max_runs(), 60);
+        assert_eq!(c.run.max_tokens, None);
+        assert_eq!(c.run.default_tokens_per_run, DefaultTokens { test: 50_000, trigger: 35_000 });
+        let c: Config = serde_yaml::from_str("trigger: { max_runs: 9, runs: 2 }\n").unwrap();
+        assert_eq!(c.max_runs(), 9, "trigger.max_runs is an alias");
+        let c: Config = serde_yaml::from_str(
+            "run: { max_runs: 100, max_tokens: 2000000, default_tokens_per_run: { trigger: 1000 } }\ntrigger: { max_runs: 9 }\n",
+        )
+        .unwrap();
+        assert_eq!(c.max_runs(), 100, "run.max_runs wins over the alias");
+        assert_eq!(c.run.max_tokens, Some(2_000_000));
+        assert_eq!(c.run.default_tokens_per_run, DefaultTokens { test: 50_000, trigger: 1000 });
     }
 
     #[test]

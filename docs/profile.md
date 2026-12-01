@@ -5,7 +5,7 @@ counts, it does not judge.
 
 ```
 aptitude profile [path] [--runs | --sessions <glob>] [--since 14d] [--files] [--json]
-                 [--installed [--show-projects]] [--pprof <out.pb.gz>]
+                 [--installed [--show-projects]] [--pprof <out.pb.gz> [--pprof-base <ref>] [--pprof-split <label>]]
 ```
 
 Without session logs you get the static view: every steering source, its load mode
@@ -84,41 +84,129 @@ read into the report, and projects are named only with `--show-projects`.
 
 ```
 aptitude profile [path] [--installed] --pprof profile.pb.gz
+                 [--pprof-base <ref>] [--pprof-split <label>]
 go tool pprof -http=: profile.pb.gz        # from the repo root
 ```
 
 `--pprof` also writes the profile as a gzipped pprof protobuf, from the same data as the
 report: the steering model, plus whatever sessions were read (your sessions, ledger runs,
-and other projects with `--installed`; nothing else). Without logs it is the static view.
+and other projects with `--installed`; nothing else), plus the run ledger for `effect`.
+Without logs it is the static view. The text and `--json` output do not change. After
+writing, aptitude prints the `go tool pprof` commands that open what it wrote.
+
+### Stacks
 
 Stacks go into the markdown the way pprof stacks go into functions, root first:
 
 ```
 skill:local-routine › skills/local-routine/SKILL.md › # Local routines › ## Workflow › ### 3. Register it › ```bash …
-skill:local-routine › skills/local-routine/references/hooks.md › # Hook › ## … › item
+skill:local-routine › skills/local-routine/SKILL.md › # Local routines › ## Hooks › → references/hooks.md › skills/local-routine/references/hooks.md › # Hook › …
 skill:local-routine › (listing)
 loaded › CLAUDE.md › # Project › ## Build › - Run `make check` before…
+other › <file> › …
 ```
 
 One frame per heading on the path to the item, named by the heading line; the leaf is the
 item (bullet, paragraph, code block, table), named by its first ~50 characters. A heading's
-own tokens sit on its frame. Every frame of a repo file has `filename` = the repo-relative
-path and `line` = the heading's or item's line, so the source view and `go tool pprof
--list <regexp> profile.pb.gz` (run from the repo root) put the values next to the markdown
-lines. `(listing)` is the skill's listing entry (name + description, line 1). Scripts have
-no items: their tokens sit on the file frame. `loaded` holds CLAUDE.md, rules, AGENTS.md
-and files from outside the repo that the sessions loaded.
+own tokens sit on its frame. `(listing)` is the skill's listing entry (name + description,
+line 1). `loaded` holds CLAUDE.md, rules, AGENTS.md and files from outside the repo that the
+sessions loaded. `other` holds attributed lines of files placed nowhere else.
 
-Sample types (pick one with `-sample_index` or the SAMPLE menu):
+**Lines.** Every frame of a repo file has `filename` = the repo-relative path. An item's
+values are spread over its lines (by characters per line; the parts sum to the item's
+value), one location per line of the same function, so the flame graph shows one box per
+item while `go tool pprof -list <regexp> profile.pb.gz` and the source view (run from the
+repo root) put a value on each markdown line. Scripts have no items: their tokens are spread
+over their lines on the file frame. Hot lines and reads sit on their exact line.
 
-| type | meaning |
-|---|---|
-| `tokens` (default) | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1, so the flame graph still shows where the cost sits. |
-| `invocations` | Skill calls, on the `skill:<name>` frame. |
-| `opens` | invocations whose turn opened the file, on the file frame. |
-| `loads` | times a `loaded` file entered context, SKILL.md was injected, or the listing was shown. |
+**References.** A skill file reached through a reference is a child of that reference:
+`SKILL.md › ## Heading › → references/x.md › references/x.md › …`, where the `→` frame is at
+the reference line. With session logs, a file's opens are split by which reference line led
+to each open (`attrib` edges); opens with no known reference stay directly under
+`skill:<name>`. Without logs, a file hangs under the first reference to it in the model
+(SKILL.md first, then the skill's other files in path order). Tokens are never counted
+twice: each part carries tokens × its share of the opens, and the parts sum to the file's
+total. When a file has several parts, its hot lines and residency sit on the part with the
+most opens. Only references inside the same skill make edges. CLAUDE.md `@imports` are not
+in the steering model, so they make no edges.
+
+### Sample types
+
+Pick one with `-sample_index=<name>` or the SAMPLE menu. Every sample carries all of them;
+unused ones are zero.
+
+| type | unit | meaning |
+|---|---|---|
+| `tokens` (default) | tokens | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1. |
+| `invocations` | count | Skill calls, on the `skill:<name>` frame. |
+| `opens` | count | invocations whose turn opened the file, on the file frame (split across reference frames, see above). |
+| `loads` | count | times a `loaded` file entered context, SKILL.md was injected, or the listing was shown. |
+| `actions` | count | tool calls traced to the line that names them (script, subcommand, flag, path, command), any outcome. |
+| `denials` | count | of those, denied. |
+| `errors` | count | of those, errored. |
+| `reads` | count | times the line was read: a `Read` covering it (whole file or `offset`/`limit`), a `Grep` content hit. |
+| `token_calls` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), spread over the file's items by their tokens. |
+| `weighted_cost` | tokens | the same in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1). |
+| `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
+
+`actions`/`denials`/`errors`/`reads` carry a string label `agent` (`main` or `subagent`).
+A call is attributed only when one line is its unique best match; the rest are counted, not
+placed.
 
 With session logs, a file never opened, a file never loaded and a skill never invoked still
 appear, as a 1-token `(not opened)`, `(not loaded)` or `(not invoked)` leaf: a narrow sliver
-rather than a missing box. Try `?f=skill:<name>` (focus) in the flame graph, `top` with
-`invocations` or `opens`, and the source view on a SKILL.md.
+rather than a missing box.
+
+### Labels
+
+Sessions are grouped by their labels, and each group's samples carry them as pprof string
+labels: `origin` (`user`, `run`, `installed`), and for runs `test`, `arm` (`as_is`,
+`without_context`, `variant`, `trigger`), `model` and `steering_hash`. The static view has no
+labels. `effect` samples carry `origin=run` and `test`.
+
+```
+go tool pprof -tags profile.pb.gz                          # every label and its values
+go tool pprof -http=: -tagfocus=arm=as_is profile.pb.gz   # only as-is runs
+go tool pprof -http=: -tagignore=origin=installed profile.pb.gz
+go tool pprof -http=: -tagroot=origin,test profile.pb.gz  # one pseudo-frame per label value at the root
+go tool pprof -http=: -tagleaf=agent -sample_index=actions profile.pb.gz
+```
+
+`effect` sums across the samples shown: focus on one test (`-tagfocus=test=<path>`) to read
+one experiment.
+
+### Diffs
+
+```
+aptitude profile --pprof p.pb.gz --pprof-base main
+go tool pprof -http=: -diff_base p.base.pb.gz p.static.pb.gz
+go tool pprof -top -diff_base p.base.pb.gz p.static.pb.gz
+```
+
+`--pprof-base <ref>` also writes `<stem>.base.pb.gz`, the static profile of the steering at
+`<ref>` (extracted with `git archive`, as `lint --base` does), and `<stem>.static.pb.gz`, the
+static profile of the working tree. pprof matches frames by function name and file, not by
+line, and headings and items are named by their text, so the diff shows token change per
+heading and item even when lines moved. A renamed heading shows as one removed and one added.
+
+```
+aptitude profile --runs --pprof p.pb.gz --pprof-split arm
+go tool pprof -http=: -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz
+go tool pprof -top -sample_index=actions -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz
+```
+
+`--pprof-split <label>` (one of `origin`, `test`, `arm`, `model`, `steering_hash`) also
+writes one file per value of that label, `<stem>.<label>-<value>.pb.gz` (`none` for groups
+without it), for measured diffs between arms or models. `effect` is in the main file only.
+
+### What is not measurable
+
+- **Attention.** Session logs show what entered context and what the agent did, not what it
+  read closely or weighed. `tokens`, `token_calls` and `weighted_cost` are exposure, not
+  influence.
+- **Hot lines are acted-on instructions, not causes.** `actions` says a tool call matches the
+  line that names it; the agent may have done it anyway. `reads` says the line was read.
+- **`effect` is the only causal number**: it comes from runs with the item removed. It is as
+  good as the runs behind it (`n`, `n_as_is`); a few runs give a coarse percentage.
+- **Tokens are estimates** (`chars / steering.chars_per_token`), per item and per file; the
+  per-line split is by characters.

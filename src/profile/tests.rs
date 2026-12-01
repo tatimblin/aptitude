@@ -439,7 +439,8 @@ fn pprof_static_stacks_go_into_headings() {
     let r = repo();
     let root = r.path().canonicalize().unwrap();
     let d = pprof_of(&root, &[], Default::default());
-    assert_eq!(d.types, ["tokens", "invocations", "opens", "loads"]);
+    assert_eq!(d.types.len(), super::pprof::N);
+    assert_eq!(d.types[..4], ["tokens", "invocations", "opens", "loads"]);
     assert_eq!(d.default_type, "tokens");
 
     // SKILL.md: frontmatter is lines 1-4, `# Foo` 5, `## Run` 7, the paragraph 9.
@@ -458,7 +459,13 @@ fn pprof_static_stacks_go_into_headings() {
     assert_eq!(frames[3].2, 11);
     // Static view: every file appears once (× 1), listing included, no counts.
     assert_eq!(names(&sample(&d, "a", TOKENS).0), ["skill:foo", "skills/foo/references/a.md", "a"]);
-    assert_eq!(names(&sample(&d, "skills/foo/scripts/run.py", TOKENS).0), ["skill:foo", "skills/foo/scripts/run.py"]);
+    // A file reached by a reference hangs under the reference line (static: the first one).
+    let (frames, _) = sample(&d, "skills/foo/scripts/run.py", TOKENS);
+    assert_eq!(
+        names(frames),
+        ["skill:foo", "skills/foo/SKILL.md", "# Foo", "## Run", "→ scripts/run.py", "skills/foo/scripts/run.py"]
+    );
+    assert_eq!((frames[4].1.as_str(), frames[4].2), ("skills/foo/SKILL.md", 9));
     assert_eq!(names(&sample(&d, "(listing)", TOKENS).0), ["skill:foo", "(listing)"]);
     let (frames, _) = sample(&d, "Use make.", TOKENS);
     assert_eq!(names(frames), ["loaded", "CLAUDE.md", "# Proj", "Use make."]);

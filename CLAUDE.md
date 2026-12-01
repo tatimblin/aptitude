@@ -58,6 +58,8 @@ cargo run -- run [PATH]...   # tests and trigger files; default path: .
 cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files] [--json]
 #   [--installed [--show-projects]]  + this repo's skills used in other projects (symlinks, plugin cache)
 #   [--pprof <out.pb.gz>]            pprof profile: skill › file › headings › item (go tool pprof -http=:)
+#     [--pprof-base <ref>]           + <stem>.base.pb.gz / <stem>.static.pb.gz for -diff_base
+#     [--pprof-split <label>]        + one file per value of origin|test|arm|model|steering_hash
 
 # Version
 cargo run -- --version
@@ -156,7 +158,9 @@ assertions are written against canonical names regardless of which agent produce
   `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
   `trigger.min_should` / `trigger.max_should_not` breaches.
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
-  logs (skills listed/invoked, skill files opened); `session.rs` reads logs.
+  logs (skills listed/invoked, skill files opened); `session.rs` reads logs; `pprof.rs` writes
+  the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
+  hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants).
 - **cli/** — `lint`, `profile`, `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
   `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
 

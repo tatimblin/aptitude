@@ -66,6 +66,7 @@ pub mod execute;
 #[cfg(feature = "yaml")]
 pub mod experiment;
 pub mod fluent;
+pub mod ledger;
 pub mod lint;
 pub mod output;
 pub mod parser;

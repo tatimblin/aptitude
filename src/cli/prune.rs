@@ -24,8 +24,16 @@ pub struct PruneArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Print coverage, cached sensitivity, assertion overlap and the planned run count;
-    /// run nothing
+    /// Run every covering test, not only those with an assertion that overlaps the item
+    #[arg(long, conflicts_with = "test")]
+    pub all_tests: bool,
+
+    /// Run this test (repeatable); replaces overlap-based selection
+    #[arg(long = "test", value_name = "PATH")]
+    pub test: Vec<PathBuf>,
+
+    /// Print coverage, selection, per-assertion sensitivity from earlier runs, assertion
+    /// overlap and the planned run count; run nothing
     #[arg(long, conflicts_with = "apply")]
     pub dry_run: bool,
 
@@ -60,7 +68,8 @@ pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
         runs: args.runs.unwrap_or(cfg.prune.runs),
         model: args.model.clone(),
         config: config.clone(),
-        cache_path: Some(root.join(prune::CACHE_PATH)),
+        persist: true,
+        selection: selection(args, &root, &cwd)?,
     };
     if args.suggest_test {
         print!("{}", prune::suggest_test(&model, &root, &item.id, &opts.config)?);
@@ -102,6 +111,30 @@ pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
             Ok(1)
         }
     }
+}
+
+/// The selection from `--all-tests` / `--test` (paths relative to `cwd`, made repo-relative).
+#[cfg(feature = "yaml")]
+fn selection(args: &PruneArgs, root: &Path, cwd: &Path) -> anyhow::Result<crate::experiment::prune::Selection> {
+    use crate::experiment::prune::{repo_relative, Selection};
+    if args.all_tests {
+        return Ok(Selection::All);
+    }
+    if args.test.is_empty() {
+        return Ok(Selection::Overlap);
+    }
+    let mut out = Vec::new();
+    for p in &args.test {
+        if !cwd.join(p).is_file() {
+            anyhow::bail!("--test {}: no such file", p.display());
+        }
+        let rel = repo_relative(root, cwd, p);
+        if rel.is_absolute() || rel.starts_with("..") {
+            anyhow::bail!("--test {}: not inside {}", p.display(), root.display());
+        }
+        out.push(rel);
+    }
+    Ok(Selection::Tests(out))
 }
 
 /// Run `aptitude prune`; needs the `yaml` feature (the tests are YAML files).

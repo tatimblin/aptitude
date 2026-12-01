@@ -234,7 +234,15 @@ Unset by default.
     the covering tests' assertions (params, file globs, stdout review text). "No change
     detected" with an empty overlap says the tests may not exercise the item: a fact about
     the tests, not a judgment of the item.
-  - Each test is judged on its own, and flaky tests are set aside.
+  - Sensitivity is judged per assertion: a test vouches through its sensitive assertions
+    only. An assertion that never passes as-is is "failing as-is" (the test needs fixing),
+    one that passes under the bar is flaky; both are reported and set aside without
+    blocking the test's other assertions.
+  - By default only tests with a sensitive (or not yet measured) assertion that overlaps
+    the item run; with none, prune states that and runs nothing (`--all-tests`, `--test`
+    override).
+  - Every run goes to the run ledger, and earlier runs of the same test, arm, steering hash
+    and model are reused, whichever command made them.
   - A set of cuts is run together once before it is proposed, to catch rules that back each
     other up.
   - Nothing is ever deleted without confirmation.
@@ -245,7 +253,7 @@ Unset by default.
 | Command | Does |
 |---|---|
 | `aptitude lint [paths]` | Static and cost rules; fast, no agent runs |
-| `aptitude prune` | Experiment rules; proposes edits, applies on confirm. `--dry-run` prints coverage, cached sensitivity, assertion overlap and planned runs; `--suggest-test` prints a test skeleton for the item (no LLM) |
+| `aptitude prune` | Experiment rules; proposes edits, applies on confirm. `--all-tests` / `--test <path>` override overlap-based selection. `--dry-run` prints coverage, selection, per-assertion sensitivity from the ledger, assertion overlap and planned runs; `--suggest-test` prints a test skeleton for the item (no LLM) |
 | `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not` |
 | `aptitude model` | Prints the steering model: a summary (always-loaded files, one line per skill, other sources, always-loaded total); `--files` lists every file; `--json` the full model |
 | `aptitude hook install` | Lint on steering writes |

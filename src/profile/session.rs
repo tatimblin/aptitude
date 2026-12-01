@@ -8,6 +8,13 @@
 //!   `plugin:name`); the injected body is the `isMeta` user line whose `sourceToolUseID`
 //!   is that tool_use id (`"Base directory for this skill: <dir>\n\n<body>"`).
 //!
+//! - a tool call's outcome: the joined `tool_result` (`is_error`, or a denial marked by
+//!   `permissionDecision.decision == "reject"` / `toolDenialKind` on the result line, as in
+//!   `crate::parser`);
+//! - API calls: assistant lines, one per `message.id` (one response spans several lines);
+//! - compaction: a `system` line with `subtype == "compact_boundary"` (else, in older logs,
+//!   an `isCompactSummary` user line).
+//!
 //! Lines repeated with the same `uuid` are read once; tool_uses repeated with the same id
 //! are read once. Subagent logs (`<session>/subagents/*.jsonl`) add tool calls and injected
 //! skill bodies, never turn boundaries or steering loads.
@@ -17,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::parser::ToolOutcome;
 use crate::steering::cost::tokens;
 
 /// `~/.claude/projects`, where Claude Code keeps session logs.
@@ -60,6 +68,8 @@ pub struct LoadEvent {
     pub how: LoadHow,
     /// Estimated tokens of the loaded content.
     pub tokens: u32,
+    /// Timestamp of the attachment line.
+    pub ts: String,
 }
 
 /// One tool call.
@@ -75,6 +85,12 @@ pub struct Call {
     pub input: Value,
     /// Made by a subagent.
     pub subagent: bool,
+    /// How it resolved, from the joined tool_result (`None`: no result in the log).
+    pub outcome: Option<ToolOutcome>,
+    /// For a `Grep` with `output_mode: content`: the `(absolute path, 1-based line)` of each
+    /// match line in the result (`path:line:` forms, or `line:` when `path` is one file).
+    /// Paths and numbers only; the matched text is never kept.
+    pub grep_hits: Vec<(String, u32)>,
 }
 
 /// The facts of one session.
@@ -104,6 +120,17 @@ pub struct Session {
     pub injected: HashMap<String, u32>,
     /// The `Base directory for this skill:` value, by Skill tool_use id.
     pub base_dirs: HashMap<String, String>,
+    /// Timestamps of the main session's API calls (assistant messages, deduplicated by
+    /// `message.id`, first line's timestamp), sorted. Subagent API calls are not included.
+    pub api_calls: Vec<String>,
+    /// Timestamps of the main session's compactions, sorted.
+    pub compactions: Vec<String>,
+    /// The ledger arm, for ledger runs: `as_is` | `without_context` | `variant` | `trigger`.
+    pub arm: Option<String>,
+    /// The ledger model, for ledger runs.
+    pub model: Option<String>,
+    /// The ledger steering hash, for ledger runs.
+    pub steering_hash: Option<String>,
 }
 
 impl Session {
@@ -165,6 +192,71 @@ fn is_prompt(o: &Value) -> bool {
 struct Acc {
     seen_uuid: HashSet<String>,
     seen_call: HashSet<String>,
+    seen_msg: HashSet<String>,
+    /// Grep calls in content mode: id → (search path, cwd of the log).
+    grep: HashMap<String, (Option<String>, Option<String>)>,
+    outcomes: HashMap<String, ToolOutcome>,
+    hits: HashMap<String, Vec<(String, u32)>>,
+    summaries: Vec<String>,
+}
+
+/// `(tool_use_id, outcome, result text)` for each tool_result on a user line. The denial
+/// markers are line-level (see `crate::parser`).
+fn tool_results(o: &Value) -> Vec<(String, ToolOutcome, String)> {
+    let Some(blocks) = o.pointer("/message/content").and_then(Value::as_array) else { return Vec::new() };
+    let denied = o.pointer("/permissionDecision/decision").and_then(Value::as_str) == Some("reject")
+        || o.get("toolDenialKind").is_some_and(|v| !v.is_null());
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| {
+            let id = b.get("tool_use_id")?.as_str()?.to_string();
+            let outcome = if denied {
+                ToolOutcome::Denied
+            } else if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                ToolOutcome::Error
+            } else {
+                ToolOutcome::Success
+            };
+            let text = b.get("content").map(text_of).unwrap_or_default();
+            Some((id, outcome, text))
+        })
+        .collect()
+}
+
+fn join_path(base: Option<&str>, p: &str) -> String {
+    match base {
+        Some(b) if !p.starts_with('/') => format!("{}/{}", b.trim_end_matches('/'), p),
+        _ => p.to_string(),
+    }
+}
+
+/// The match lines of a Grep content result: `path:line:text` (path relative to the cwd or
+/// absolute), or `line:text` when the search path is a single file. Context lines
+/// (`path-line-`) and anything else are skipped.
+pub fn grep_hits(text: &str, search_path: Option<&str>, cwd: Option<&str>) -> Vec<(String, u32)> {
+    static WITH_PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BARE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let with_path = WITH_PATH.get_or_init(|| regex::Regex::new(r"^([^\s:][^:]*?):(\d+):").unwrap());
+    let bare = BARE.get_or_init(|| regex::Regex::new(r"^(\d+):").unwrap());
+    let single = search_path
+        .map(|p| join_path(cwd, p))
+        .filter(|p| Path::new(p).extension().is_some() && !p.contains('*'));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let (Some(c), Some(file)) = (bare.captures(line), single.as_ref()) {
+            if let Ok(n) = c[1].parse() {
+                out.push((file.clone(), n));
+            }
+            continue;
+        }
+        if let Some(c) = with_path.captures(line) {
+            if let Ok(n) = c[2].parse() {
+                out.push((join_path(cwd, &c[1]), n));
+            }
+        }
+    }
+    out
 }
 
 fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) {
@@ -180,6 +272,11 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
         }
         let ts = o.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string();
         match o.get("type").and_then(Value::as_str) {
+            Some("system") if main => {
+                if o.get("subtype").and_then(Value::as_str) == Some("compact_boundary") && !ts.is_empty() {
+                    s.compactions.push(ts);
+                }
+            }
             Some("attachment") => {
                 let Some(a) = o.get("attachment") else { continue };
                 match a.get("type").and_then(Value::as_str) {
@@ -192,6 +289,7 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                                 mem_type: f.get("type").and_then(Value::as_str).map(String::from),
                                 how: LoadHow::Startup,
                                 tokens: tokens(content, cpt),
+                                ts: ts.clone(),
                             });
                         }
                     }
@@ -211,6 +309,7 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                             mem_type: a.pointer("/content/type").and_then(Value::as_str).map(String::from),
                             how: LoadHow::Nested,
                             tokens: tokens(content, cpt),
+                            ts: ts.clone(),
                         });
                     }
                     Some("skill_listing") => {
@@ -224,6 +323,18 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                 }
             }
             Some("user") => {
+                for (id, outcome, text) in tool_results(&o) {
+                    acc.outcomes.entry(id.clone()).or_insert(outcome);
+                    if let Some((path, cwd)) = acc.grep.get(&id) {
+                        if outcome == ToolOutcome::Success && !acc.hits.contains_key(&id) {
+                            let h = grep_hits(&text, path.as_deref(), cwd.as_deref());
+                            acc.hits.insert(id, h);
+                        }
+                    }
+                }
+                if main && o.get("isCompactSummary").and_then(Value::as_bool) == Some(true) && !ts.is_empty() {
+                    acc.summaries.push(ts.clone());
+                }
                 if let Some(src) = o.get("sourceToolUseID").and_then(Value::as_str) {
                     if o.get("isMeta").and_then(Value::as_bool) == Some(true) {
                         let t = o.pointer("/message/content").map(text_of).unwrap_or_default();
@@ -240,6 +351,14 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                 }
             }
             Some("assistant") => {
+                if main {
+                    if let Some(mid) = o.pointer("/message/id").and_then(Value::as_str) {
+                        if acc.seen_msg.insert(mid.to_string()) && !ts.is_empty() {
+                            s.api_calls.push(ts.clone());
+                        }
+                    }
+                }
+                let line_cwd = o.get("cwd").and_then(Value::as_str).map(String::from).or_else(|| s.cwd.clone());
                 for part in o.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
                     if part.get("type").and_then(Value::as_str) != Some("tool_use") {
                         continue;
@@ -248,12 +367,20 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                     if !id.is_empty() && !acc.seen_call.insert(id.clone()) {
                         continue;
                     }
+                    let name = part.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let input = part.get("input").cloned().unwrap_or(Value::Null);
+                    if name == "Grep" && input.get("output_mode").and_then(Value::as_str) == Some("content") {
+                        let path = input.get("path").and_then(Value::as_str).map(String::from);
+                        acc.grep.insert(id.clone(), (path, line_cwd.clone()));
+                    }
                     s.calls.push(Call {
                         id,
                         ts: ts.clone(),
-                        name: part.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                        input: part.get("input").cloned().unwrap_or(Value::Null),
+                        name,
+                        input,
                         subagent: !main,
+                        outcome: None,
+                        grep_hits: Vec::new(),
                     });
                 }
             }
@@ -276,6 +403,11 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
         injected: HashMap::new(),
         base_dirs: HashMap::new(),
         altered: false,
+        api_calls: Vec::new(),
+        compactions: Vec::new(),
+        arm: None,
+        model: None,
+        steering_hash: None,
     };
     let mut acc = Acc::default();
     scan_lines(main, &mut s, &mut acc, true, cpt);
@@ -283,6 +415,17 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
         scan_lines(sub, &mut s, &mut acc, false, cpt);
     }
     s.prompts.sort();
+    for c in &mut s.calls {
+        c.outcome = acc.outcomes.get(&c.id).copied();
+        if let Some(h) = acc.hits.remove(&c.id) {
+            c.grep_hits = h;
+        }
+    }
+    if s.compactions.is_empty() {
+        s.compactions = std::mem::take(&mut acc.summaries);
+    }
+    s.compactions.sort();
+    s.api_calls.sort();
     // Stable: calls with equal timestamps keep log order (main before subagents).
     s.calls.sort_by(|a, b| a.ts.cmp(&b.ts));
     s

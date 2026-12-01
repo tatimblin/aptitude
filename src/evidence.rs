@@ -383,7 +383,7 @@ pub(crate) fn subcommand_after(text: &str, script: &str) -> Option<String> {
 }
 
 /// The `--flag` names after `script` in `text` (values after `=` dropped).
-fn flags_after(text: &str, script: &str) -> HashSet<String> {
+pub(crate) fn flags_after(text: &str, script: &str) -> HashSet<String> {
     let Some(end) = mention_end(text, script, true) else { return HashSet::new() };
     text[end..]
         .split_whitespace()
@@ -396,41 +396,46 @@ fn flags_after(text: &str, script: &str) -> HashSet<String> {
 /// A fenced doc line: `(file relative to the skill, 1-based line, text)`.
 type FencedLine = (String, usize, String);
 
+/// How well doc line `line` (which mentions `script`) prescribes `cmd` running `script`:
+/// an equal subcommand scores 4, each shared `--flag` 1, the same shape (shell variables or
+/// not) 1. Returns the score and its basis (`script`, ``subcommand `add` ``, `` `--at` ``,
+/// `same shape`). Shared with the profile's line attribution.
+pub(crate) fn prescription_score(cmd: &str, script: &str, line: &str) -> (u32, Vec<String>) {
+    let mut basis = vec!["script".to_string()];
+    let mut score = 0;
+    if let Some(s) = subcommand_after(cmd, script).filter(|s| subcommand_after(line, script).as_ref() == Some(s)) {
+        score += 4;
+        basis.push(format!("subcommand `{s}`"));
+    }
+    let flags = flags_after(cmd, script);
+    let theirs = flags_after(line, script);
+    let mut shared: Vec<&String> = flags.intersection(&theirs).collect();
+    shared.sort();
+    for f in shared {
+        score += 1;
+        basis.push(format!("`{f}`"));
+    }
+    if uses_shell_vars(line) == uses_shell_vars(cmd) {
+        score += 1;
+        basis.push("same shape".to_string());
+    }
+    (score, basis)
+}
+
 /// The fenced doc line that best matches a command running `script`, with the basis of
-/// the match. Every candidate mentions the script; an equal subcommand scores 4, each
-/// shared `--flag` 1, the same shape (shell variables or not) 1 as a tiebreak. A command
+/// the match (see [`prescription_score`]). Every candidate mentions the script. A command
 /// whose subcommand no candidate shares has no prescribing line. Ties go to the first
 /// candidate (SKILL.md before references).
 fn best_prescription<'a>(cmd: &str, script: &str, lines: &'a [FencedLine]) -> Option<(&'a FencedLine, Vec<String>)> {
     let cands: Vec<&FencedLine> = lines.iter().filter(|(_, _, t)| mentions_script(t, script)).collect();
-    let sub = subcommand_after(cmd, script);
-    if let Some(sub) = &sub {
+    if let Some(sub) = &subcommand_after(cmd, script) {
         if !cands.iter().any(|(_, _, t)| subcommand_after(t, script).as_ref() == Some(sub)) {
             return None;
         }
     }
-    let flags = flags_after(cmd, script);
-    let shape = uses_shell_vars(cmd);
     let mut best: Option<(u32, &FencedLine, Vec<String>)> = None;
     for c in cands {
-        let t = &c.2;
-        let mut basis = vec!["script".to_string()];
-        let mut score = 0;
-        if let Some(s) = sub.as_ref().filter(|s| subcommand_after(t, script).as_ref() == Some(*s)) {
-            score += 4;
-            basis.push(format!("subcommand `{s}`"));
-        }
-        let theirs = flags_after(t, script);
-        let mut shared: Vec<&String> = flags.intersection(&theirs).collect();
-        shared.sort();
-        for f in shared {
-            score += 1;
-            basis.push(format!("`{f}`"));
-        }
-        if uses_shell_vars(t) == shape {
-            score += 1;
-            basis.push("same shape".to_string());
-        }
+        let (score, basis) = prescription_score(cmd, script, &c.2);
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, c, basis));
         }
@@ -439,7 +444,7 @@ fn best_prescription<'a>(cmd: &str, script: &str, lines: &'a [FencedLine]) -> Op
 }
 
 /// Uses a shell variable, assignment prefix or command substitution.
-fn uses_shell_vars(cmd: &str) -> bool {
+pub(crate) fn uses_shell_vars(cmd: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"\$\{?[A-Za-z_]|\$\(|`|(^|[\s;&])[A-Z_][A-Z0-9_]*=").unwrap())
         .is_match(cmd)

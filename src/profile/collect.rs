@@ -122,6 +122,17 @@ pub fn cwd_under(s: &Session, root_forms: &[String]) -> bool {
     s.cwd.as_deref().is_some_and(|c| relativize_with(c, root_forms).is_some())
 }
 
+/// The label of a ledger arm: `as_is` | `without_context` | `variant` | `trigger`.
+pub fn arm_str(arm: &crate::ledger::Arm) -> &'static str {
+    use crate::ledger::Arm;
+    match arm {
+        Arm::AsIs => "as_is",
+        Arm::WithoutContext => "without_context",
+        Arm::Variant { .. } => "variant",
+        Arm::Trigger { .. } => "trigger",
+    }
+}
+
 /// Read the sessions selected by `src` for repo `root`.
 pub fn gather(root: &Path, src: &Sources) -> (Vec<Session>, Gathered) {
     let mut out: Vec<Session> = Vec::new();
@@ -165,6 +176,9 @@ pub fn gather(root: &Path, src: &Sources) -> (Vec<Session>, Gathered) {
             if let Ok(mut s) = parse_file(&log, Origin::Run, cpt) {
                 s.test_path = Some(r.test_path.clone());
                 s.altered = r.arm != crate::ledger::Arm::AsIs;
+                s.arm = Some(arm_str(&r.arm).to_string());
+                s.model = r.model.clone();
+                s.steering_hash = Some(r.steering_hash.clone());
                 out.push(s);
                 from_ledger += 1;
             }
@@ -518,12 +532,22 @@ pub fn reduce(mut s: Session, attr: &mut Attributor) -> Option<(Session, Vec<(St
             }
         }
     }
+    // Grep hits: only those inside the skill's directory, rewritten like the inputs.
+    for c in &mut s.calls {
+        c.grep_hits.retain(|(p, _)| forms.iter().any(|f| p.starts_with(f.as_str())));
+        for (p, _) in &mut c.grep_hits {
+            if let Some((from, to)) = rewrites.iter().find(|(from, _)| p.starts_with(from.as_str())) {
+                *p = format!("{to}{}", &p[from.len()..]);
+            }
+        }
+    }
     s.base_dirs.retain(|id, _| keep_ids.contains(id));
     s.injected.retain(|id, _| keep_ids.contains(id));
     s.loads.clear();
     s.listed.clear();
     s.test_path = None;
     s.altered = true;
+    (s.arm, s.model, s.steering_hash) = (None, None, None);
     Some((s, cached))
 }
 

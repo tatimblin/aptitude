@@ -111,7 +111,7 @@ pub struct DefaultTokens {
 
 impl Default for DefaultTokens {
     fn default() -> Self {
-        Self { test: 50_000, trigger: 35_000 }
+        Self { test: 50_000, trigger: 8_000 }
     }
 }
 
@@ -428,7 +428,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.max_runs(), 60);
         assert_eq!(c.run.max_tokens, None);
-        assert_eq!(c.run.default_tokens_per_run, DefaultTokens { test: 50_000, trigger: 35_000 });
+        assert_eq!(c.run.default_tokens_per_run, DefaultTokens { test: 50_000, trigger: 8_000 });
         let c: Config = serde_yaml::from_str("trigger: { max_runs: 9, runs: 2 }\n").unwrap();
         assert_eq!(c.max_runs(), 9, "trigger.max_runs is an alias");
         let c: Config = serde_yaml::from_str(

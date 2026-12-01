@@ -575,9 +575,17 @@ mod run_cmd {
         for g in &sel.triggers {
             let root = &g.ctx.root;
             let records = ledgers.entry(root.clone()).or_insert_with(|| aptitude::ledger::read(root));
-            let tplan = triggers::plan(&g.ctx, &g.files, &trigger_settings(args, &g.config, root))?;
-            for (f, (skill, prompts)) in g.files.iter().zip(&tplan.skills) {
-                rows.push(plan::trigger_row(
+            let settings = trigger_settings(args, &g.config, root);
+            let tplan = triggers::plan(&g.ctx, &g.files, &settings)?;
+            let reuse = aptitude::trigger::run::Reuse::find(&tplan, &triggers::run_options(&g.ctx, &settings)?);
+            for (i, (f, (skill, prompts))) in g.files.iter().zip(&tplan.skills).enumerate() {
+                let reused: u64 = reuse
+                    .by_prompt
+                    .iter()
+                    .filter(|((si, _, _), _)| *si == i)
+                    .map(|(_, v)| v.len().min(tplan.runs as usize) as u64)
+                    .sum();
+                let mut row = plan::trigger_row(
                     root,
                     records,
                     &g.config,
@@ -587,7 +595,11 @@ mod run_cmd {
                     tplan.runs,
                     g.ctx.cfg.confirm_runs,
                     args.model.as_deref(),
-                ));
+                );
+                row.reused = reused;
+                row.runs = row.runs.saturating_sub(reused);
+                row.est_tokens = row.runs * row.tokens_per_run;
+                rows.push(row);
             }
         }
         // Show paths as the user would type them: relative to the current directory.
@@ -991,6 +1003,9 @@ mod run_cmd {
         }
         if let Some(ev) = &report.evidence {
             print_evidence(ev, report.passed());
+        }
+        if let Some(u) = &report.usage {
+            println!("tokens: {}", u.describe());
         }
         let test_passed = print_results(&report.assertions);
         if let (true, Some(dir)) = (ctx.args.keep_workdir, &report.workdir) {

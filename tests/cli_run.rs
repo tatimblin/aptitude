@@ -47,8 +47,8 @@ fn list_tests_prints_a_plan_for_tests_and_trigger_files() {
     assert!(o.status.success(), "{out}{err}");
     assert!(out.contains("tests/a/test.aptitude.yaml") && out.contains("tests/b/test.aptitude.yaml"), "{out}");
     assert!(out.contains("1 run  ~50k tokens (50k/run: no history)"), "{out}");
-    assert!(out.contains("3 prompts × 3 runs (+≤ 6 confirm reruns)  ~315k tokens (35k/run: no history)"), "{out}");
-    assert!(out.contains("total: 11 new run(s) (+≤ 6 confirm reruns) of a cap of 60, 0 reused, ~415k tokens est."), "{out}");
+    assert!(out.contains("3 prompts × 3 runs (+≤ 6 confirm reruns)  ~72k tokens (8.0k/run: no history)"), "{out}");
+    assert!(out.contains("total: 11 new run(s) (+≤ 6 confirm reruns) of a cap of 60, 0 reused, ~172k tokens est."), "{out}");
 
     // JSON carries the same plan.
     let o = bin().current_dir(d.path()).args(["run", "--list-tests", "--json"]).output().unwrap();

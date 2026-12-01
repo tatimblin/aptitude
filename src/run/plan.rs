@@ -18,8 +18,10 @@ use crate::config::{Config, RunSettings};
 use crate::ledger::{Arm, RunRecord};
 
 /// The tokens one ledger run counts toward an estimate (`None`: the run has no count).
+/// Weighted tokens of one ledger run. Runs recorded before ledger v2 have only a raw sum,
+/// which is not comparable (cache reads counted at full weight): they are not used.
 pub fn ledger_estimate(record: &RunRecord) -> Option<u64> {
-    record.tokens
+    record.usage.as_ref().map(|u| u.weighted())
 }
 
 /// Tokens per run and what that number is based on.
@@ -50,6 +52,20 @@ pub fn estimate<'a>(
         return Estimate { basis: format!("median of {}{which}", runs(v.len())), per_run: median(v) };
     }
     Estimate { per_run: default, basis: "no history".into() }
+}
+
+/// Like [`estimate`], but says when the only history is older runs without a usage split.
+pub fn estimate_noting_old<'a>(
+    records: impl IntoIterator<Item = &'a RunRecord> + Clone,
+    same: Option<&dyn Fn(&RunRecord) -> bool>,
+    default: u64,
+) -> Estimate {
+    let e = estimate(records.clone(), same, default);
+    let old = records.into_iter().filter(|r| r.usage.is_none() && r.tokens.is_some()).count();
+    if e.basis == "no history" && old > 0 {
+        return Estimate { basis: format!("no weighted history ({old} older runs)"), ..e };
+    }
+    e
 }
 
 fn median(mut v: Vec<u64>) -> u64 {
@@ -266,7 +282,7 @@ pub fn test_row(
         .iter()
         .filter(|r| r.test_path == rel && r.arm == arm && (model.is_none() || r.model == model));
     let same_steering = |r: &RunRecord| steering.as_ref().is_some_and(|s| s.hash(r.model.as_deref()) == r.steering_hash);
-    let est = estimate(same, steering.is_some().then_some(&same_steering as &dyn Fn(&RunRecord) -> bool), config.run.default_tokens_per_run.test);
+    let est = estimate_noting_old(same, steering.is_some().then_some(&same_steering as &dyn Fn(&RunRecord) -> bool), config.run.default_tokens_per_run.test);
     let detail = if runs == 1 { "1 run".to_string() } else { format!("{runs} runs") };
     PlanRow::new(RowKind::Test, rel, name, u64::from(runs), est, detail)
 }
@@ -289,7 +305,7 @@ pub fn trigger_row(
     let same = records.iter().filter(|r| {
         r.test_path == rel && (model.is_none() || r.model.as_deref() == model) && matches!(&r.arm, Arm::Trigger { skill: s, .. } if s == skill)
     });
-    let est = estimate(same, None, config.run.default_tokens_per_run.trigger);
+    let est = estimate_noting_old(same, None, config.run.default_tokens_per_run.trigger);
     let confirm_max = prompts as u64 * u64::from(confirm_runs);
     let confirm = if confirm_max > 0 { format!(" (+≤ {confirm_max} confirm reruns)") } else { String::new() };
     let detail = format!("{prompts} prompts × {runs} runs{confirm}");
@@ -306,7 +322,7 @@ pub fn without_rows(records: &[RunRecord], config: &Config, p: &crate::run::vari
         .filter(|t| t.not_measurable.is_none() && t.not_selected.is_none())
         .map(|t| {
             let same = records.iter().filter(|r| r.test_path == t.test && r.arm == Arm::AsIs);
-            let est = estimate(same, None, config.run.default_tokens_per_run.test);
+            let est = estimate_noting_old(same, None, config.run.default_tokens_per_run.test);
             let reused = u64::from(t.as_is.runs + t.without_context.runs + t.without_item.runs);
             let detail = format!("up to {} new run(s) over 3 arms", t.planned_runs);
             let mut row = PlanRow::new(RowKind::Without, t.test.clone(), t.name.clone(), u64::from(t.planned_runs), est, detail);
@@ -336,6 +352,7 @@ mod tests {
             skill_invoked: None,
             skills_invoked: vec![],
             tokens,
+            usage: tokens.map(|t| crate::ledger::Usage { input: t, ..Default::default() }),
         }
     }
 

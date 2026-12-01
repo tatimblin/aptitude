@@ -7,8 +7,8 @@
 //! - `name`: required, equal to the skill directory name, `^[a-z0-9]+(-[a-z0-9]+)*$`, ≤ 64 chars
 //! - `description`: required and non-empty, ≤ 1024 chars
 //! - `compatibility`: optional, ≤ 500 chars
-//! - sibling `.claude-plugin/plugin.json` (if present): same `name` (error); a different
-//!   `description` is only a warning (a marketplace listing may carry a shorter one)
+//! - sibling `.claude-plugin/plugin.json` (if present): same `name` (error). The description
+//!   is not compared: a marketplace listing may carry a shorter one.
 //!
 //! Lengths are counted in UTF-16 code units, as JavaScript's `String.length` does.
 
@@ -127,19 +127,6 @@ impl Rule for SkillFrontmatter {
                         p_name.unwrap_or("")
                     ),
                 ));
-            }
-            if let Some(d) = description.as_deref() {
-                if plugin.get("description").and_then(Value::as_str) != Some(d) {
-                    let mut w = ctx.diag(
-                        NAME,
-                        Layer::Fact,
-                        &pj,
-                        0,
-                        "plugin.json description differs from SKILL.md",
-                    );
-                    w.severity = w.severity.min(Severity::Info);
-                    out.push(w);
-                }
             }
         }
         out
@@ -263,12 +250,7 @@ mod tests {
             "skills/my-skill/.claude-plugin/plugin.json",
             r#"{"name": "my-skill", "description": "Short."}"#,
         );
-        let d = run(&SkillFrontmatter, &m, "");
-        assert_eq!(
-            msgs(&d),
-            vec!["plugin.json description differs from SKILL.md"]
-        );
-        assert_eq!(d[0].severity, Severity::Info);
+        assert!(run(&SkillFrontmatter, &m, "").is_empty(), "description is not compared");
 
         write(
             root,

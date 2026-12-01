@@ -1,17 +1,11 @@
-//! Rendering of a [`LintResult`]: text (grouped by file), JSON, and SARIF 2.1.0; plus the
-//! exit-code policy.
+//! Rendering of a [`LintResult`]: text (grouped by file) and JSON; plus the exit-code policy.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use serde_json::{json, Value};
-
 use super::diagnostic::{Diagnostic, Severity};
 use super::engine::LintResult;
-
-/// SARIF schema URL emitted in `$schema`.
-pub const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 
 fn severity_word(s: Severity) -> &'static str {
     match s {
@@ -69,71 +63,6 @@ pub fn render_json(result: &LintResult) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(result)?)
 }
 
-/// SARIF 2.1.0 log for `result`.
-pub fn sarif(result: &LintResult) -> Value {
-    let mut rules: BTreeMap<String, Value> = BTreeMap::new();
-    for (name, origin, severity) in &result.rules_run {
-        rules.insert(
-            name.clone(),
-            json!({"id": name, "properties": {"origin": origin, "severity": severity}}),
-        );
-    }
-    for d in &result.diagnostics {
-        rules
-            .entry(d.rule.clone())
-            .or_insert_with(|| json!({"id": d.rule, "properties": {"origin": d.origin}}));
-    }
-    let results: Vec<Value> = result
-        .diagnostics
-        .iter()
-        .map(|d| {
-            let level = match d.severity {
-                Severity::Error => "error",
-                Severity::Warning => "warning",
-                Severity::Info => "note",
-            };
-            let mut physical = json!({
-                "artifactLocation": {"uri": d.path.to_string_lossy().replace('\\', "/")},
-            });
-            if d.line > 0 {
-                physical["region"] = json!({"startLine": d.line});
-            }
-            let mut r = json!({
-                "ruleId": d.rule,
-                "level": level,
-                "message": {"text": d.message},
-                "locations": [{"physicalLocation": physical}],
-                "properties": {"origin": d.origin, "layer": d.layer},
-            });
-            if !d.evidence.is_empty() {
-                r["properties"]["evidence"] = json!(d.evidence);
-            }
-            if let Some(id) = &d.item_id {
-                r["properties"]["itemId"] = json!(id);
-            }
-            r
-        })
-        .collect();
-    json!({
-        "version": "2.1.0",
-        "$schema": SARIF_SCHEMA,
-        "runs": [{
-            "tool": {"driver": {
-                "name": "aptitude",
-                "version": env!("CARGO_PKG_VERSION"),
-                "informationUri": "https://github.com/tatimblin/aptitude",
-                "rules": rules.into_values().collect::<Vec<_>>(),
-            }},
-            "results": results,
-        }],
-    })
-}
-
-/// [`sarif`] as pretty JSON.
-pub fn render_sarif(result: &LintResult) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(&sarif(result))?)
-}
-
 /// 1 if there is any error, or more than `max_warnings` warnings; else 0.
 pub fn exit_code(result: &LintResult, max_warnings: Option<usize>) -> i32 {
     let (errors, warnings, _) = result.counts();
@@ -160,7 +89,6 @@ mod tests {
             item_id: Some("i".into()),
             message: format!("{rule} msg"),
             evidence: vec!["same rule as line 4".into()],
-            fixes: vec![],
         }
     }
 
@@ -187,24 +115,6 @@ mod tests {
         assert!(t.contains("\ndb/CLAUDE.md\n"));
         assert!(t.ends_with("1 error, 1 warning, 1 info\n"), "{t}");
         assert!(render_text(&LintResult::default()).ends_with("0 errors, 0 warnings, 0 info\n"));
-    }
-
-    #[test]
-    fn sarif_shape() {
-        let s: Value = serde_json::from_str(&render_sarif(&result()).unwrap()).unwrap();
-        assert_eq!(s["version"], "2.1.0");
-        assert!(s["$schema"].as_str().unwrap().contains("sarif"));
-        let run = &s["runs"][0];
-        assert_eq!(run["tool"]["driver"]["name"], "aptitude");
-        assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 3);
-        let r = &run["results"][0];
-        assert_eq!(r["ruleId"], "stale-ref");
-        assert_eq!(r["level"], "error");
-        assert_eq!(r["message"]["text"], "stale-ref msg");
-        assert_eq!(r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "CLAUDE.md");
-        assert_eq!(r["locations"][0]["physicalLocation"]["region"]["startLine"], 12);
-        assert_eq!(run["results"][2]["level"], "note");
-        assert!(run["results"][2]["locations"][0]["physicalLocation"].get("region").is_none());
     }
 
     #[test]

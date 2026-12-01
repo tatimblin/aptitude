@@ -1,4 +1,4 @@
-//! Built-in presets (`aptitude:facts`, `aptitude:suggested`) usable in `extends:`.
+//! The built-in preset (`aptitude:facts`) usable in `extends:`.
 //!
 //! A preset is just a name; a built-in rule joins a preset by listing it in
 //! [`Rule::presets`]. Expanding a preset enables every such rule at its default severity.
@@ -9,10 +9,8 @@ use super::diagnostic::Rule;
 
 /// Fact and threshold rules: on by default (PRD section 6.2).
 pub const FACTS: &str = "aptitude:facts";
-/// Opt-in opinion rules suggested by aptitude.
-pub const SUGGESTED: &str = "aptitude:suggested";
 /// Every preset name aptitude knows.
-pub const ALL: &[&str] = &[FACTS, SUGGESTED];
+pub const ALL: &[&str] = &[FACTS];
 
 /// True if `entry` (an `extends:` value) names a preset rather than a file.
 pub fn is_preset(entry: &str) -> bool {
@@ -37,12 +35,12 @@ mod tests {
     fn expands_by_membership() {
         let rules: Vec<Arc<dyn Rule>> = vec![
             Arc::new(Fake::new("a", &[FACTS])),
-            Arc::new(Fake::new("b", &[SUGGESTED])),
-            Arc::new(Fake::new("c", &[FACTS, SUGGESTED])),
+            Arc::new(Fake::new("b", &[])),
+            Arc::new(Fake::new("c", &[FACTS])),
         ];
         let names = |v: Vec<Arc<dyn Rule>>| v.iter().map(|r| r.name()).collect::<Vec<_>>();
         assert_eq!(names(expand(FACTS, &rules).unwrap()), ["a", "c"]);
-        assert_eq!(names(expand(SUGGESTED, &rules).unwrap()), ["b", "c"]);
+        assert!(expand("aptitude:suggested", &rules).is_none(), "removed");
         assert!(expand("aptitude:nope", &rules).is_none());
         assert!(is_preset("aptitude:facts") && !is_preset("./x.yaml"));
     }

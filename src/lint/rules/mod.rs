@@ -12,24 +12,14 @@ mod budget;
 mod coverage;
 mod duplicate;
 mod env_undocumented;
-mod filler;
-mod flag_drift;
-mod literal_vanished;
-mod modality_weakened;
 pub(crate) mod moved_to_reference;
-mod misplaced;
 mod orphan_file;
-mod overlong;
-mod pii;
-mod prose_deny;
 mod section_removed;
 pub(crate) mod script_src;
 mod skill_dependency;
 mod skill_frontmatter;
-mod skill_repo_path;
 mod stale_ref;
 mod steps_reordered;
-mod value_mismatch;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -38,58 +28,32 @@ pub use budget::Budget;
 pub use coverage::CoverageRule;
 pub use duplicate::Duplicate;
 pub use env_undocumented::EnvUndocumented;
-pub use filler::Filler;
-pub use flag_drift::FlagDrift;
-pub use literal_vanished::LiteralVanished;
-pub use modality_weakened::ModalityWeakened;
 pub use moved_to_reference::MovedToReference;
-pub use misplaced::Misplaced;
 pub use orphan_file::OrphanFile;
-pub use overlong::Overlong;
-pub use pii::Pii;
-pub use prose_deny::ProseDeny;
 pub use section_removed::SectionRemoved;
-pub use skill_dependency::{SkillDependency, SkillMention};
+pub use skill_dependency::SkillDependency;
 pub use skill_frontmatter::SkillFrontmatter;
-pub use skill_repo_path::SkillRepoPath;
 pub use stale_ref::StaleRef;
-pub use steps_reordered::{RuleBuried, StepsReordered};
-pub use value_mismatch::ValueMismatch;
+pub use steps_reordered::StepsReordered;
 
 /// Preset enabling the fact and threshold rules (on by default).
 pub const FACTS: &[&str] = &["aptitude:facts"];
-/// Opt-in preset enabling the opinion rules.
-pub const SUGGESTED: &[&str] = &["aptitude:suggested"];
-/// No preset: an opinion rule enabled only by name (`rules: <name>: info`).
-pub const NO_PRESET: &[&str] = &[];
 
-/// Every built-in rule.
+/// Every built-in rule: facts and thresholds only. Opinions are user rules (`docs/rules.md`).
 pub fn builtin() -> Vec<Box<dyn Rule>> {
     vec![
         Box::new(StaleRef),
         Box::new(OrphanFile),
         Box::new(SkillFrontmatter),
-        Box::new(SkillRepoPath),
-        Box::new(FlagDrift),
-        Box::new(EnvUndocumented),
         Box::new(SkillDependency),
-        Box::new(SkillMention),
-        Box::new(CoverageRule),
+        Box::new(EnvUndocumented),
         Box::new(Duplicate),
         Box::new(Budget),
-        Box::new(Misplaced),
-        Box::new(ProseDeny),
-        Box::new(Overlong),
-        Box::new(Filler),
-        Box::new(ValueMismatch),
-        Box::new(Pii),
-        // Diff rules: report only with a base (`lint --base`, `check --changed`).
+        Box::new(CoverageRule),
+        // Diff rules: report only with a base (`lint --base`).
         Box::new(SectionRemoved),
         Box::new(MovedToReference),
         Box::new(StepsReordered),
-        Box::new(ModalityWeakened),
-        Box::new(LiteralVanished),
-        Box::new(RuleBuried),
     ]
 }
 
@@ -246,11 +210,6 @@ pub(crate) fn word_count(text: &str) -> usize {
         .count()
 }
 
-/// 1-based line of byte offset `at` within an item's text.
-pub(crate) fn line_at(item: &Item, at: usize) -> u32 {
-    item.lines.0 + item.text[..at.min(item.text.len())].matches('\n').count() as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,35 +220,12 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 23);
-        assert!(!names.contains("conflict"), "removed: 0% precision on real repos");
+        assert_eq!(rules.len(), 11);
         for r in &rules {
             assert!(!r.description().is_empty());
-            match r.layer() {
-                // Opinion rules are opt-in: `aptitude:suggested`, or by name only.
-                Layer::Opinion => assert!(
-                    r.presets() == SUGGESTED || r.presets() == NO_PRESET,
-                    "{}",
-                    r.name()
-                ),
-                // Facts and measurements: on by default, except the opt-in ones named here.
-                _ if ["skill-mention", "rule-buried"].contains(&r.name()) => assert_eq!(r.presets(), NO_PRESET),
-                _ => assert_eq!(r.presets(), FACTS, "{}", r.name()),
-            }
+            assert_ne!(r.layer(), Layer::Opinion, "{}: opinions are user rules", r.name());
+            assert_eq!(r.presets(), FACTS, "{}", r.name());
         }
-    }
-
-    #[test]
-    fn suggested_preset_membership() {
-        let suggested: Vec<_> = builtin()
-            .iter()
-            .filter(|r| r.presets() == SUGGESTED)
-            .map(|r| r.name())
-            .collect();
-        // `misplaced` and `prose-deny` found nothing real on 20 repos: by name only.
-        assert!(!suggested.contains(&"misplaced"), "{suggested:?}");
-        assert!(!suggested.contains(&"prose-deny"), "{suggested:?}");
-        assert!(suggested.contains(&"filler"), "{suggested:?}");
     }
 
     #[test]

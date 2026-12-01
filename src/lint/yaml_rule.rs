@@ -1,5 +1,5 @@
 //! YAML-defined lint rules: a regex over item text (`match`) or reference values
-//! (`match_ref`), a message with `{0}`, `{1}`… capture substitution, and an optional typed fix.
+//! (`match_ref`), and a message with `{0}`, `{1}`… capture substitution.
 //! `require: <regex>` inverts the check: an item that passes the filters (and `match`, if
 //! given) is reported when its text does NOT match `require`. With `require` alone, `{0}` is
 //! the item text's first line.
@@ -13,7 +13,6 @@
 //! message: "make `{1}` a permission rule instead"
 //! severity: warning                     # default warning
 //! layer: opinion                        # default opinion
-//! fix: to-permission                    # remove | to-permission | {move: db/CLAUDE.md}
 //! ```
 
 use std::path::PathBuf;
@@ -23,7 +22,7 @@ use regex::{Captures, Regex};
 use serde::Deserialize;
 use serde_yaml::Value;
 
-use super::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
+use super::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use super::script_rule::ScriptRule;
 use crate::steering::{Item, ItemKind, SourceKind, SteeringModel};
 
@@ -59,7 +58,6 @@ struct RuleDef {
     message: Option<String>,
     severity: Option<Severity>,
     layer: Option<Layer>,
-    fix: Option<Value>,
     description: Option<String>,
     command: Option<String>,
     timeout_secs: Option<u64>,
@@ -146,7 +144,6 @@ pub fn compile(name: Option<&str>, value: &Value, def_path: PathBuf) -> Result<D
         .into_iter()
         .map(|s| InFilter::parse(&name, &s))
         .collect::<Result<Vec<_>, _>>()?;
-    let fix = def.fix.as_ref().map(|v| FixSpec::parse(&name, v)).transpose()?;
     let message = def.message.unwrap_or_else(|| match &target {
         Target::Require(re) => format!("`{{0}}` does not match `{}`", re.as_str()),
         Target::Text(_, Some(re)) => format!("matched `{{0}}` but not `{}`", re.as_str()),
@@ -162,7 +159,6 @@ pub fn compile(name: Option<&str>, value: &Value, def_path: PathBuf) -> Result<D
         in_,
         kinds: def.kind.map(OneOrMany::into_vec),
         message,
-        fix,
     };
     Ok(Defined { rule: Arc::new(rule), params })
 }
@@ -199,32 +195,6 @@ impl InFilter {
     }
 }
 
-/// A YAML rule's `fix:`.
-#[derive(Debug, Clone, PartialEq)]
-enum FixSpec {
-    Remove,
-    ToPermission,
-    Move(PathBuf),
-}
-
-impl FixSpec {
-    fn parse(name: &str, v: &Value) -> Result<Self, String> {
-        match v {
-            Value::String(s) if s == "remove" => Ok(FixSpec::Remove),
-            Value::String(s) if s == "to-permission" || s == "to_permission" => {
-                Ok(FixSpec::ToPermission)
-            }
-            Value::Mapping(m) if m.len() == 1 => match m.get("move").and_then(Value::as_str) {
-                Some(to) => Ok(FixSpec::Move(PathBuf::from(to))),
-                None => Err(format!("rule `{name}`: unknown fix {v:?}")),
-            },
-            _ => Err(format!(
-                "rule `{name}`: `fix` must be `remove`, `to-permission` or `{{move: <path>}}`"
-            )),
-        }
-    }
-}
-
 /// A compiled pattern rule.
 pub struct YamlRule {
     name: &'static str,
@@ -235,7 +205,6 @@ pub struct YamlRule {
     in_: Vec<InFilter>,
     kinds: Option<Vec<ItemKind>>,
     message: String,
-    fix: Option<FixSpec>,
 }
 
 impl YamlRule {
@@ -271,17 +240,6 @@ impl YamlRule {
         let message = substitute_with(&self.message, group);
         let mut d = ctx.diag(self.name, self.layer, item.source.clone(), line, message);
         d.item_id = Some(item.id.clone());
-        if let Some(fix) = &self.fix {
-            let id = item.id.clone();
-            d.fixes.push(match fix {
-                FixSpec::Remove => Edit::Remove { item: id },
-                FixSpec::Move(to) => Edit::Move { item: id, to: to.clone() },
-                FixSpec::ToPermission => Edit::ToPermission {
-                    item: id,
-                    pattern: group(1).or_else(|| group(0)).unwrap_or("").to_string(),
-                },
-            });
-        }
         d
     }
 }
@@ -413,13 +371,12 @@ mod tests {
     }
 
     #[test]
-    fn match_with_captures_and_fix() {
-        let ds = run("rule: no-bans\nmatch: \"never run `(\\\\w+)\"\nmessage: \"make `{1}` a permission ({0})\"\nfix: to-permission");
+    fn match_with_captures() {
+        let ds = run("rule: no-bans\nmatch: \"never run `(\\\\w+)\"\nmessage: \"make `{1}` a permission ({0})\"");
         assert_eq!(ds.len(), 3);
         assert_eq!(ds[0].line, 4, "line of the match inside a multi-line item");
         assert_eq!(ds[0].message, "make `npm` a permission (never run `npm)");
         assert_eq!(ds[0].item_id.as_deref(), Some("c#a"));
-        assert_eq!(ds[0].fixes, vec![Edit::ToPermission { item: "c#a".into(), pattern: "npm".into() }]);
         assert_eq!(ds[0].severity, Severity::Warning);
         assert_eq!(ds[0].layer, Layer::Opinion);
         assert_eq!(ds[0].origin, "o.yaml");
@@ -429,11 +386,9 @@ mod tests {
     fn in_and_kind_filters() {
         let ds = run("rule: r\nmatch: never\nin: [claude_md]\nkind: paragraph");
         assert_eq!(ds.iter().map(|d| d.item_id.clone().unwrap()).collect::<Vec<_>>(), ["c#b"]);
-        let ds = run("rule: r\nmatch: never\nin: \".claude/skills/**\"\nfix: remove");
+        let ds = run("rule: r\nmatch: never\nin: \".claude/skills/**\"");
         assert_eq!(ds.len(), 1);
-        assert_eq!(ds[0].fixes, vec![Edit::Remove { item: "s#a".into() }]);
-        let ds = run("rule: r\nmatch: never\nin: skill\nfix: {move: db/CLAUDE.md}\nseverity: error\nlayer: fact");
-        assert_eq!(ds[0].fixes, vec![Edit::Move { item: "s#a".into(), to: "db/CLAUDE.md".into() }]);
+        let ds = run("rule: r\nmatch: never\nin: skill\nseverity: error\nlayer: fact");
         assert_eq!(ds[0].layer, Layer::Fact);
     }
 
@@ -451,11 +406,10 @@ mod tests {
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].item_id.as_deref(), Some("c#b"));
         assert_eq!((ds[0].message.as_str(), ds[0].line), ("no pnpm: never run `yarn`|", 6));
-        // Default message names the first line and the pattern; fix: remove still works.
-        let ds = run("rule: r\nrequire: yarn\nin: claude_md\nfix: remove");
+        // Default message names the first line and the pattern.
+        let ds = run("rule: r\nrequire: yarn\nin: claude_md");
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].message, "`- Use pnpm.` does not match `yarn`");
-        assert_eq!(ds[0].fixes, vec![Edit::Remove { item: "c#a".into() }]);
         let v: Value = serde_yaml::from_str("require: x").unwrap();
         assert!(is_rule_def(&v));
     }
@@ -493,7 +447,7 @@ mod tests {
         assert!(err("rule: r\ncommand: x\nrequire: b").contains("cannot be combined"));
         assert!(err("match: a").contains("no `rule:`"));
         assert!(err("rule: r\nmatch: a\nbogus: 1").contains("invalid rule definition"));
-        assert!(err("rule: r\nmatch: a\nfix: explode").contains("fix"));
+        assert!(err("rule: r\nmatch: a\nfix: remove").contains("unknown field `fix`"), "fix: was removed");
         let v: Value = serde_yaml::from_str("rule: a\nmatch: x").unwrap();
         assert!(compile(Some("b"), &v, "r".into()).is_err());
         assert!(compile(Some("a"), &v, "r".into()).is_ok());

@@ -13,11 +13,11 @@ use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 
 const NAME: &str = "env-undocumented";
 
-/// Variables every environment has, or that the agent harness sets: never reported.
+/// Shell builtins, launcher variables, and what the agent harness sets: never reported.
 /// `X*` matches by prefix.
-const DEFAULT_ALLOW: &[&str] = &[
-    "PATH", "HOME", "USER", "SHELL", "TMPDIR", "TZ", "LANG", "LC_*", "PWD", "TERM", "CI",
-    "NO_COLOR", "SKILL_DIR", "CLAUDE_*",
+const DEFAULT_IGNORE: &[&str] = &[
+    "BASH_SOURCE", "HOME", "PATH", "PWD", "USER", "SHELL", "TMPDIR", "TZ", "LANG", "LC_*",
+    "TERM", "CI", "NO_COLOR", "LOCAL_RANK", "RANK", "WORLD_SIZE", "SKILL_DIR", "CLAUDE_*",
 ];
 
 /// For each skill, the environment variables its non-test scripts read:
@@ -30,16 +30,18 @@ const DEFAULT_ALLOW: &[&str] = &[
 ///
 /// A variable none of the skill's `.md` files mention (as a word) is reported once per skill,
 /// at its first read: at the rule's severity when some read requires it, at `info` when every
-/// read has a fallback. Comments and Python docstrings are not reads. `allow:` (globs with a
-/// trailing `*`) replaces the default allowlist: PATH, HOME, USER, SHELL, TMPDIR, TZ, LANG,
-/// LC_*, PWD, TERM, CI, NO_COLOR, SKILL_DIR, CLAUDE_*.
+/// read has a fallback (both `info` by default). Comments and Python docstrings are not reads.
+/// `ignore:` (names, or prefixes with a trailing `*`) replaces the default list: BASH_SOURCE,
+/// HOME, PATH, PWD, USER, SHELL, TMPDIR, TZ, LANG, LC_*, TERM, CI, NO_COLOR, LOCAL_RANK, RANK,
+/// WORLD_SIZE, SKILL_DIR, CLAUDE_*.
 pub struct EnvUndocumented;
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct EnvParams {
     /// Variable names (or `PREFIX*`) never reported. Replaces the default list.
-    allow: Option<Vec<String>>,
+    #[serde(alias = "allow")]
+    ignore: Option<Vec<String>>,
 }
 
 impl Rule for EnvUndocumented {
@@ -50,7 +52,7 @@ impl Rule for EnvUndocumented {
         Layer::Fact
     }
     fn default_severity(&self) -> Severity {
-        Severity::Warning
+        Severity::Info
     }
     fn presets(&self) -> &'static [&'static str] {
         FACTS
@@ -64,11 +66,11 @@ impl Rule for EnvUndocumented {
             Ok(p) => p,
             Err(d) => return d,
         };
-        let allow: Vec<String> = p
-            .allow
-            .unwrap_or_else(|| DEFAULT_ALLOW.iter().map(|s| s.to_string()).collect());
-        let allowed = |v: &str| {
-            allow.iter().any(|a| match a.strip_suffix('*') {
+        let ignore: Vec<String> = p
+            .ignore
+            .unwrap_or_else(|| DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect());
+        let ignored = |v: &str| {
+            ignore.iter().any(|a| match a.strip_suffix('*') {
                 Some(prefix) => v.starts_with(prefix),
                 None => a == v,
             })
@@ -90,7 +92,7 @@ impl Rule for EnvUndocumented {
                 }
             }
             for (var, reads) in vars {
-                if allowed(&var) || mentions(&docs, &var) {
+                if ignored(&var) || mentions(&docs, &var) {
                     continue;
                 }
                 let required = reads.iter().any(|r| r.2);
@@ -251,10 +253,11 @@ mod tests {
     #[test]
     fn reports_undocumented_with_severity_by_requiredness() {
         let (_d, m) = model("");
-        let d = run(&EnvUndocumented, &m, "");
+        let d = run_sev(&EnvUndocumented, &m, "", Severity::Warning);
         let got: Vec<(&str, u32, Severity)> =
             d.iter().map(|d| (d.message.split('`').nth(1).unwrap(), d.line, d.severity)).collect();
         assert_eq!(got, vec![("API_TOKEN", 3, Severity::Warning), ("EERO_SONOS_HOME", 2, Severity::Info)]);
+        assert_eq!(EnvUndocumented.default_severity(), Severity::Info);
         assert_eq!(d[0].path, Path::new("skills/s/scripts/x.py"));
         assert_eq!(
             d[1].message,
@@ -267,9 +270,10 @@ mod tests {
         let (_d, m) = model("Set `API_TOKEN` first; EERO_SONOS_HOME overrides the state dir.\n");
         assert!(run(&EnvUndocumented, &m, "").is_empty());
         let (_d, m) = model("");
-        let d = run(&EnvUndocumented, &m, "allow: [API_*, EERO_SONOS_HOME]");
+        assert!(run(&EnvUndocumented, &m, "").iter().all(|d| !d.message.contains("`PATH`")), "PATH ignored by default");
+        let d = run(&EnvUndocumented, &m, "ignore: [API_*, EERO_SONOS_HOME]");
         let vars: Vec<&str> = d.iter().map(|d| d.message.split('`').nth(1).unwrap()).collect();
-        assert_eq!(vars, vec!["CLAUDE_PROJECT_DIR", "PATH"], "allow replaces the default list");
+        assert_eq!(vars, vec!["CLAUDE_PROJECT_DIR", "PATH"], "ignore replaces the default list");
     }
 
     #[test]

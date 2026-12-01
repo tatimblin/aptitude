@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{params, ref_candidates, FACTS};
-use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
+use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::steering::{Qualifier, RefKind, Resolved};
 
 const NAME: &str = "stale-ref";
@@ -81,7 +81,7 @@ impl Rule for StaleRef {
                             .clone();
                         match last {
                             Some((sha, true)) => match renamed_to(ctx.root, &sha, &cands) {
-                                Some((cand, new)) => {
+                                Some((_, new)) => {
                                     let mut d = ctx.diag(
                                         NAME,
                                         Layer::Fact,
@@ -90,9 +90,6 @@ impl Rule for StaleRef {
                                         format!("`{}` no longer exists (renamed to `{new}` in {sha})", r.value),
                                     );
                                     d.evidence.push(format!("renamed to {new}"));
-                                    if let Some(text) = replace_written(&item.text, &r.value, &cand, &new) {
-                                        d.fixes.push(Edit::Replace { item: item.id.clone(), text });
-                                    }
                                     d
                                 }
                                 None => ctx.diag(
@@ -206,31 +203,6 @@ fn renamed_to(root: &Path, sha: &str, paths: &[PathBuf]) -> Option<(PathBuf, Str
     None
 }
 
-/// The item text with the written form of `value` (which named the repo path `cand`)
-/// replaced by the matching form of `new`. The written form is the longest `/`-suffix of
-/// `value` that appears in a code span or link in the text; the replacement keeps the same
-/// base when `new` lives under it, else it is the full repo-relative `new`.
-fn replace_written(text: &str, value: &str, cand: &Path, new: &str) -> Option<String> {
-    let segs: Vec<&str> = value.trim_end_matches('/').split('/').collect();
-    let dir = value.ends_with('/');
-    let cand = crate::steering::rel_path_str(cand);
-    let cand = cand.trim_end_matches('/');
-    for i in 0..segs.len() {
-        let written = segs[i..].join("/");
-        let written = if dir { format!("{written}/") } else { written };
-        let bare = written.trim_end_matches('/');
-        let Some(base) = cand.strip_suffix(bare) else { continue };
-        let new_written = new.strip_prefix(base).filter(|_| !base.is_empty()).unwrap_or(new);
-        for (open, close) in [("`", "`"), ("(", ")")] {
-            let needle = format!("{open}{written}{close}");
-            if text.contains(&needle) {
-                return Some(text.replacen(&needle, &format!("{open}{new_written}{close}"), 1));
-            }
-        }
-    }
-    None
-}
-
 fn git_log(root: &Path, paths: &[PathBuf], extra: &[&str]) -> Option<String> {
     if paths.is_empty() {
         return None;
@@ -317,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn renamed_file_has_new_name_and_fix() {
+    fn renamed_file_has_new_name() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init", "-q"]);
@@ -346,22 +318,6 @@ mod tests {
             d[0].message
         );
         assert_eq!(d[0].evidence, ["renamed to app/test/support/memory-store.ts"]);
-        assert_eq!(
-            d[0].fixes,
-            [Edit::Replace {
-                item: m.items[0].id.clone(),
-                text: "  - `store/` the seam: `app/test/support/memory-store.ts` (tests)".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn replace_keeps_base() {
-        assert_eq!(
-            replace_written("see [a](docs/a.md)", "docs/a.md", Path::new("pkg/docs/a.md"), "pkg/docs/b.md").as_deref(),
-            Some("see [a](docs/b.md)")
-        );
-        assert_eq!(replace_written("no span here", "x.md", Path::new("x.md"), "y.md"), None);
     }
 
     #[test]

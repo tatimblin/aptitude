@@ -3,7 +3,7 @@
 //! token costs and resolved references.
 //!
 //! See `docs/design/steering-lint.md` section 5.1. [`build`] is the single entry point that
-//! produces a [`SteeringModel`]; lint rules, `aptitude model` and `aptitude prune` all read it.
+//! produces a [`SteeringModel`]; `aptitude lint`, `run` and `profile` all read it.
 
 pub mod cost;
 pub mod coverage;

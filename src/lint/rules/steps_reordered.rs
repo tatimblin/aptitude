@@ -1,16 +1,14 @@
-//! `steps-reordered` and `rule-buried` (diff): where sections and steps sit, compared with
-//! the base.
+//! `steps-reordered` (diff): the order of sections and steps, compared with the base.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{params, FACTS, NO_PRESET};
+use super::FACTS;
 use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::lint::diff::{self, match_items};
-use crate::steering::{Item, ItemKind, SteeringModel};
+use crate::steering::{Item, ItemKind};
 
 const NAME: &str = "steps-reordered";
-const BURIED: &str = "rule-buried";
 
 /// With a base: sibling headings (same parent section and level) and numbered list items
 /// (same section) whose relative order changed. Items are matched as in [`diff::match_items`],
@@ -96,99 +94,6 @@ impl Rule for StepsReordered {
     }
 }
 
-/// `rule-buried`: with a base, a heading whose position in its file moved deeper by at least
-/// `min_shift` of the file (default 0.30): "`Ground rules` moved from 9% to 59% of the body".
-/// A measurement, off by default; positions are offsets into the text after the frontmatter.
-pub struct RuleBuried;
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(default)]
-struct BuriedParams {
-    min_shift: f64,
-}
-
-impl Default for BuriedParams {
-    fn default() -> Self {
-        Self { min_shift: 0.30 }
-    }
-}
-
-impl Rule for RuleBuried {
-    fn name(&self) -> &'static str {
-        BURIED
-    }
-    fn layer(&self) -> Layer {
-        Layer::Threshold
-    }
-    fn default_severity(&self) -> Severity {
-        Severity::Info
-    }
-    fn presets(&self) -> &'static [&'static str] {
-        NO_PRESET
-    }
-    fn description(&self) -> &'static str {
-        "A section that moved deeper into its file by at least `min_shift` of the file"
-    }
-
-    fn check(&self, ctx: &Ctx) -> Vec<Diagnostic> {
-        let Some(base) = ctx.base else { return Vec::new() };
-        let p: BuriedParams = match params(ctx, BURIED, Layer::Threshold) {
-            Ok(p) => p,
-            Err(d) => return d,
-        };
-        let d = match_items(base, ctx.model);
-        let mut texts: BTreeMap<(&Path, bool), Option<String>> = BTreeMap::new();
-        let mut buried: Vec<String> = Vec::new();
-        let mut out = Vec::new();
-        for (b, h) in d.matched.iter().filter(|(b, _)| b.kind == ItemKind::Heading && super::is_md_path(&b.source)) {
-            let old = texts.entry((b.source.as_path(), false)).or_insert_with(|| read_at(base, &b.source)).clone();
-            let new = texts.entry((h.source.as_path(), true)).or_insert_with(|| read_at(ctx.model, &h.source)).clone();
-            let (Some(old), Some(new)) = (old, new) else { continue };
-            let (Some((bp, bt)), Some((hp, ht))) = (position(&old, b.lines.0), position(&new, h.lines.0)) else { continue };
-            if hp - bp < p.min_shift {
-                continue;
-            }
-            // A subsection moves with its parent: report the parent only.
-            if h.section.last().is_some_and(|parent| buried.iter().any(|t| t == &diff::strip_number(parent).to_lowercase())) {
-                continue;
-            }
-            buried.push(diff::norm_title(&h.text));
-            let mut diag = ctx.diag(
-                BURIED,
-                Layer::Threshold,
-                &h.source,
-                h.lines.0,
-                format!(
-                    "`{}` moved from {:.0}% to {:.0}% of the file (~{} → ~{} tokens in)",
-                    title(h),
-                    bp * 100.0,
-                    hp * 100.0,
-                    bt,
-                    ht
-                ),
-            );
-            diag.item_id = Some(h.id.clone());
-            out.push(diag);
-        }
-        out
-    }
-}
-
-fn read_at(model: &SteeringModel, rel: &Path) -> Option<String> {
-    std::fs::read_to_string(model.root.join(rel)).ok()
-}
-
-/// `(fraction of the body before line, approx tokens before it)` for 1-based `line`.
-fn position(text: &str, line: u32) -> Option<(f64, usize)> {
-    let (body, start) = diff::body_of(text);
-    if body.is_empty() {
-        return None;
-    }
-    let off: usize = text.split_inclusive('\n').take(line.saturating_sub(1) as usize).map(str::len).sum();
-    let at = off.saturating_sub(start);
-    Some((at as f64 / body.len() as f64, at / 4))
-}
-
 fn level(text: &str) -> usize {
     text.chars().take_while(|c| *c == '#').count()
 }
@@ -252,15 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn buried_rule() {
-        let filler: String = (0..40).map(|i| format!("- example line {i} with some words\n")).collect();
-        let base = format!("{FM}## Ground rules\n\n- Never order.\n\n## Example\n\n{filler}");
-        let head = format!("{FM}## Example\n\n{filler}\n## Ground rules\n\n- Never order.\n");
-        let (_b, _h, bm, hm) = two_trees(&[("skills/lr/SKILL.md", &base)], &[("skills/lr/SKILL.md", &head)]);
-        let d = run_base(&RuleBuried, &bm, &hm, "");
-        assert_eq!(d.len(), 1, "{d:?}");
-        assert!(d[0].message.starts_with("`Ground rules` moved from "), "{}", d[0].message);
-        assert!(run_base(&RuleBuried, &bm, &hm, "min_shift: 0.99").is_empty());
+    fn lis_indices() {
         assert_eq!(lis(&[3, 1, 2, 4]), [1, 2, 3]);
     }
 }

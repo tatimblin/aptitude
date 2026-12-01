@@ -1,7 +1,7 @@
 //! Script rules: a YAML rule definition with `command:`. The command runs via `sh -c` in the
 //! repo root, reads `{"model": <SteeringModel>, "config": {"params": ..., "severity": ...}}`
 //! as JSON on stdin, and writes one diagnostic per line on stdout as JSON:
-//! `{path, line, message, severity?, item_id?, evidence?, fixes?}`.
+//! `{path, line, message, severity?, item_id?, evidence?}` (other keys are ignored).
 //!
 //! Failures (spawn error, non-zero exit, timeout, malformed output line) never abort the
 //! lint: each becomes one error diagnostic under the script rule's name.
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
+use super::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 
 /// Default timeout when neither the definition nor params set `timeout_secs`.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -41,8 +41,6 @@ struct ScriptDiag {
     item_id: Option<String>,
     #[serde(default)]
     evidence: Vec<String>,
-    #[serde(default)]
-    fixes: Vec<Edit>,
 }
 
 impl ScriptRule {
@@ -76,7 +74,6 @@ impl ScriptRule {
             item_id: None,
             message,
             evidence: Vec::new(),
-            fixes: Vec::new(),
         }
     }
 
@@ -211,7 +208,6 @@ impl Rule for ScriptRule {
                     item_id: sd.item_id,
                     message: sd.message,
                     evidence: sd.evidence,
-                    fixes: sd.fixes,
                 }),
                 Err(e) => out.push(self.failure(format!(
                     "`{}` wrote a malformed line {}: {e}",
@@ -262,7 +258,6 @@ echo '{"path":"a.md","line":1,"message":"m","severity":"error","item_id":"i","ev
         assert_eq!(ds[0].origin, "script:sh ./rule.sh");
         assert_eq!(ds[0].rule, "my-script");
         assert_eq!(ds[1].severity, Severity::Error);
-        assert_eq!(ds[1].fixes, vec![Edit::Remove { item: "i".into() }]);
         assert_eq!(ds[1].evidence, vec!["e"]);
     }
 

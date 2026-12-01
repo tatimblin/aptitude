@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::Deserialize;
 
 use super::{load_groups, params, word_count, FACTS};
-use crate::lint::diagnostic::{Ctx, Diagnostic, Edit, Layer, Rule, Severity};
+use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 
 const NAME: &str = "duplicate";
 
@@ -46,7 +46,7 @@ impl Rule for Duplicate {
         Layer::Threshold
     }
     fn default_severity(&self) -> Severity {
-        Severity::Warning
+        Severity::Info
     }
     fn presets(&self) -> &'static [&'static str] {
         FACTS
@@ -94,7 +94,6 @@ impl Rule for Duplicate {
                         ),
                     );
                     d.item_id = Some(b.id.clone());
-                    d.fixes.push(Edit::Remove { item: b.id.clone() });
                     out.push(d);
                 }
             }
@@ -170,12 +169,7 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].line, 30);
         assert_eq!(d[0].message, "same as CLAUDE.md:4 (similarity 1.00)");
-        assert_eq!(
-            d[0].fixes,
-            vec![Edit::Remove {
-                item: d[0].item_id.clone().unwrap()
-            }]
-        );
+        assert_eq!(d[0].severity, Severity::Info);
     }
 
     #[test]

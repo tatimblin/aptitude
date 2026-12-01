@@ -199,7 +199,6 @@ pub fn to_diagnostics(report: &TriggerReport) -> Vec<Diagnostic> {
                 item_id: None,
                 message,
                 evidence,
-                fixes: Vec::new(),
             }
         };
         if let Some(r) = s.should.rate() {

@@ -942,7 +942,6 @@ mod tests {
             item_id: None,
             message: "m".into(),
             evidence: vec![],
-            fixes: vec![],
         };
         let mut lint = crate::lint::LintResult::default();
         lint.diagnostics.push(diag(crate::lint::diagnostic::Severity::Warning));
@@ -1143,15 +1142,15 @@ mod tests {
         assert!(text.contains("changed since main (") && text.contains("): db/CLAUDE.md"), "{text}");
         assert!(text.contains("run   tests/db/test.aptitude.yaml  (changed: db/CLAUDE.md)"), "{text}");
 
-        // The diff rules compare with the base: an item that lost its "never" is reported.
-        write(&r.join("CLAUDE.md"), "# Root\n\n- Use pnpm, never npm, for every install.\n");
-        sh(&r, &["commit", "-qam", "strict"]);
+        // The diff rules compare with the base: reordered steps are reported.
+        write(&r.join("CLAUDE.md"), "# Root\n\n1. Fetch the calendar data first.\n2. Write the plan file now.\n3. Commit the plan file.\n");
+        sh(&r, &["commit", "-qam", "ordered"]);
         sh(&r, &["checkout", "-q", "-b", "soft"]);
-        write(&r.join("CLAUDE.md"), "# Root\n\n- Use pnpm, avoid npm where possible, for every install.\n");
+        write(&r.join("CLAUDE.md"), "# Root\n\n1. Write the plan file now.\n2. Fetch the calendar data first.\n3. Commit the plan file.\n");
         let args = CheckArgs { changed: Some("feature".into()), no_run: true, json: false, ..Default::default() };
         let rep = check_at(&r, &args, &Never, &|_| {}).unwrap();
         let rules: Vec<&str> = rep.diagnostics.iter().map(|d| d.rule.as_str()).collect();
-        assert!(rules.contains(&"modality-weakened"), "{rules:?}");
+        assert!(rules.contains(&"steps-reordered"), "{rules:?}");
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
 
         // Without --changed: every covered test.

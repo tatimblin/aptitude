@@ -1,4 +1,4 @@
-//! Types of the steering model (`aptitude model --json`). This is a versioned, public format:
+//! Types of the steering model. This is a versioned, public format:
 //! field names and enum spellings (snake_case) are part of the contract.
 
 use std::path::{Path, PathBuf};

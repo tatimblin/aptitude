@@ -99,7 +99,6 @@ pub fn apply(model: &SteeringModel, diags: Vec<Diagnostic>, report_missing_reaso
                     item_id: None,
                     message: format!("`{directive} {}` has no reason; add `: <why>`", c.rules.join(", ")),
                     evidence: Vec::new(),
-                    fixes: Vec::new(),
                 });
             }
         }
@@ -164,7 +163,6 @@ mod tests {
             item_id: item.map(Into::into),
             message: "m".into(),
             evidence: vec![],
-            fixes: vec![],
         }
     }
 

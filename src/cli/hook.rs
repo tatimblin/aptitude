@@ -1,14 +1,14 @@
-//! `aptitude hook`: install a Claude Code PostToolUse hook that lints steering on write.
+//! `aptitude lint --install-hook` / `--uninstall-hook`: a Claude Code PostToolUse hook that
+//! lints steering on write.
 //!
-//! `install` adds, under `hooks.PostToolUse` of `.claude/settings.json` (repo root) or
+//! Install adds, under `hooks.PostToolUse` of `.claude/settings.json` (repo root) or
 //! `~/.claude/settings.json` (`--user`), the entry
 //! `{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "aptitude lint --hook"}]}`.
 //! The command is the bare, portable `aptitude lint --hook` when an `aptitude` is on `$PATH`;
-//! otherwise (or with `--absolute`) it is this binary's absolute path, which only works on
-//! this machine. Our entry is recognized by a command whose executable is named `aptitude`
-//! (bare or a path) followed by ` lint --hook` (another tool's `x lint --hook` is left
-//! alone); re-installing updates its command instead of adding another. Everything else in
-//! the file is preserved, including key order. `uninstall`
+//! otherwise it is this binary's absolute path, which only works on this machine. Our entry
+//! is recognized by a command whose executable is named `aptitude` (bare or a path) followed
+//! by ` lint --hook` (another tool's `x lint --hook` is left alone); re-installing updates its command instead of adding another. Everything else in
+//! the file is preserved, including key order. Uninstall (same `--user` choice of file)
 //! removes only our hook, plus any containers it leaves empty. A file that isn't valid JSON
 //! (or doesn't have the expected shape) is an error and is never written.
 
@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
 
-/// Arguments of `aptitude hook`.
+/// Arguments of the old `aptitude hook` command. A shim for `main.rs` until it drops the
+/// `Hook` variant; use `aptitude lint --install-hook` / `--uninstall-hook`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct HookArgs {
     /// Hook action
@@ -25,20 +26,29 @@ pub struct HookArgs {
     pub cmd: HookCmd,
 }
 
-/// `aptitude hook` subcommands.
+/// Subcommands of the old `aptitude hook` (shim).
 #[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum HookCmd {
-    /// Add a PostToolUse hook that runs `aptitude lint --hook` on steering writes
+    /// Same as `aptitude lint --install-hook [--user]`
     Install {
         /// Install into the user settings (~/.claude/settings.json) instead of the project's
         #[arg(long)]
         user: bool,
-        /// Write this binary's absolute path instead of the portable `aptitude lint --hook`
-        #[arg(long)]
-        absolute: bool,
     },
-    /// Remove the hook added by `install`
-    Uninstall,
+    /// Same as `aptitude lint --uninstall-hook [--user]`
+    Uninstall {
+        /// Remove from the user settings (~/.claude/settings.json) instead of the project's
+        #[arg(long)]
+        user: bool,
+    },
+}
+
+/// Run the old `aptitude hook` (shim); returns the exit code.
+pub fn run(args: &HookArgs) -> anyhow::Result<i32> {
+    match args.cmd {
+        HookCmd::Install { user } => run_install(user),
+        HookCmd::Uninstall { user } => run_uninstall(user),
+    }
 }
 
 /// Tools whose writes trigger the hook.
@@ -61,32 +71,34 @@ pub enum Change {
     NotFound,
 }
 
-/// Run `aptitude hook`; returns the exit code.
-pub fn run(args: &HookArgs) -> anyhow::Result<i32> {
-    let (user, absolute, install_it) = match args.cmd {
-        HookCmd::Install { user, absolute } => (user, absolute, true),
-        HookCmd::Uninstall => (false, false, false),
-    };
+/// `aptitude lint --install-hook [--user]`: add (or update) our hook in the project's
+/// `.claude/settings.json`, or the user's with `user`. Returns the exit code.
+pub fn run_install(user: bool) -> anyhow::Result<i32> {
     let path = settings_path(user)?;
     let shown = path.display();
-    if install_it {
-        let exe = std::env::current_exe().context("Failed to locate the aptitude executable")?;
-        let exe = exe.canonicalize().unwrap_or(exe);
-        let on_path = find_on_path("aptitude", std::env::var_os("PATH").as_deref());
-        let (command, note) = choose_command(&exe, on_path.as_deref(), absolute);
-        match install(&path, &command)? {
-            Change::Added => println!("{shown}: added PostToolUse hook ({MATCHER}): {command}"),
-            Change::Updated(old) => println!("{shown}: updated PostToolUse hook: {old} -> {command}"),
-            _ => println!("{shown}: PostToolUse hook already installed: {command}"),
-        }
-        if let Some(note) = note {
-            println!("note: {note}");
-        }
-    } else {
-        match uninstall(&path)? {
-            Change::Removed(n) => println!("{shown}: removed {n} aptitude PostToolUse hook(s)"),
-            _ => println!("{shown}: no aptitude hook installed"),
-        }
+    let exe = std::env::current_exe().context("Failed to locate the aptitude executable")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let on_path = find_on_path("aptitude", std::env::var_os("PATH").as_deref());
+    let (command, note) = choose_command(&exe, on_path.as_deref());
+    match install(&path, &command)? {
+        Change::Added => println!("{shown}: added PostToolUse hook ({MATCHER}): {command}"),
+        Change::Updated(old) => println!("{shown}: updated PostToolUse hook: {old} -> {command}"),
+        _ => println!("{shown}: PostToolUse hook already installed: {command}"),
+    }
+    if let Some(note) = note {
+        println!("note: {note}");
+    }
+    Ok(0)
+}
+
+/// `aptitude lint --uninstall-hook [--user]`: remove our hook from the same file
+/// [`run_install`] writes. Returns the exit code.
+pub fn run_uninstall(user: bool) -> anyhow::Result<i32> {
+    let path = settings_path(user)?;
+    let shown = path.display();
+    match uninstall(&path)? {
+        Change::Removed(n) => println!("{shown}: removed {n} aptitude PostToolUse hook(s)"),
+        _ => println!("{shown}: no aptitude hook installed"),
     }
     Ok(0)
 }
@@ -94,11 +106,11 @@ pub fn run(args: &HookArgs) -> anyhow::Result<i32> {
 /// The portable hook command, resolved through `$PATH`.
 pub const BARE_COMMAND: &str = "aptitude lint --hook";
 
-/// Pick the hook command. With an `aptitude` on `$PATH` (`on_path`) and no `--absolute`, the
-/// bare [`BARE_COMMAND`], which works for everyone sharing the settings file. Otherwise the
+/// Pick the hook command. With an `aptitude` on `$PATH` (`on_path`), the bare
+/// [`BARE_COMMAND`], which works for everyone sharing the settings file. Otherwise the
 /// absolute path of `exe` and a note that it is machine-specific.
-pub fn choose_command(exe: &Path, on_path: Option<&Path>, absolute: bool) -> (String, Option<String>) {
-    if let (Some(found), false) = (on_path, absolute) {
+pub fn choose_command(exe: &Path, on_path: Option<&Path>) -> (String, Option<String>) {
+    if let Some(found) = on_path {
         let same = found.canonicalize().is_ok_and(|f| f == exe);
         let note = (!same).then(|| {
             format!(
@@ -109,14 +121,14 @@ pub fn choose_command(exe: &Path, on_path: Option<&Path>, absolute: bool) -> (St
         });
         return (BARE_COMMAND.to_string(), note);
     }
-    let why = if absolute { "--absolute given" } else { "no `aptitude` on PATH" };
     (
         hook_command(exe),
-        Some(format!(
-            "{why}: the hook uses this binary's absolute path, which is machine-specific; \
-             others sharing this settings file need `aptitude` on their PATH and to re-run \
-             `aptitude hook install`"
-        )),
+        Some(
+            "no `aptitude` on PATH: the hook uses this binary's absolute path, which is \
+             machine-specific; others sharing this settings file need `aptitude` on their PATH \
+             and to re-run `aptitude lint --install-hook`"
+                .to_string(),
+        ),
     )
 }
 
@@ -360,19 +372,16 @@ mod tests {
         assert_eq!(find_on_path("aptitude", None), None);
 
         // Same binary on PATH: bare command, no note.
-        assert_eq!(choose_command(&on_path, Some(&on_path), false), (BARE_COMMAND.into(), None));
+        assert_eq!(choose_command(&on_path, Some(&on_path)), (BARE_COMMAND.into(), None));
         // A different aptitude on PATH: still bare, with a note naming it.
         let other = Path::new("/opt/bin/aptitude");
-        let (cmd, note) = choose_command(other, Some(&on_path), false);
+        let (cmd, note) = choose_command(other, Some(&on_path));
         assert_eq!(cmd, BARE_COMMAND);
         assert!(note.unwrap().contains(&on_path.display().to_string()));
-        // None on PATH, or --absolute: the absolute path, flagged as machine-specific.
-        let (cmd, note) = choose_command(other, None, false);
+        // None on PATH: the absolute path, flagged as machine-specific.
+        let (cmd, note) = choose_command(other, None);
         assert_eq!(cmd, CMD);
         assert!(note.unwrap().contains("machine-specific"));
-        let (cmd, note) = choose_command(&on_path, Some(&on_path), true);
-        assert_eq!(cmd, hook_command(&on_path));
-        assert!(note.unwrap().contains("--absolute"));
 
         // Both forms are ours: switching between them updates in place.
         assert!(is_ours(BARE_COMMAND) && is_ours(CMD));

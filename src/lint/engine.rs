@@ -211,7 +211,6 @@ pub fn config_diag(path: &Path, message: impl Into<String>) -> Diagnostic {
         item_id: None,
         message: message.into(),
         evidence: Vec::new(),
-        fixes: Vec::new(),
     }
 }
 
@@ -259,39 +258,13 @@ pub fn resolve(
         .into_values()
         .filter_map(|e| {
             e.severity.map(|severity| {
-                let params = if e.rule.name() == "budget" {
-                    with_budget_block(e.params, &cfg.budget)
-                } else {
-                    e.params
-                };
+                let params = e.params;
                 let script = scripts.contains(e.rule.name());
                 ResolvedRule { rule: e.rule, config: RuleConfig { severity, params, origin: e.origin }, script }
             })
         })
         .collect();
     (resolved, r.diags)
-}
-
-/// Mirror the top-level `budget:` block into the `budget` rule's params. Keys set under
-/// `rules: budget:` win over the block.
-fn with_budget_block(params: Value, budget: &crate::lint::config::BudgetConfig) -> Value {
-    let mut map = match params {
-        Value::Mapping(m) => m,
-        _ => serde_yaml::Mapping::new(),
-    };
-    let block = [
-        ("always_loaded", budget.always_loaded),
-        ("per_file", budget.per_file),
-        ("skill_body", budget.skill_body),
-        ("skill_listing", budget.skill_listing),
-    ];
-    for (key, limit) in block {
-        let k = Value::String(key.to_string());
-        if let (Some(n), false) = (limit, map.contains_key(&k)) {
-            map.insert(k, Value::Number(n.into()));
-        }
-    }
-    if map.is_empty() { Value::Null } else { Value::Mapping(map) }
 }
 
 /// The `params` of a `rules:` map value (the map minus `severity`); `Null` if none.
@@ -533,7 +506,7 @@ impl Resolver {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::lint::presets::{FACTS, SUGGESTED};
+    use crate::lint::presets::FACTS;
 
     /// A fake rule: one diagnostic per item (message = rendered params), or a panic.
     pub(crate) struct Fake {
@@ -581,7 +554,7 @@ pub(crate) mod tests {
         vec![
             Arc::new(Fake::new("stale", &[FACTS])),
             Arc::new(Fake::new("budget", &[FACTS])),
-            Arc::new(Fake::new("filler", &[SUGGESTED])),
+            Arc::new(Fake::new("filler", &[])),
             Arc::new(Fake::new("loner", &[])),
             Arc::new(Fake { name: "crashy", presets: &[], panics: true }),
         ]
@@ -650,7 +623,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let c = cfg(
-            "extends: [aptitude:facts, aptitude:suggested, ./team.yaml]\nrules:\n  budget: off\n  stale: { limit: 3 }\n  loner: info\n",
+            "extends: [aptitude:facts, ./team.yaml]\nrules:\n  budget: off\n  stale: { limit: 3 }\n  loner: info\n",
         );
         let (rs, d) = resolve(&c, Some(&cfg_path), dir.path(), builtins());
         assert!(d.is_empty(), "{d:?}");
@@ -700,7 +673,7 @@ pub(crate) mod tests {
             let (_, d) = resolve(&cfg(yaml), Some(&cfg_path), dir.path(), builtins());
             d.into_iter().filter(|d| d.message == FACTS_OFF_NOTICE).collect::<Vec<_>>()
         };
-        let d = notices("extends: [aptitude:suggested, ./team.yaml]");
+        let d = notices("extends: [./team.yaml]");
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].rule.as_str(), d[0].severity, d[0].line), (CONFIG_RULE, Severity::Info, 0));
         assert!(d[0].path.ends_with(".aptitude.yaml"), "{:?}", d[0].path);

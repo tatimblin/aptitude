@@ -4,31 +4,15 @@ use std::path::{Path, PathBuf};
 
 use crate::lint::{engine, output, LintConfig, LintResult};
 
-/// Output format of `aptitude lint`.
-#[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Format {
-    /// Human-readable, grouped by file
-    #[default]
-    Text,
-    /// JSON array of diagnostics
-    Json,
-    /// SARIF 2.1.0
-    Sarif,
-}
-
 /// Arguments of `aptitude lint`.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct LintArgs {
     /// Steering files or directories to lint (default: the whole repo)
     pub paths: Vec<PathBuf>,
 
-    /// Shorthand for `--format json`
+    /// Print the result as JSON
     #[arg(long)]
     pub json: bool,
-
-    /// Output format
-    #[arg(long, value_enum, default_value = "text")]
-    pub format: Format,
 
     /// Exit non-zero when there are more than this many warnings
     #[arg(long)]
@@ -43,14 +27,36 @@ pub struct LintArgs {
     pub hook: bool,
 
     /// Compare with the steering at this commit: enables the diff rules (section-removed,
-    /// moved-to-reference, steps-reordered, modality-weakened, literal-vanished, ...). The base
-    /// is extracted to a temp directory; the working tree is not touched
+    /// moved-to-reference, steps-reordered). The base is extracted to a temp directory; the
+    /// working tree is not touched
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
+
+    /// Add a Claude Code PostToolUse hook that runs `aptitude lint --hook` on steering writes,
+    /// to the project's .claude/settings.json (or the user's with --user)
+    #[arg(long, conflicts_with = "uninstall_hook")]
+    pub install_hook: bool,
+
+    /// Remove the hook added by --install-hook (from the user's settings with --user)
+    #[arg(long)]
+    pub uninstall_hook: bool,
+
+    /// With --install-hook / --uninstall-hook: use ~/.claude/settings.json
+    #[arg(long)]
+    pub user: bool,
 }
 
 /// Run `aptitude lint`; returns the exit code.
 pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
+    if args.install_hook {
+        return super::hook::run_install(args.user);
+    }
+    if args.uninstall_hook {
+        return super::hook::run_uninstall(args.user);
+    }
+    if args.user {
+        anyhow::bail!("--user goes with --install-hook or --uninstall-hook");
+    }
     if args.hook {
         return Ok(super::lint_hook::run());
     }
@@ -60,7 +66,7 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
     let (cfg, cfg_path) = LintConfig::discover(&root)?;
     let scfg = super::steering_config(&root, &cfg.steering);
     let model = crate::steering::build(&root, &scfg)?;
-    let coverage = compute_coverage(&root, &model);
+    let coverage = compute_coverage(&root, &model, coverage_on(&cfg, cfg_path.as_deref(), &root, &args.rule));
     let base = match &args.base {
         Some(rev) => Some(crate::lint::diff::build_base(&root, rev, &scfg)?),
         None => None,
@@ -70,7 +76,7 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
     result.retain_paths(&relative_paths(&args.paths, &cwd, &root));
     add_open_rates(&root, &model, &mut result.diagnostics);
 
-    print!("{}", render(&result, effective_format(args))?);
+    print!("{}", render(&result, args.json)?);
     Ok(output::exit_code(&result, args.max_warnings))
 }
 
@@ -110,22 +116,9 @@ pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags
     }
 }
 
-/// `--json` wins over `--format`.
-pub fn effective_format(args: &LintArgs) -> Format {
-    if args.json {
-        Format::Json
-    } else {
-        args.format
-    }
-}
-
-/// Render `result` in `format`.
-pub fn render(result: &LintResult, format: Format) -> anyhow::Result<String> {
-    Ok(match format {
-        Format::Text => output::render_text(result),
-        Format::Json => output::render_json(result)? + "\n",
-        Format::Sarif => output::render_sarif(result)? + "\n",
-    })
+/// Render `result` as text, or JSON with `json`.
+pub fn render(result: &LintResult, json: bool) -> anyhow::Result<String> {
+    Ok(if json { output::render_json(result)? + "\n" } else { output::render_text(result) })
 }
 
 /// The directory to lint: the first directory in `paths` if any, else the nearest
@@ -178,19 +171,37 @@ fn relative_paths(paths: &[PathBuf], cwd: &Path, root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Is the `coverage` rule enabled (by config, and by `--rule` when given)?
+fn coverage_on(cfg: &LintConfig, cfg_path: Option<&Path>, root: &Path, only: &[String]) -> bool {
+    const NAME: &str = "coverage";
+    if !only.is_empty() {
+        return only.iter().any(|r| r == NAME);
+    }
+    let builtins = crate::lint::rules::builtin().into_iter().map(std::sync::Arc::from).collect();
+    let (resolved, _) = engine::resolve(cfg, cfg_path, root, builtins);
+    resolved.iter().any(|r| r.rule.name() == NAME)
+}
+
 /// Map the repo's aptitude tests onto steering sources (file-level coverage). Any problem
-/// discovering or loading tests turns coverage off rather than failing the lint.
-fn compute_coverage(root: &std::path::Path, model: &crate::steering::SteeringModel) -> Option<crate::steering::Coverage> {
+/// discovering or loading tests turns coverage off rather than failing the lint. Tests that
+/// fail to load are reported on stderr only when `report` (the `coverage` rule is on).
+fn compute_coverage(
+    root: &std::path::Path,
+    model: &crate::steering::SteeringModel,
+    report: bool,
+) -> Option<crate::steering::Coverage> {
     let config = crate::config::Config::discover(root).map(|(c, _)| c).unwrap_or_default();
     match crate::experiment::coverage::build(root, &config, model) {
         Ok((coverage, warnings)) => {
-            for w in warnings {
+            for w in warnings.iter().filter(|_| report) {
                 eprintln!("aptitude lint: coverage: {w}");
             }
             Some(coverage)
         }
         Err(e) => {
-            eprintln!("aptitude lint: coverage unavailable: {e}");
+            if report {
+                eprintln!("aptitude lint: coverage unavailable: {e}");
+            }
             None
         }
     }
@@ -225,16 +236,36 @@ mod tests {
     }
 
     #[test]
-    fn json_flag_wins() {
-        let args = LintArgs { json: true, format: Format::Sarif, ..Default::default() };
-        assert_eq!(effective_format(&args), Format::Json);
-    }
-
-    #[test]
     fn render_formats() {
         let r = LintResult::default();
-        assert!(render(&r, Format::Text).unwrap().contains("0 errors"));
-        assert!(render(&r, Format::Json).unwrap().contains("rules_run"));
-        assert!(render(&r, Format::Sarif).unwrap().contains("2.1.0"));
+        assert!(render(&r, false).unwrap().contains("0 errors"));
+        assert!(render(&r, true).unwrap().contains("rules_run"));
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn coverage_skips_fixtures_and_stays_quiet_when_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("tests/a/fixture")).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "- root rule\n").unwrap();
+        std::fs::write(root.join("tests/a/fixture/CLAUDE.md"), "- fixture rule\n").unwrap();
+        std::fs::write(
+            root.join("tests/a/t.aptitude.yaml"),
+            "name: a\nprompt: p\nfixture: ./fixture\ncontext: [CLAUDE.md]\nassertions:\n  - tool: Read\n",
+        )
+        .unwrap();
+        let cfg = LintConfig::default();
+        let scfg = crate::cli::steering_config(&root, &cfg.steering);
+        let model = crate::steering::build(&root, &scfg).unwrap();
+        assert!(model.source(Path::new("CLAUDE.md")).is_some());
+        assert!(model.source(Path::new("tests/a/fixture/CLAUDE.md")).is_none(), "a fixture is test data");
+
+        assert!(coverage_on(&cfg, None, &root, &[]));
+        assert!(coverage_on(&cfg, None, &root, &["coverage".into()]));
+        assert!(!coverage_on(&cfg, None, &root, &["stale-ref".into()]));
+        let off: LintConfig = serde_yaml::from_str("rules: { coverage: off }").unwrap();
+        assert!(!coverage_on(&off, None, &root, &[]));
     }
 }

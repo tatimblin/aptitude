@@ -1,7 +1,7 @@
 //! Diff-aware lint: the steering model at a base commit, and the matching of its items to the
 //! current ones.
 //!
-//! `aptitude lint --base <ref>` and `aptitude check --changed[=<ref>]` build the model twice:
+//! `aptitude lint --base <ref>` builds the model twice:
 //! once from the working tree, once from `<ref>` extracted with `git archive` into a temp
 //! directory (the working tree is never touched). Diff rules read the pair through
 //! [`crate::lint::Ctx::base`] and [`match_items`].

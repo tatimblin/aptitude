@@ -1,13 +1,15 @@
 //! `aptitude lint --hook`: the body of the Claude Code `PostToolUse` hook installed by
-//! `aptitude hook install`.
+//! `aptitude lint --install-hook`.
 //!
 //! Reads the hook payload on stdin (`tool_name`, `tool_input.file_path` (absolute), `cwd`,
 //! ...; see `tests/fixtures/claude-2.1.332/FACTS.md` section 3). When the written file is a
 //! steering source, lints the repo and reports only the warning/error findings in that file
 //! that the edit introduced, on stderr with exit code 2 (Claude Code feeds that stderr back to
-//! the model as a `hook_blocking_error`). Everything else exits 0 silently, including any
-//! internal error: a lint hook must never break the agent's work. Set `APTITUDE_HOOK_DEBUG=1`
-//! to see internal errors on stderr.
+//! the model as a `hook_blocking_error`). Everything else exits 0, including any internal
+//! error: a lint hook must never break the agent's work. Internal errors are silent unless
+//! `APTITUDE_HOOK_DEBUG=1`; the one exception is an `.aptitude.yaml` that fails to parse,
+//! which prints one line to stderr (still exit 0) when a possible steering file is edited, so
+//! a broken config does not silently turn the hook off.
 //!
 //! Script rules (`command:`) never run here: the hook must be fast and free of side effects,
 //! and it lints twice per edit, once inside the mirror below whose entries link into the real
@@ -108,32 +110,43 @@ pub fn run() -> i32 {
 /// [`run`] on a given payload and model builder: prints the report (if any) to stderr and
 /// returns the exit code. Errors and panics give 0, reported only when `debug`.
 pub fn run_with(payload: &str, build: BuildFn, debug: bool) -> i32 {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evaluate(payload, build)));
-    match outcome {
-        Ok(Ok(Some(report))) => {
-            eprint!("{report}");
-            2
-        }
-        Ok(Ok(None)) => 0,
-        Ok(Err(e)) => {
-            if debug {
-                eprintln!("aptitude lint --hook: internal error: {e:#}");
-            }
-            0
-        }
-        Err(_) => {
-            if debug {
-                eprintln!("aptitude lint --hook: internal panic");
-            }
-            0
-        }
+    let (code, stderr) = outcome(payload, build, debug);
+    if let Some(text) = stderr {
+        eprint!("{text}");
+    }
+    code
+}
+
+/// [`run_with`] without the printing: the exit code and what to write to stderr.
+pub fn outcome(payload: &str, build: BuildFn, debug: bool) -> (i32, Option<String>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evaluate(payload, build)));
+    match result {
+        Ok(Ok(Some(report))) => (2, Some(report)),
+        Ok(Ok(None)) => (0, None),
+        Ok(Err(e)) => match e.downcast_ref::<BrokenConfig>() {
+            Some(b) => (0, Some(format!("aptitude lint --hook: {}\n", b.0))),
+            None => (0, debug.then(|| format!("aptitude lint --hook: internal error: {e:#}\n"))),
+        },
+        Err(_) => (0, debug.then(|| "aptitude lint --hook: internal panic\n".to_string())),
     }
 }
 
+/// An `.aptitude.yaml` that fails to load: the one internal error the hook always reports,
+/// as a single line.
+#[derive(Debug)]
+pub struct BrokenConfig(pub String);
+
+impl std::fmt::Display for BrokenConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BrokenConfig {}
+
 /// Evaluate one hook payload: `Some(stderr report)` if the edit introduced warning/error
-/// findings (followed by the configured `hook.note`, if any), or, with
-/// `hook.note_always`, the note alone when a steering file was edited without findings.
-/// `None` if there is nothing to say.
+/// findings, `None` if there is nothing to say. A config that fails to load is a
+/// [`BrokenConfig`] error when the edited file could be steering.
 pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>> {
     let input = HookInput::parse(payload)?;
     let original = input.original_file().map(|s| s.as_bytes().to_vec());
@@ -154,7 +167,14 @@ pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>>
     let Ok(rel) = file.strip_prefix(&root).map(Path::to_path_buf) else {
         return Ok(None);
     };
-    let (cfg, cfg_path) = LintConfig::discover(&root)?;
+    let (cfg, cfg_path) = match LintConfig::discover(&root) {
+        Ok(found) => found,
+        Err(_) if !maybe_steering(&root, &rel, &[]) => return Ok(None),
+        Err(e) => {
+            let line = format!("{e:#}").lines().map(str::trim).collect::<Vec<_>>().join(" ");
+            return Err(BrokenConfig(format!("{line}; the hook is off until it parses")).into());
+        }
+    };
     if !maybe_steering(&root, &rel, &cfg.steering.include) {
         return Ok(None);
     }
@@ -162,13 +182,7 @@ pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>>
     else {
         return Ok(None);
     };
-    let note = cfg.hook.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    Ok(match (diags.is_empty(), note) {
-        (false, Some(n)) => Some(format!("{}{n}\n", render(&rel, &diags))),
-        (false, None) => Some(render(&rel, &diags)),
-        (true, Some(n)) if cfg.hook.note_always => Some(format!("{n}\n")),
-        (true, _) => None,
-    })
+    Ok((!diags.is_empty()).then(|| render(&rel, &diags)))
 }
 
 /// Cheap pre-check (no model build): could `rel` (repo-relative) be a steering source?
@@ -593,31 +607,20 @@ mod tests {
     }
 
     #[test]
-    fn hook_note_is_appended_and_optionally_always_shown() {
+    fn broken_config_prints_one_line_and_exits_0() {
         let (_d, root) = repo();
-        let p = payload(&root.join("CLAUDE.md"), &root);
-
-        // Clean edit, no config: silent.
-        write(&root, "CLAUDE.md", "- fine\n");
-        assert_eq!(evaluate(&p, &mini_build).unwrap(), None);
-
-        // A note is appended to findings, verbatim.
-        write(&root, ".aptitude.yaml", "rules:\n  stale-ref: warning\nhook: { note: \"Check this edit doesn't contradict other rules in the file\" }\n");
         write(&root, "CLAUDE.md", "- `scripts/old.sh`\n");
-        let out = evaluate(&p, &mini_build).unwrap().unwrap();
-        assert!(out.contains("stale-ref") || out.contains("aptitude lint: CLAUDE.md"), "{out}");
-        assert!(out.ends_with("Check this edit doesn't contradict other rules in the file\n"), "{out}");
-
-        // Without note_always a clean edit stays silent.
-        write(&root, "CLAUDE.md", "- fine\n");
-        assert_eq!(evaluate(&p, &mini_build).unwrap(), None);
-
-        // With note_always: the note alone, exit 2.
-        write(&root, ".aptitude.yaml", "rules:\n  stale-ref: warning\nhook: { note: \"Re-read the file\", note_always: true }\n");
-        assert_eq!(evaluate(&p, &mini_build).unwrap().as_deref(), Some("Re-read the file\n"));
-        assert_eq!(run_with(&p, &mini_build, false), 2);
-        // ...but never for a file that is not steering.
-        assert_eq!(evaluate(&payload(&root.join("src/keep.rs"), &root), &mini_build).unwrap(), None);
+        write(&root, ".aptitude.yaml", "rules: [unclosed\n");
+        let (code, err) = outcome(&payload(&root.join("CLAUDE.md"), &root), &mini_build, false);
+        assert_eq!(code, 0);
+        let err = err.unwrap();
+        assert!(err.starts_with("aptitude lint --hook: ") && err.contains(".aptitude.yaml"), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        // Not for a file that cannot be steering.
+        assert_eq!(outcome(&payload(&root.join("src/keep.rs"), &root), &mini_build, false), (0, None));
+        // The removed `hook:` keys are ignored, not an error.
+        write(&root, ".aptitude.yaml", "hook: { note: x }\n");
+        assert_eq!(outcome(&payload(&root.join("CLAUDE.md"), &root), &mini_build, false).0, 2);
     }
 
     fn payload_with_original(file: &Path, cwd: &Path, original: &str) -> String {
@@ -722,7 +725,6 @@ mod tests {
             item_id: None,
             message: "m".into(),
             evidence: vec![],
-            fixes: vec![],
         };
         let r = render(Path::new("CLAUDE.md"), &[d]);
         assert_eq!(r.lines().nth(1), Some("  7 error stale-ref: m"));

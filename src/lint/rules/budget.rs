@@ -10,11 +10,11 @@ const NAME: &str = "budget";
 
 /// Reports only what goes over a limit the user configured, at `info` by default (raise it
 /// with `rules: budget: warning`). With no limits set it reports nothing: cost is already
-/// shown by `aptitude model`, and how much steering is too much is the user's call. Limits
-/// mirror `.aptitude.yaml`'s `budget:` block.
+/// shown by `aptitude profile`, and how much steering is too much is the user's call. Limits
+/// are the rule's params: `rules: budget: { always_loaded: 2000 }`.
 pub struct Budget;
 
-/// Parameters of [`Budget`] (the engine mirrors `LintConfig.budget` here). `None` = no limit.
+/// Parameters of [`Budget`] (`rules: budget:` in `.aptitude.yaml`). `None` = no limit.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct BudgetParams {
@@ -73,7 +73,7 @@ impl Rule for Budget {
             _ => 0,
         };
 
-        // With no limits set there is nothing to report: cost is a fact `aptitude model`
+        // With no limits set there is nothing to report: cost is a fact `aptitude profile`
         // already shows, and how much is too much is the user's call, not ours.
         let mut out = Vec::new();
         let over = |path: &std::path::Path, what: String, limit: u32| {

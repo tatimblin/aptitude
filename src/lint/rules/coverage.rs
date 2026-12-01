@@ -9,7 +9,7 @@ const NAME: &str = "coverage";
 /// One finding per CLAUDE.md, `.claude/rules` file or `SKILL.md` that no test covers.
 /// Reports nothing when coverage was not computed (`ctx.coverage` is `None`) or when no test
 /// in the repo covers any steering (a repo without aptitude tests). Coverage is per
-/// file, so the finding points at `aptitude prune` to check individual items.
+/// file, so the finding points at `aptitude run --without` to check individual items.
 pub struct CoverageRule;
 
 impl Rule for CoverageRule {
@@ -53,7 +53,7 @@ impl Rule for CoverageRule {
                     1,
                     format!(
                         "no aptitude test covers this file (coverage is per file); check an item \
-                         with `aptitude prune {}:<line>`",
+                         with `aptitude run --without {}:<line>`",
                         s.path.display()
                     ),
                 )
@@ -95,7 +95,7 @@ mod tests {
         assert_eq!(d[0].line, 1);
         assert!(d[0]
             .message
-            .contains("aptitude prune .claude/rules/db.md:<line>"));
+            .contains("aptitude run --without .claude/rules/db.md:<line>"));
     }
 
     #[test]

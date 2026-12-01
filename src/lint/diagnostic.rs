@@ -1,4 +1,4 @@
-//! Diagnostics, typed fixes, and the [`Rule`] trait that every lint rule (built-in or not)
+//! Diagnostics, the typed [`Edit`], and the [`Rule`] trait that every lint rule (built-in or not)
 //! implements.
 
 use std::path::{Path, PathBuf};
@@ -52,14 +52,12 @@ pub struct Diagnostic {
     pub item_id: Option<String>,
     /// One-line human message.
     pub message: String,
-    /// Supporting detail lines (e.g. "same rule as CLAUDE.md:4", a `prune` command to run).
+    /// Supporting detail lines (e.g. "same rule as CLAUDE.md:4").
     pub evidence: Vec<String>,
-    /// Typed fixes that would resolve the finding, best first.
-    pub fixes: Vec<Edit>,
 }
 
-/// A typed edit on steering, addressed by item ID. Serialized with tag `"op"`, e.g.
-/// `{"op": "move", "item": "...", "to": "db/CLAUDE.md"}`.
+/// A typed edit on steering, addressed by item ID (used by `aptitude run --without`).
+/// Serialized with tag `"op"`: `{"op": "remove", "item": "..."}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
@@ -67,27 +65,6 @@ pub enum Edit {
     Remove {
         /// Item ID.
         item: String,
-    },
-    /// Move the item to another (repo-relative) steering file.
-    Move {
-        /// Item ID.
-        item: String,
-        /// Destination file, repo-relative.
-        to: PathBuf,
-    },
-    /// Replace the item's text.
-    Replace {
-        /// Item ID.
-        item: String,
-        /// New text for the whole item.
-        text: String,
-    },
-    /// Remove the item and add a permission rule (e.g. a `deny` entry) instead.
-    ToPermission {
-        /// Item ID.
-        item: String,
-        /// Permission pattern, e.g. `Bash(npm *)`.
-        pattern: String,
     },
 }
 
@@ -123,7 +100,7 @@ pub struct Ctx<'a> {
     pub root: &'a Path,
     /// Test coverage of steering sources, when computed.
     pub coverage: Option<&'a Coverage>,
-    /// The steering model at a base commit (`lint --base`, `check --changed`), for diff
+    /// The steering model at a base commit (`lint --base`), for diff
     /// rules; its `root` is the extracted base tree. `None` = no base: diff rules report
     /// nothing.
     pub base: Option<&'a SteeringModel>,
@@ -131,7 +108,7 @@ pub struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// A diagnostic with `severity` and `origin` taken from the rule config, `layer` as
-    /// given, and empty `item_id`, `evidence` and `fixes` for the caller to fill.
+    /// given, and empty `item_id` and `evidence` for the caller to fill.
     pub fn diag(
         &self,
         rule: &str,
@@ -150,7 +127,6 @@ impl Ctx<'_> {
             item_id: None,
             message: message.into(),
             evidence: Vec::new(),
-            fixes: Vec::new(),
         }
     }
 }
@@ -165,7 +141,7 @@ pub trait Rule: Send + Sync {
     fn default_severity(&self) -> Severity;
     /// Presets that enable this rule, e.g. `["aptitude:facts"]`.
     fn presets(&self) -> &'static [&'static str];
-    /// One-line description for help and SARIF.
+    /// One-line description for help.
     fn description(&self) -> &'static str;
     /// Run the rule over the model.
     fn check(&self, ctx: &Ctx) -> Vec<Diagnostic>;
@@ -200,8 +176,7 @@ mod tests {
 
     #[test]
     fn edit_serializes_with_op_tag() {
-        let v = serde_json::to_value(Edit::ToPermission { item: "x".into(), pattern: "p".into() })
-            .unwrap();
-        assert_eq!(v, serde_json::json!({"op": "to_permission", "item": "x", "pattern": "p"}));
+        let v = serde_json::to_value(Edit::Remove { item: "x".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"op": "remove", "item": "x"}));
     }
 }

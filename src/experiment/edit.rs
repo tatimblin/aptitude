@@ -15,18 +15,11 @@ use crate::yaml::{ContextEntry, TestOptions};
 /// - `Remove` deletes the item's lines (1-based, inclusive). If that leaves
 ///   two blank lines meeting (or a blank line at the start or end of the
 ///   file), one is dropped.
-/// - `Replace` swaps the item's lines for the edit's text.
-/// - `Move` / `ToPermission` touch more than one file and are an error here.
 ///
 /// Errors if the edit names a different item, the line range is outside the
 /// file, or the lines no longer match `item.text` (stale model).
 pub fn apply(text: &str, item: &Item, edit: &Edit) -> Result<String> {
-    let edit_item = match edit {
-        Edit::Remove { item } | Edit::Replace { item, .. } => item,
-        Edit::Move { .. } | Edit::ToPermission { .. } => {
-            bail!("not a text edit; apply via edit::plan")
-        }
-    };
+    let Edit::Remove { item: edit_item } = edit;
     if edit_item != &item.id {
         bail!("edit is for item `{edit_item}`, not `{}`", item.id);
     }
@@ -69,16 +62,6 @@ pub fn apply(text: &str, item: &Item, edit: &Edit) -> Result<String> {
             before.iter().for_each(|l| out.push_str(l));
             after.iter().for_each(|l| out.push_str(l));
         }
-        Edit::Replace { text: new, .. } => {
-            before.iter().for_each(|l| out.push_str(l));
-            out.push_str(new);
-            let replaced_ended_with_newline = lines[e - 1].ends_with('\n');
-            if replaced_ended_with_newline && !new.is_empty() && !new.ends_with('\n') {
-                out.push('\n');
-            }
-            after.iter().for_each(|l| out.push_str(l));
-        }
-        Edit::Move { .. } | Edit::ToPermission { .. } => unreachable!("rejected above"),
     }
     Ok(out)
 }
@@ -183,19 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_lines() {
-        let e = Edit::Replace { item: "CLAUDE.md#x/00000000".into(), text: "- B1\n- B2".into() };
-        assert_eq!(apply(DOC, &item((4, 4), "- b"), &e).unwrap(), "# T\n\n- a\n- B1\n- B2\n- c\n\npara\n");
-        let e = Edit::Replace { item: "CLAUDE.md#x/00000000".into(), text: "- B\n".into() };
-        assert_eq!(apply(DOC, &item((4, 4), "- b"), &e).unwrap(), "# T\n\n- a\n- B\n- c\n\npara\n");
-    }
-
-    #[test]
     fn apply_errors() {
-        let mv = Edit::Move { item: "CLAUDE.md#x/00000000".into(), to: "db/CLAUDE.md".into() };
-        assert!(apply(DOC, &item((4, 4), "- b"), &mv).unwrap_err().to_string().contains("edit::plan"));
-        let tp = Edit::ToPermission { item: "CLAUDE.md#x/00000000".into(), pattern: "Bash(npm *)".into() };
-        assert!(apply(DOC, &item((4, 4), "- b"), &tp).is_err());
         assert!(apply(DOC, &item((4, 4), "- b"), &Edit::Remove { item: "other".into() }).is_err());
         assert!(apply(DOC, &item((9, 9), "x"), &remove()).is_err());
         assert!(apply(DOC, &item((0, 1), "x"), &remove()).is_err());

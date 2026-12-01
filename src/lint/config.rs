@@ -13,33 +13,18 @@ use crate::steering::SteeringConfig;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LintConfig {
-    /// Presets and rule files to enable, in order: `aptitude:facts`, `aptitude:suggested`,
-    /// or a path (relative to the config file). Default `["aptitude:facts"]`.
+    /// Presets and rule files to enable, in order: `aptitude:facts` or a path (relative to
+    /// the config file). Default `["aptitude:facts"]`.
     pub extends: Vec<String>,
     /// Per-rule overrides: rule name → `off`, a severity string (`error`/`warning`/`info`),
     /// or a map with optional `severity` plus rule-specific params.
     pub rules: BTreeMap<String, serde_yaml::Value>,
-    /// Token budgets for the `budget` rule.
-    pub budget: BudgetConfig,
     /// Settings for `aptitude prune`.
     pub prune: PruneConfig,
     /// Which files count as steering.
     pub steering: SteeringConfig,
     /// Settings for `aptitude trigger`.
     pub trigger: TriggerConfig,
-    /// Settings for `aptitude lint --hook`.
-    pub hook: HookConfig,
-}
-
-/// Settings for `aptitude lint --hook`. aptitude adds no text of its own: the note is yours.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HookConfig {
-    /// Text appended to the hook's stderr whenever it reports findings, e.g. "Check this edit
-    /// doesn't contradict other rules in the file". Default: none.
-    pub note: Option<String>,
-    /// Also print `note` (alone, exit 2) when a steering file is edited with no findings.
-    pub note_always: bool,
 }
 
 impl Default for LintConfig {
@@ -47,27 +32,11 @@ impl Default for LintConfig {
         Self {
             extends: vec!["aptitude:facts".to_string()],
             rules: BTreeMap::new(),
-            budget: BudgetConfig::default(),
             prune: PruneConfig::default(),
             steering: SteeringConfig::default(),
             trigger: TriggerConfig::default(),
-            hook: HookConfig::default(),
         }
     }
-}
-
-/// Token budgets. `None` = no limit for that measure.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BudgetConfig {
-    /// Max total tokens of all always-loaded steering.
-    pub always_loaded: Option<u32>,
-    /// Max tokens of any single source.
-    pub per_file: Option<u32>,
-    /// Max tokens of a skill's SKILL.md body.
-    pub skill_body: Option<u32>,
-    /// Max tokens of a skill's listing entry (name + description).
-    pub skill_listing: Option<u32>,
 }
 
 /// Settings for `aptitude prune`.
@@ -156,14 +125,12 @@ recursive: true
 defaults:
   model: sonnet
 extends: [aptitude:facts, ./team-style.yaml]
-budget: { always_loaded: 2000 }
 prune: { runs: 5 }
 rules:
   filler: { severity: info, phrases: ["best practices"] }
   emphasis: off
 steering: { chars_per_token: 3.5 }
 trigger: { max_runs: 10 }
-hook: { note: "Check the rest of the file", note_always: true }
 "#;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".aptitude.yaml");
@@ -171,8 +138,6 @@ hook: { note: "Check the rest of the file", note_always: true }
 
         let c = LintConfig::load(&path).unwrap();
         assert_eq!(c.extends, vec!["aptitude:facts", "./team-style.yaml"]);
-        assert_eq!(c.budget.always_loaded, Some(2000));
-        assert_eq!(c.budget.per_file, None);
         assert_eq!(c.prune.runs, 5);
         assert_eq!(c.prune.counts_as_change, vec!["assertions"]);
         assert_eq!(c.rules.len(), 2);
@@ -180,9 +145,6 @@ hook: { note: "Check the rest of the file", note_always: true }
         assert_eq!(c.trigger, TriggerConfig { max_runs: 10, ..TriggerConfig::default() });
         assert_eq!(c.trigger.prompts, "tests/{skill}/triggers.yaml");
         assert_eq!(c.trigger.confirm_runs, 2);
-        assert_eq!(c.hook.note.as_deref(), Some("Check the rest of the file"));
-        assert!(c.hook.note_always);
-        assert_eq!(LintConfig::default().hook, HookConfig::default());
 
         // The runner's config still parses the same file.
         let (rc, _) = crate::config::Config::load(&path).unwrap();

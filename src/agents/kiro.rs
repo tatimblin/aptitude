@@ -264,6 +264,7 @@ pub(crate) fn build_kiro_command(config: &ExecutionConfig) -> Result<Command> {
         cmd.arg("--model").arg(model);
     }
     cmd.args(config.all_extra_args());
+    cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
     Ok(cmd)
 }
 

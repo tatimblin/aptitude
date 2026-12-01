@@ -332,6 +332,7 @@ mod tests {
             skill_invoked: Some(true),
             skills_invoked: vec![],
             tokens: None,
+            usage: None,
         }
     }
 

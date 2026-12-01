@@ -46,6 +46,10 @@ pub struct TestReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg(feature = "yaml")]
     pub evidence: Option<crate::evidence::Evidence>,
+    /// Token usage of the run by kind, from its session log; text output shows
+    /// [`crate::ledger::Usage::describe`] (weighted tokens and the split).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::ledger::Usage>,
 }
 
 impl TestReport {
@@ -91,6 +95,7 @@ mod tests {
                 skill_not_invoked: true,
                 ..Default::default()
             }),
+            usage: None,
         }
     }
 

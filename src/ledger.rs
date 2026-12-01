@@ -7,7 +7,8 @@
 //! prompt or file content; the session log path points back to the full record while Claude
 //! Code keeps it (~5 weeks).
 //!
-//! The format is versioned (`v`). Readers skip lines they cannot parse.
+//! The format is versioned (`v`). Readers skip lines they cannot parse. v2 added `usage`;
+//! v1 lines read with `usage: None`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Ledger format version written by this build.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// File name under `<repo>/.aptitude/`.
 pub const FILE: &str = "runs.jsonl";
@@ -83,8 +84,137 @@ pub struct RunRecord {
     pub skill_invoked: Option<bool>,
     /// Skills invoked during the run (Skill tool `skill` values), in order.
     pub skills_invoked: Vec<String>,
-    /// Total tokens (input + cache + output), deduplicated by message id.
+    /// Total tokens (input + cache + output), deduplicated by message id. Kept for v1
+    /// readers; [`RunRecord::usage`] has the split.
     pub tokens: Option<u64>,
+    /// Token usage by kind, from the session log (v2; `None` in v1 lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// Token usage of one run, by kind, summed over API calls (deduplicated by message id),
+/// main session and subagents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Uncached input tokens.
+    pub input: u64,
+    /// Input tokens read from the prompt cache.
+    pub cache_read: u64,
+    /// Input tokens written to the cache with the 5-minute TTL.
+    pub cache_write_5m: u64,
+    /// Input tokens written to the cache with the 1-hour TTL.
+    pub cache_write_1h: u64,
+    /// Output tokens (thinking included).
+    pub output: u64,
+}
+
+impl Usage {
+    /// Sonnet-input-equivalent weights: what each kind costs relative to one uncached input
+    /// token, in field order (input 1, cache read 0.1, 5m cache write 1.25, 1h cache write 2,
+    /// output 5).
+    pub const WEIGHTS: [f64; 5] = [1.0, 0.1, 1.25, 2.0, 5.0];
+
+    fn parts(&self) -> [u64; 5] {
+        [self.input, self.cache_read, self.cache_write_5m, self.cache_write_1h, self.output]
+    }
+
+    /// Weighted tokens: each kind times its [`Usage::WEIGHTS`] entry, rounded.
+    pub fn weighted(&self) -> u64 {
+        self.parts().iter().zip(Self::WEIGHTS).map(|(n, w)| *n as f64 * w).sum::<f64>().round() as u64
+    }
+
+    /// Raw sum of every kind (the v1 `tokens` value).
+    pub fn raw(&self) -> u64 {
+        self.parts().iter().sum()
+    }
+
+    /// Add another run's usage.
+    pub fn add(&mut self, o: &Usage) {
+        self.input += o.input;
+        self.cache_read += o.cache_read;
+        self.cache_write_5m += o.cache_write_5m;
+        self.cache_write_1h += o.cache_write_1h;
+        self.output += o.output;
+    }
+
+    /// `5,112 weighted (input 12, cache read 20,000, cache write 400 5m + 1,000 1h, output 120)`.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} weighted (input {}, cache read {}, cache write {} 5m + {} 1h, output {})",
+            thousands(self.weighted()),
+            thousands(self.input),
+            thousands(self.cache_read),
+            thousands(self.cache_write_5m),
+            thousands(self.cache_write_1h),
+            thousands(self.output)
+        )
+    }
+
+    /// Usage of session JSONL text: every `assistant` line's `message.usage`, once per
+    /// `message.id`. Cache writes are split by
+    /// `usage.cache_creation.ephemeral_{5m,1h}_input_tokens`; writes not covered by that
+    /// split count as 5m writes.
+    pub fn from_log(log: &str) -> Usage {
+        let mut out = Usage::default();
+        let mut seen = std::collections::HashSet::new();
+        for line in log.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+                continue;
+            }
+            let msg = &v["message"];
+            let Some(u) = msg.get("usage") else { continue };
+            if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
+                if !seen.insert(id.to_string()) {
+                    continue;
+                }
+            }
+            let n = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+            out.input += n(u, "input_tokens");
+            out.cache_read += n(u, "cache_read_input_tokens");
+            out.output += n(u, "output_tokens");
+            let write = n(u, "cache_creation_input_tokens");
+            let cc = &u["cache_creation"];
+            let (m5, h1) = (n(cc, "ephemeral_5m_input_tokens"), n(cc, "ephemeral_1h_input_tokens"));
+            out.cache_write_5m += m5 + write.saturating_sub(m5 + h1);
+            out.cache_write_1h += h1;
+        }
+        out
+    }
+
+    /// Usage of a session log plus its `<session>/subagents/*.jsonl`; `None` when the log
+    /// cannot be read.
+    pub fn from_session(log: &Path) -> Option<Usage> {
+        let mut out = Usage::from_log(&std::fs::read_to_string(log).ok()?);
+        let sub = log.with_extension("").join("subagents");
+        if let Ok(rd) = std::fs::read_dir(&sub) {
+            let mut files: Vec<PathBuf> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                .collect();
+            files.sort();
+            for f in files {
+                if let Ok(t) = std::fs::read_to_string(&f) {
+                    out.add(&Usage::from_log(&t));
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Group digits: 1234567 -> "1,234,567".
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `<root>/.aptitude/runs.jsonl`.
@@ -241,7 +371,40 @@ mod tests {
             skill_invoked: Some(passed),
             skills_invoked: vec![],
             tokens: Some(10),
+            usage: None,
         }
+    }
+
+    #[test]
+    fn usage_splits_cache_writes_and_weights() {
+        let log = [
+            r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":20000,"output_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000}}}}"#,
+            r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":20000,"output_tokens":100}}}"#,
+            r#"{"type":"assistant","message":{"id":"b","usage":{"input_tokens":2,"cache_creation_input_tokens":400,"output_tokens":20}}}"#,
+            "not json",
+            r#"{"type":"user","message":{"usage":{"input_tokens":99}}}"#,
+        ]
+        .join("\n");
+        let u = Usage::from_log(&log);
+        assert_eq!(u, Usage { input: 12, cache_read: 20000, cache_write_5m: 400, cache_write_1h: 1000, output: 120 });
+        assert_eq!(u.raw(), 21532);
+        // 12 + 2000 + 500 + 2000 + 600
+        assert_eq!(u.weighted(), 5112);
+        assert_eq!(
+            u.describe(),
+            "5,112 weighted (input 12, cache read 20,000, cache write 400 5m + 1,000 1h, output 120)"
+        );
+    }
+
+    #[test]
+    fn v1_lines_read_without_usage() {
+        let line = r#"{"v":1,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"x","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5}"#;
+        let r: RunRecord = serde_json::from_str(line).unwrap();
+        assert_eq!((r.tokens, r.usage), (Some(5), None));
+        let mut r2 = r.clone();
+        r2.usage = Some(Usage { input: 1, ..Default::default() });
+        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r2).unwrap()).unwrap();
+        assert_eq!(back, r2);
     }
 
     #[test]

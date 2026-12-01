@@ -1186,6 +1186,7 @@ fn ensure_runs(
                         skill_invoked,
                         skills_invoked: invoked,
                         tokens: rec.tokens,
+                        usage: report.usage,
                     })?;
                     done += 1;
                 }

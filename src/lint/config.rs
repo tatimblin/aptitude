@@ -61,8 +61,13 @@ impl Default for PruneConfig {
 pub struct TriggerConfig {
     /// Runs per prompt unless `--runs` is given. Default 3.
     pub runs: u32,
-    /// Max agent turns per run. Default 3.
+    /// Max agent turns per run (`--max-turns`). Default 1: in 14/14 live runs of prompts
+    /// that should trigger, the skill fired on the first API call (FACTS.md section 7), and
+    /// a second turn only spends tokens on the skill's work.
     pub max_turns: u32,
+    /// Reuse ledger runs of an unchanged prompt instead of rerunning it: same skill dir,
+    /// sibling frontmatter, prompt text, model and Claude Code version. Default true.
+    pub reuse: bool,
     /// Spend cap: max total agent runs per invocation. Default 60.
     pub max_runs: u32,
     /// Where each skill's prompts file lives, relative to the directory of `.aptitude.yaml`
@@ -89,7 +94,8 @@ impl Default for TriggerConfig {
     fn default() -> Self {
         Self {
             runs: 3,
-            max_turns: 3,
+            max_turns: 1,
+            reuse: true,
             max_runs: 60,
             prompts: DEFAULT_PROMPTS_TEMPLATE.to_string(),
             confirm_runs: 2,

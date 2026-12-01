@@ -684,6 +684,7 @@ aptitude agents
 | `--without-context` | Remove or replace the test's `context:` before running. Needs a fixture. |
 | `--keep-workdir` | Keep the temp workdir after the run. |
 | `--json` | Print the report (an array for a directory) as JSON, and nothing else. |
+| `--stats` | Don't run: print assertion discrimination for these tests from the run ledger (with `--json`, as JSON). |
 | `--permission-mode <mode>` | Agent permission mode. |
 | `--allowed-tools <t>` | Allowed tools (comma-separated or repeatable). |
 | `--disallowed-tools <t>` | Disallowed tools (comma-separated or repeatable). |
@@ -694,7 +695,47 @@ aptitude agents
 The exit code is 1 if any assertion fails. The `--json` report has `name`,
 `assertions` (`id`, `description`, `passed`, `message`), `session_id`,
 `session_log_path`, `workdir`, `change_set` (`added`, `modified`, `deleted`),
-`stdout` and `warnings`.
+`stdout`, `warnings` and `evidence` (below).
+
+### Run evidence
+
+After each run aptitude reads the session log for facts the assertions don't show, and
+prints them above the results (`evidence` in `--json`; `analyze` prints them too):
+
+| Field | Note |
+|---|---|
+| `skill_not_invoked` | The test's `context:` installs skills (`.claude/skills/<name>`) and none was invoked: "skill not invoked — failures below may be a trigger problem, not the skill's content". |
+| `script_errors` | A Bash call running a file under an installed skill's `scripts/` ended in an error, listed even when every assertion passed. |
+| `denials` | Denied calls with Claude Code's reason. When the command runs a skill script that a fenced block in the skill's `SKILL.md` or `references/` also runs, the line is named: "the form SKILL.md:56 prescribes" when both use (or both avoid) shell variables. |
+| `outside_reads` | Read / Grep / Glob / Bash-reader paths outside the workspace (`~/.claude/settings.json`): an isolation leak. |
+| `unused_allow_rules` | `allowed_tools` entries that matched no call (approximating Claude Code's matching: `Bash(prefix:*)`, `*` wildcards, bare tool names). |
+
+### Run ledger and discrimination
+
+`run` (every test, as-is or `--without-context`), `check` and `trigger` append one line per
+agent run to `<project root>/.aptitude/runs.jsonl` (`src/ledger.rs`): arm, steering hash,
+model, session log, per-assertion results, whether an installed skill was invoked, and
+tokens. A ledger write never fails a run; it becomes a warning.
+
+`aptitude run --stats <path>` and `aptitude check` read it. For each test, over the runs
+of its latest steering hash and model, each assertion's pass rate as-is vs without
+context gets a label (names for measurements, not verdicts):
+
+| Label | Meaning |
+|---|---|
+| `discriminates` | The rates differ by at least `stats.min_gap` (default 0.5). |
+| `guard` | Passes in every run of both arms (typically `called: false`). |
+| `fails in both` / `no gap` | Neither. |
+| `insufficient data` | Fewer than `stats.min_runs` (default 2) runs in an arm. |
+| `invocation-proxy` | Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired. |
+
+Each test also shows its as-is pass rate over the last `stats.last` (default 10) runs,
+marked `FLAKY` when it is strictly between 0 and 1.
+
+```yaml
+stats: { min_gap: 0.5, min_runs: 2, last: 10 }
+check: { trigger_siblings: true }   # check runs changed skills' triggers with siblings installed
+```
 
 `analyze` evaluates a test against an existing session log, with outcomes and
 subagents. It has no snapshot, so `file_changed` / `file_unchanged` report

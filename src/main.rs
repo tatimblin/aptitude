@@ -18,7 +18,7 @@ use aptitude::streaming::{StreamEvent, StreamHandle};
 #[cfg(feature = "yaml")]
 use aptitude::execute::{assertion_reports, execute_test_with_options, RunEvent, RunOptions};
 #[cfg(feature = "yaml")]
-use aptitude::yaml::{load_test, load_test_with_options, run_yaml_test_for_agent};
+use aptitude::yaml::{load_test_with_options, run_yaml_test_for_agent};
 
 #[derive(Parser)]
 #[command(name = "aptitude")]
@@ -66,6 +66,11 @@ struct RunFlags {
     /// Print the TestReport (an array for a directory) as JSON; no other stdout output
     #[arg(long)]
     json: bool,
+
+    /// Don't run: print assertion discrimination (as-is vs --without-context pass rates)
+    /// for these tests from the run ledger (.aptitude/runs.jsonl)
+    #[arg(long)]
+    stats: bool,
 }
 
 impl RunFlags {
@@ -215,7 +220,9 @@ fn main() -> Result<()> {
         } => {
             let agent_type = parse_agent_type(agent.as_deref())?;
 
-            if path.is_file() && list_tests {
+            if flags.stats {
+                exit_with(print_stats(&path, flags.json, pattern, root, no_recursive, config_path.as_deref())?);
+            } else if path.is_file() && list_tests {
                 println!("{}", path.display());
             } else if path.is_file() {
                 // Single file mode: discover config from the test file's directory.
@@ -361,6 +368,19 @@ fn print_results(results: &[AssertionReport]) -> bool {
     all_passed
 }
 
+/// The run-evidence notes, when there are any.
+fn print_evidence(ev: &aptitude::evidence::Evidence, passed: bool) {
+    let notes = ev.notes(passed);
+    if notes.is_empty() {
+        return;
+    }
+    println!("Run evidence:");
+    for n in notes {
+        println!("  \x1b[33m•\x1b[0m {}", n);
+    }
+    println!();
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -414,8 +434,44 @@ fn get_mapping(harness: &AgentHarness, agent_type: Option<AgentType>) -> Result<
     Ok(agent.tool_mapping().clone())
 }
 
+/// The project root a test belongs to (where its runs are recorded).
+fn project_root_of(test_path: &Path) -> PathBuf {
+    let abs = test_path.canonicalize().unwrap_or_else(|_| test_path.to_path_buf());
+    let dir = if abs.is_dir() { abs.as_path() } else { abs.parent().unwrap_or(Path::new(".")) };
+    cli::lint::project_root(dir)
+}
+
+/// `aptitude run --stats`: discrimination for the tests at `path`, from the ledger.
+fn print_stats(
+    path: &Path,
+    json: bool,
+    pattern: Option<String>,
+    root: Option<PathBuf>,
+    no_recursive: bool,
+    config_path: Option<&Path>,
+) -> Result<i32> {
+    let project = project_root_of(path);
+    let tests: Vec<PathBuf> = if path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        let (config, config_dir) = load_or_discover_config(path, config_path)?;
+        let config = config.with_overrides(pattern, root, no_recursive);
+        discover_tests(&config.search_dir(path, config_dir.as_deref()), &config)?
+    };
+    let rel: Vec<PathBuf> = tests.iter().map(|t| aptitude::evidence::rel_to(&project, t)).collect();
+    let cfg_file = config_path.map(Path::to_path_buf).or_else(|| aptitude::config::find_config_file(&project));
+    let cfg = aptitude::stats::StatsConfig::load(cfg_file.as_deref())?;
+    let stats = aptitude::stats::compute(&project, &aptitude::ledger::read(&project), Some(&rel), &cfg);
+    if json {
+        print_json(&stats)?;
+    } else {
+        print!("{}", aptitude::stats::render_text(&stats, &cfg));
+    }
+    Ok(0)
+}
+
 /// Build the library run options for one test from the CLI context.
-fn run_options<'a>(ctx: &RunContext) -> RunOptions<'a> {
+fn run_options<'a>(ctx: &RunContext, test_path: &Path) -> RunOptions<'a> {
     RunOptions {
         agent: ctx.agent,
         workdir: ctx.workdir.clone(),
@@ -427,13 +483,14 @@ fn run_options<'a>(ctx: &RunContext) -> RunOptions<'a> {
         needs_snapshot: false,
         on_event: None,
         extra_transforms: Vec::new(),
+        ledger: Some(aptitude::evidence::LedgerTarget { root: project_root_of(test_path), source: "run".into() }),
     }
 }
 
 /// Execute one test without any terminal output (used by `--json`).
 fn execute_one(ctx: &RunContext, test_path: &Path) -> Result<TestReport> {
     let (test, test_opts) = load_test_with_options(test_path).context("Failed to load test file")?;
-    execute_test_with_options(&test, &test_opts, test_path, &run_options(ctx))
+    execute_test_with_options(&test, &test_opts, test_path, &run_options(ctx, test_path))
 }
 
 /// Live terminal display driven by [`RunEvent`]s.
@@ -494,7 +551,7 @@ fn run_single_test(ctx: &RunContext, test_path: &Path) -> Result<bool> {
         formatter: OutputFormatter::new(OutputConfig::verbose()),
         agent_name: String::new(),
     });
-    let mut opts = run_options(ctx);
+    let mut opts = run_options(ctx, test_path);
     opts.on_event = Some(Box::new(|ev: &RunEvent<'_>| display.borrow_mut().on_event(ev)));
 
     let report = execute_test_with_options(&test, &test_opts, test_path, &opts)?;
@@ -505,6 +562,9 @@ fn run_single_test(ctx: &RunContext, test_path: &Path) -> Result<bool> {
     }
     if !report.warnings.is_empty() {
         println!();
+    }
+    if let Some(ev) = &report.evidence {
+        print_evidence(ev, report.passed());
     }
 
     let test_passed = print_results(&report.assertions);
@@ -608,7 +668,7 @@ fn analyze_session(
     session_path: &Path,
     cli_agent: Option<AgentType>,
 ) -> Result<()> {
-    let test = load_test(test_path).context("Failed to load test file")?;
+    let (test, test_opts) = load_test_with_options(test_path).context("Failed to load test file")?;
 
     // Determine agent for tool name normalization
     let agent_type = cli_agent
@@ -662,7 +722,20 @@ fn analyze_session(
         None,
         grading_agent.map(|a| a.as_ref()),
     );
-    let all_passed = print_results(&assertion_reports(results));
+    let reports = assertion_reports(results);
+    let test_dir = test_path.canonicalize()?.parent().map(Path::to_path_buf).unwrap_or_default();
+    let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
+    let skills = aptitude::evidence::installed_skills(&test_opts, &test_dir, fixture.as_deref());
+    let allowed = test_opts.run_settings().allowed_tools.unwrap_or_default();
+    let ev = aptitude::evidence::analyze(aptitude::evidence::EvidenceInput {
+        calls: &tool_calls,
+        session_log: Some(session_path),
+        workdir: workdir.as_deref(),
+        skills: &skills,
+        allowed_tools: &allowed,
+    });
+    print_evidence(&ev, reports.iter().all(|r| r.passed));
+    let all_passed = print_results(&reports);
 
     if !all_passed {
         std::process::exit(1);

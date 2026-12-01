@@ -103,6 +103,10 @@ pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
         max_runs,
         allow_mcp: crate::config::Config::try_discover(&root)?
             .is_some_and(|(c, _)| c.defaults.mcp == Some(crate::config::McpMode::Allow)),
+        ledger: Some(crate::evidence::LedgerTarget {
+            root: super::lint::project_root(&root),
+            source: "trigger".into(),
+        }),
     };
     let progress = |done: usize, total: usize| {
         eprint!("\r  {done}/{total} runs done");

@@ -248,6 +248,43 @@ pub struct TestRow {
     pub failed: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,
+    /// Facts from the run's session log (see [`crate::evidence`]).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub evidence: Option<crate::evidence::Evidence>,
+}
+
+/// `check:` in `.aptitude.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckConfig {
+    /// Run a changed skill's trigger prompts with every other skill installed too, so
+    /// competition between skills shows up (default true).
+    pub trigger_siblings: bool,
+}
+
+impl Default for CheckConfig {
+    fn default() -> Self {
+        Self { trigger_siblings: true }
+    }
+}
+
+impl CheckConfig {
+    /// Read `check:` from the config file at `path` (other keys are ignored).
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct File {
+            check: CheckConfig,
+        }
+        let Some(path) = path else { return Ok(Self::default()) };
+        let text = std::fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(serde_yaml::from_str::<File>(&text)
+            .with_context(|| format!("Failed to parse {}", path.display()))?
+            .check)
+    }
 }
 
 /// One skill's trigger rates.
@@ -292,6 +329,17 @@ pub struct CheckReport {
     /// Warnings from coverage (tests that could not be loaded).
     pub warnings: Vec<String>,
     pub exit_code: i32,
+    /// Trigger prompts ran with every other skill installed (`check.trigger_siblings`).
+    #[serde(default)]
+    pub trigger_with_siblings: bool,
+    /// Assertion discrimination for the selected tests, from the run ledger.
+    #[cfg(feature = "yaml")]
+    #[serde(default)]
+    pub discrimination: Vec<crate::stats::TestStats>,
+    /// The `stats:` settings the discrimination labels used.
+    #[cfg(feature = "yaml")]
+    #[serde(default)]
+    pub stats_config: crate::stats::StatsConfig,
 }
 
 /// The configured thresholds `s`'s rates are outside of.
@@ -352,16 +400,30 @@ pub fn execute(
         thresholds: input.thresholds,
         warnings: input.warnings,
         exit_code: 0,
+        trigger_with_siblings: false,
+        #[cfg(feature = "yaml")]
+        discrimination: Vec::new(),
+        #[cfg(feature = "yaml")]
+        stats_config: Default::default(),
     };
     for t in sel.tests {
         let mut row =
-            TestRow { test: t.test, name: t.name, because: t.because, passed: None, failed: Vec::new(), error: None };
+            TestRow {
+                test: t.test,
+                name: t.name,
+                because: t.because,
+                passed: None,
+                failed: Vec::new(),
+                error: None,
+                evidence: None,
+            };
         if !no_run {
             progress(&format!("running {}", row.test.display()));
             match runner.run_test(root, &row.test) {
                 Ok(rep) => {
                     row.passed = Some(rep.passed());
                     row.failed = rep.assertions.iter().filter(|a| !a.passed).map(|a| a.id.clone()).collect();
+                    row.evidence = rep.evidence;
                 }
                 Err(e) => row.error = Some(format!("{e:#}")),
             }
@@ -384,6 +446,7 @@ pub fn execute(
         progress(&format!("running trigger prompts for {}", names.join(", ")));
         match runner.run_triggers(&sel.skills) {
             Ok(tr) => {
+                report.trigger_with_siblings = tr.with_siblings;
                 for row in &mut report.triggers {
                     if let Some(s) = tr.skills.iter().find(|s| s.name == row.skill) {
                         row.should = Some(s.should);
@@ -455,11 +518,20 @@ pub fn render_text(r: &CheckReport) -> String {
         if let Some(e) = &t.error {
             let _ = writeln!(s, "        error: {e}");
         }
+        if let Some(ev) = &t.evidence {
+            for n in ev.notes(t.passed == Some(true)) {
+                let _ = writeln!(s, "        {n}");
+            }
+        }
+    }
+    #[cfg(feature = "yaml")]
+    if !r.tests.is_empty() {
+        s.push_str(&crate::stats::render_text(&r.discrimination, &r.stats_config));
     }
     if r.triggers.is_empty() && r.skills_without_prompts.is_empty() {
         let _ = writeln!(s, "trigger: no changed skill with prompts");
     } else {
-        let _ = writeln!(s, "trigger:");
+        let _ = writeln!(s, "trigger:{}", if r.trigger_with_siblings { " (with siblings installed)" } else { "" });
     }
     for t in &r.triggers {
         match (t.should, t.should_not) {
@@ -541,8 +613,13 @@ pub fn check_at(
     let loc = crate::trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
     let skills = skill_candidates(&root, &model, &loc)?;
     let selection = select(&model, &coverage, changed.as_deref(), &skills);
+    let tests: Vec<PathBuf> = selection.tests.iter().map(|t| t.test.clone()).collect();
     let input = CheckInput { lint, base, selection, thresholds, warnings };
-    Ok(execute(&root, input, args.no_run, runner, progress))
+    let mut report = execute(&root, input, args.no_run, runner, progress);
+    report.stats_config = crate::stats::StatsConfig::load(cfg_path.as_deref())?;
+    report.discrimination =
+        crate::stats::compute(&root, &crate::ledger::read(&root), Some(&tests), &report.stats_config);
+    Ok(report)
 }
 
 /// Runs tests through `execute_test_with_options` and triggers through `trigger::execute`.
@@ -554,6 +631,10 @@ pub struct LiveCheckRunner {
     pub trigger: crate::lint::config::TriggerConfig,
     /// Where the trigger prompts files live.
     pub prompts: crate::trigger::PromptsLocation,
+    /// Skills installed alongside each skill under test (`check.trigger_siblings`).
+    pub siblings: Vec<crate::trigger::TriggerSkill>,
+    /// Where runs are recorded.
+    pub ledger: Option<crate::evidence::LedgerTarget>,
 }
 
 #[cfg(feature = "yaml")]
@@ -563,6 +644,7 @@ impl CheckRunner for LiveCheckRunner {
         let (t, o) = crate::yaml::load_test_with_options(&path)?;
         let mut opts = crate::execute::RunOptions::new();
         opts.config = self.config.clone();
+        opts.ledger = self.ledger.clone();
         crate::execute::execute_test_with_options(&t, &o, &path, &opts)
     }
 
@@ -578,11 +660,12 @@ impl CheckRunner for LiveCheckRunner {
         let opts = TriggerRunOptions {
             max_turns: self.trigger.max_turns,
             model: None,
-            siblings: Vec::new(),
+            siblings: self.siblings.clone(),
             parallel: 0,
             allow_mcp: self.config.defaults.mcp == Some(crate::config::McpMode::Allow),
             confirm_runs: self.trigger.confirm_runs,
             max_runs: self.trigger.max_runs,
+            ledger: self.ledger.clone(),
         };
         let progress = |done: usize, total: usize| {
             eprint!("\r  {done}/{total} trigger runs done");
@@ -602,7 +685,13 @@ pub fn run(args: &CheckArgs) -> anyhow::Result<i32> {
     let (cfg, cfg_path) = crate::lint::LintConfig::discover(&root)?;
     let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
     let prompts = crate::trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
-    let runner = LiveCheckRunner { config, trigger: cfg.trigger.clone(), prompts };
+    let siblings = if CheckConfig::load(cfg_path.as_deref())?.trigger_siblings {
+        crate::trigger::find_skills(&root)?
+    } else {
+        Vec::new()
+    };
+    let ledger = Some(crate::evidence::LedgerTarget { root: root.clone(), source: "check".into() });
+    let runner = LiveCheckRunner { config, trigger: cfg.trigger.clone(), prompts, siblings, ledger };
     let report = check_at(&root, args, &runner, &|l| eprintln!("  {l}"))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -730,6 +819,11 @@ mod tests {
             let passed = !test.to_string_lossy().contains("fail");
             Ok(TestReport {
                 assertions: vec![AssertionReport { id: "a1".into(), description: "d".into(), passed, message: None }],
+                evidence: (!passed).then(|| crate::evidence::Evidence {
+                    skills_installed: vec!["x".into()],
+                    skill_not_invoked: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
         }
@@ -823,6 +917,9 @@ mod tests {
         assert_eq!((r.exit_code, r.tests[1].passed), (1, Some(false)));
         assert_eq!(r.tests[1].failed, ["a1"]);
         assert!(render_text(&r).contains("tests: 1 passed, 1 failed"));
+        // Run evidence travels with the row and is printed under it.
+        assert!(r.tests[1].evidence.as_ref().is_some_and(|e| e.skill_not_invoked));
+        assert!(render_text(&r).contains("skill not invoked (x) — failures below may be a trigger problem"));
         let r = execute(root, input(&["tests/error"], vec![], 0, none), false, &stub(ok), &|_| {});
         assert_eq!(r.exit_code, 1);
         assert!(r.tests[0].error.as_deref().unwrap().contains("agent not available"));
@@ -870,6 +967,17 @@ mod tests {
         // The lint config still parses the same file.
         std::fs::write(&p, "trigger: { runs: 2, min_should: 0.8 }\n").unwrap();
         assert_eq!(crate::lint::LintConfig::load(&p).unwrap().trigger.runs, 2);
+    }
+
+    #[test]
+    fn check_config_loads_with_siblings_on_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".aptitude.yaml");
+        std::fs::write(&p, "trigger: { runs: 2 }\n").unwrap();
+        assert!(CheckConfig::load(Some(&p)).unwrap().trigger_siblings);
+        assert!(CheckConfig::load(None).unwrap().trigger_siblings);
+        std::fs::write(&p, "check: { trigger_siblings: false }\n").unwrap();
+        assert!(!CheckConfig::load(Some(&p)).unwrap().trigger_siblings);
     }
 
     // -- git ----------------------------------------------------------------------------

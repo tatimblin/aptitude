@@ -61,6 +61,7 @@ pub mod agents;
 pub mod cli;
 pub mod config;
 pub mod discovery;
+pub mod evidence;
 #[cfg(feature = "yaml")]
 pub mod execute;
 #[cfg(feature = "yaml")]
@@ -75,6 +76,8 @@ pub mod profile;
 pub mod prompt;
 pub mod report;
 pub mod review;
+#[cfg(feature = "yaml")]
+pub mod stats;
 pub mod steering;
 pub mod streaming;
 pub mod template;

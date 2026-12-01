@@ -71,6 +71,9 @@ pub struct RunOptions<'a> {
     /// Extra workspace transforms (e.g. an experiment variant), applied after
     /// the test's `context:` transforms. Needs a fixture when non-empty.
     pub extra_transforms: Vec<Transform>,
+    /// Append a [`crate::ledger::RunRecord`] for this run (arm `as_is`, or `without_context`
+    /// with [`RunOptions::without_context`]). A ledger error becomes a report warning.
+    pub ledger: Option<crate::evidence::LedgerTarget>,
 }
 
 impl<'a> RunOptions<'a> {
@@ -174,6 +177,14 @@ pub fn execute_test_with_options(
         None
     };
 
+    // What the ledger and the evidence need from the resolved options.
+    let allowed_tools = options.allowed_tools.clone();
+    let model = options.model.clone();
+    let steering = opts
+        .ledger
+        .as_ref()
+        .map(|_| format!("{:08x}", crate::experiment::prune::steering_hash(&test_path_abs, test_opts, &options)));
+
     let harness = AgentHarness::new();
     let config = ExecutionConfig::new()
         .with_working_dir(workdir.clone())
@@ -206,6 +217,46 @@ pub fn execute_test_with_options(
         grader.map(|a| a.as_ref()),
     );
 
+    // Skills the run had installed: none once `--without-context` removed them.
+    let skills = if opts.without_context {
+        Vec::new()
+    } else {
+        crate::evidence::installed_skills(test_opts, &test_dir, fixture.as_deref())
+    };
+    let evidence = crate::evidence::analyze(crate::evidence::EvidenceInput {
+        calls: &run.tool_calls,
+        session_log: run.session_log_path.as_deref(),
+        workdir: Some(&workdir),
+        skills: &skills,
+        allowed_tools: &allowed_tools,
+    });
+    let assertions = assertion_reports(results);
+
+    if let (Some(target), Some(steering_hash)) = (&opts.ledger, steering) {
+        let record = crate::ledger::RunRecord {
+            v: crate::ledger::VERSION,
+            ts: crate::evidence::now_secs(),
+            source: target.source.clone(),
+            test_path: crate::evidence::rel_to(&target.root, &test_path_abs),
+            test_name: test.name.clone(),
+            arm: if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs },
+            steering_hash,
+            model,
+            session_log: run.session_log_path.clone(),
+            passed: assertions.iter().all(|a| a.passed),
+            assertions: assertions
+                .iter()
+                .map(|a| crate::ledger::AssertionResult { id: a.id.clone(), passed: a.passed })
+                .collect(),
+            skill_invoked: (!evidence.skills_installed.is_empty()).then_some(!evidence.skill_not_invoked),
+            skills_invoked: evidence.skills_invoked.clone(),
+            tokens: evidence.tokens,
+        };
+        if let Some(w) = crate::evidence::append_record(&target.root, &record) {
+            warnings.push(w);
+        }
+    }
+
     let session_id = run
         .session_log_path
         .as_ref()
@@ -217,13 +268,14 @@ pub fn execute_test_with_options(
 
     Ok(TestReport {
         name: test.name.clone(),
-        assertions: assertion_reports(results),
+        assertions,
         session_id,
         session_log_path: run.session_log_path,
         workdir: Some(workdir),
         change_set,
         stdout: run.stdout,
         warnings,
+        evidence: Some(evidence),
     })
 }
 
@@ -531,6 +583,7 @@ mod tests {
             change_set: Some(Default::default()),
             stdout: None,
             warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
+            evidence: Some(Default::default()),
         };
         let reports = vec![report.clone(), report];
         let json = serde_json::to_string_pretty(&reports).unwrap();

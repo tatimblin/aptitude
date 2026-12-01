@@ -127,7 +127,9 @@ failed calls is a permission prompt the user has to answer.
 
 Seven other skills in the same repo used the same shell-variable pattern. On the
 two that have tests exercising their scripts (n=3 per arm), the same fix took
-denied calls from 0.3 and 1.7 per run to 0 and cut weighted tokens 10% and 6%.
+denied calls from 0.3 and 1.7 per run to 0. Their token differences at that n
+were within cache noise (one cold first call is worth ~6k), so they are not
+claimed here.
 
 ## What you can assert
 

@@ -706,6 +706,46 @@ pub struct PruneReport {
     pub stats: RunStats,
     /// Tests that could not be loaded during coverage.
     pub warnings: Vec<String>,
+    /// The distinctive terms the item names (code spans, flags, commands, paths, quoted
+    /// strings), lowercased; see [`item_terms`].
+    #[serde(default)]
+    pub item_terms: Vec<String>,
+    /// The subset of `item_terms` that the covering tests' assertions mention. Computed
+    /// before any runs; empty means no assertion looks at anything the item names.
+    #[serde(default)]
+    pub assertion_overlap: Vec<String>,
+}
+
+impl PruneReport {
+    /// One-line summary: [`Verdict::summary`], plus, for "no change detected", a note when
+    /// no assertion of the covering tests mentions anything the item names.
+    pub fn summary(&self) -> String {
+        let base = self.verdict.summary();
+        if !matches!(self.verdict, Verdict::NoChangeDetected { .. }) || !self.assertion_overlap.is_empty() {
+            return base;
+        }
+        if self.item_terms.is_empty() {
+            format!(
+                "{base} — this item names no code, flags, commands or quoted strings, so aptitude \
+                 cannot tell whether these tests' assertions check it"
+            )
+        } else {
+            format!(
+                "{base} — no assertion in these tests mentions anything this item names ({}); \
+                 the tests may not exercise it",
+                fmt_terms(&self.item_terms)
+            )
+        }
+    }
+}
+
+/// Up to five terms in backticks, then `…`.
+fn fmt_terms(terms: &[String]) -> String {
+    let mut parts: Vec<String> = terms.iter().take(5).map(|t| format!("`{t}`")).collect();
+    if terms.len() > 5 {
+        parts.push("…".into());
+    }
+    parts.join(", ")
 }
 
 /// Tokens saved by removing `item`.
@@ -735,6 +775,8 @@ pub fn prune(
     let item = model.item(item_id).with_context(|| format!("no item with id `{item_id}`"))?;
     let (cov, warnings) = coverage::build(&root, &opts.config, model)?;
     let tests = cov.covers(&item.source).to_vec();
+    let item_terms = item_terms(item);
+    let assertion_overlap = assertion_overlap(&root, &tests, &item_terms);
 
     let mut report = PruneReport {
         target: Target {
@@ -749,6 +791,8 @@ pub fn prune(
         savings: savings(model, item),
         stats: RunStats::default(),
         warnings,
+        item_terms,
+        assertion_overlap,
     };
     if tests.is_empty() {
         return Ok(report);
@@ -763,6 +807,50 @@ pub fn prune(
     Ok(report)
 }
 
+/// Everything a covering test needs before its runs: the loaded test, the variant's
+/// workspace transforms and the cache key of each run kind.
+struct TestSetup {
+    test: Test,
+    test_opts: TestOptions,
+    test_path: PathBuf,
+    variant_transforms: Vec<Transform>,
+    /// Cache keys of the base, without and variant arms (indexed by `RunKind as usize`).
+    keys: [String; 3],
+}
+
+/// Load test `t` and work out its runs for `item`; `Err(reason)` when the test cannot vouch
+/// for the item whatever its runs show.
+fn setup_test(
+    model: &SteeringModel,
+    root: &Path,
+    item: &Item,
+    t: &TestRef,
+    opts: &PruneOptions,
+) -> Result<std::result::Result<TestSetup, String>> {
+    let test_path = root.join(&t.test_path);
+    let (test, test_opts) = crate::yaml::load_test_with_options(&test_path)?;
+    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
+    if test_opts.fixture.is_none() {
+        return Ok(Err("has no `fixture:`, so it cannot run without its steering".into()));
+    }
+    if test_opts.context.is_empty() {
+        return Ok(Err("declares no `context:`, so it cannot run without its steering".into()));
+    }
+    let Some(ws_rel) = edit::workspace_path_for(&test_opts, test_dir, &root.join(&item.source)) else {
+        return Ok(Err(format!("does not copy {} into its workspace", item.source.display())));
+    };
+    let variant_transforms =
+        edit::variant_transforms(model, root, &item.id, &Edit::Remove { item: item.id.clone() }, &ws_rel)?;
+
+    let settings = resolved_settings(&opts.config, &test_opts, opts.model.as_deref());
+    let steering = steering_hash(&test_path, &test_opts, &settings);
+    let model_name = settings.model.clone().unwrap_or_else(|| "default".into());
+    let item_k = item_key(item);
+    let key = |kind| cache_key(&t.test_path, &model_name, &kind_hash(kind, steering, &item_k));
+    let keys = [key(RunKind::Base), key(RunKind::Without), key(RunKind::Variant)];
+    Ok(Ok(TestSetup { test, test_opts, test_path, variant_transforms, keys }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_test(
     model: &SteeringModel,
@@ -775,46 +863,33 @@ fn run_test(
     stats: &mut RunStats,
     progress: &dyn Fn(&str),
 ) -> Result<TestOutcome> {
-    let test_path = root.join(&t.test_path);
-    let cannot = |reason: String| TestOutcome {
-        test: t.test_path.clone(),
-        name: t.name.clone(),
-        status: TestStatus::CannotVouch { reason },
-        base: None,
-        without: None,
-        variant: None,
-        assertions: Vec::new(),
+    let setup = match setup_test(model, root, item, t, opts)? {
+        Ok(s) => s,
+        Err(reason) => {
+            return Ok(TestOutcome {
+                test: t.test_path.clone(),
+                name: t.name.clone(),
+                status: TestStatus::CannotVouch { reason },
+                base: None,
+                without: None,
+                variant: None,
+                assertions: Vec::new(),
+            })
+        }
     };
-    let (test, test_opts) = crate::yaml::load_test_with_options(&test_path)?;
-    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
-    if test_opts.fixture.is_none() {
-        return Ok(cannot("has no `fixture:`, so it cannot run without its steering".into()));
-    }
-    if test_opts.context.is_empty() {
-        return Ok(cannot("declares no `context:`, so it cannot run without its steering".into()));
-    }
-    let Some(ws_rel) = edit::workspace_path_for(&test_opts, test_dir, &root.join(&item.source)) else {
-        return Ok(cannot(format!("does not copy {} into its workspace", item.source.display())));
-    };
-    let variant_transforms =
-        edit::variant_transforms(model, root, &item.id, &Edit::Remove { item: item.id.clone() }, &ws_rel)?;
-
-    let settings = resolved_settings(&opts.config, &test_opts, opts.model.as_deref());
-    let steering = steering_hash(&test_path, &test_opts, &settings);
-    let model_name = settings.model.clone().unwrap_or_else(|| "default".into());
-    let item_k = item_key(item);
+    let variant_transforms = &setup.variant_transforms;
 
     let mut arm = |kind: RunKind, transforms: &[Transform]| -> Result<Vec<RunRecord>> {
-        let key = cache_key(&t.test_path, &model_name, &kind_hash(kind, steering, &item_k));
         let job = RunJob {
-            test: &test,
-            test_opts: &test_opts,
-            test_path: &test_path,
+            test: &setup.test,
+            test_opts: &setup.test_opts,
+            test_path: &setup.test_path,
             kind,
             extra_transforms: transforms,
             model: opts.model.as_deref(),
         };
-        ensure_runs(cache, &key, &t.test_path, kind, opts.runs, runner, &job, stats, progress)
+        let key = &setup.keys[kind as usize];
+        ensure_runs(cache, key, &t.test_path, kind, opts.runs, runner, &job, stats, progress)
     };
 
     let base = arm(RunKind::Base, &[])?;
@@ -825,7 +900,7 @@ fn run_test(
     if sensitivity(Count::of(&base), Count::of(&without)) != Sensitivity::Sensitive {
         return Ok(judge(t, &base, Some(&without), None));
     }
-    let variant = arm(RunKind::Variant, &variant_transforms)?;
+    let variant = arm(RunKind::Variant, variant_transforms)?;
     Ok(judge(t, &base, Some(&without), Some(&variant)))
 }
 
@@ -917,7 +992,12 @@ pub fn render_text(r: &PruneReport) -> String {
     let (a, b) = r.target.lines;
     let loc = if a == b { format!("{}:{a}", r.target.source.display()) } else { format!("{}:{a}-{b}", r.target.source.display()) };
     s.push_str(&format!("{loc}  {}\n", first_line(&r.target.text)));
-    s.push_str(&format!("  {}\n", r.verdict.summary()));
+    s.push_str(&format!("  {}\n", r.summary()));
+    let overlap_in_summary =
+        matches!(r.verdict, Verdict::NoChangeDetected { .. }) && r.assertion_overlap.is_empty();
+    if !r.tests.is_empty() && !overlap_in_summary {
+        s.push_str(&format!("  {}\n", overlap_line(&r.item_terms, &r.assertion_overlap)));
+    }
     let per = match r.savings.per {
         SavingsUnit::Session => "session",
         SavingsUnit::Invocation => "invocation",
@@ -983,6 +1063,511 @@ pub fn add_test_hint(source: &Path) -> String {
     format!(
         "\n  To verify it, add a test whose `context:` copies {src} into its workspace, e.g.\n  tests/<name>/test.aptitude.yaml:\n\n    name: \"<behavior the rule asks for>\"\n    prompt: \"<a task where the rule matters>\"\n    fixture: ./fixture\n    context:\n      - {{ path: {ws}, from: <relative path to {src}> }}\n    assertions:\n      - tool: Bash\n        params: {{ command: \"<what the rule requires>\" }}\n\n  The test must pass as-is and fail with `aptitude run --without-context`.\n"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Assertion overlap (computed before any runs)
+// ---------------------------------------------------------------------------
+
+/// Words too common to tell what an item teaches.
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "any", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from",
+    "has", "have", "if", "in", "into", "is", "it", "its", "no", "not", "of", "on", "or", "so",
+    "that", "the", "their", "then", "there", "these", "this", "to", "use", "was", "we", "when",
+    "with", "you", "your", "true", "false", "null", "none", "todo", "e.g", "i.e", "etc",
+];
+
+/// What kind of thing a term names (decides the assertion stub `--suggest-test` writes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermKind {
+    /// A command-line flag (`--at`, `-v`).
+    Flag,
+    /// A file or directory path the item refers to.
+    Path,
+    /// A quoted phrase of several words.
+    Phrase,
+    /// A word from a code span, a command or a script name.
+    Word,
+}
+
+/// Lowercased tokens of `s`: runs of `[A-Za-z0-9_.-/]`, trimmed of leading and trailing
+/// `.` / `/` (and trailing `-`), dropping stopwords, pure numbers and 1-character tokens.
+fn tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/')))
+        .map(|t| t.trim_matches(|c| c == '.' || c == '/').trim_end_matches('-').to_lowercase())
+        .filter(|t| {
+            t.chars().count() >= 2
+                && t.chars().any(|c| c.is_ascii_alphabetic())
+                && !t.chars().all(|c| c == '-')
+                && !STOPWORDS.contains(&t.as_str())
+        })
+        .collect()
+}
+
+/// The distinctive terms of `item`, with their kind, in order of appearance: words of code
+/// spans and fenced code, flags anywhere in the text, the item's command / script / path
+/// references, and quoted strings. Plain prose words are not terms.
+pub fn classified_terms(item: &Item) -> Vec<(String, TermKind)> {
+    use crate::steering::RefKind;
+    let mut out: Vec<(String, TermKind)> = Vec::new();
+    let mut add = |t: String, k: TermKind| {
+        if !out.iter().any(|(o, _)| *o == t) {
+            out.push((t, k));
+        }
+    };
+    let word_kind = |t: &str| {
+        if t.starts_with('-') {
+            TermKind::Flag
+        } else {
+            TermKind::Word
+        }
+    };
+
+    // Code: fenced blocks, then inline spans outside them. `<placeholders>` are not terms.
+    let placeholder = regex::Regex::new(r"<[^<>\s][^<>]*>").expect("valid regex");
+    let mut prose = String::new();
+    let mut in_fence = false;
+    for line in item.text.lines() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            for t in tokens(&placeholder.replace_all(line, " ")) {
+                let k = word_kind(&t);
+                add(t, k);
+            }
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    let span = regex::Regex::new(r"`([^`\n]+)`").expect("valid regex");
+    for c in span.captures_iter(&prose) {
+        for t in tokens(&placeholder.replace_all(&c[1], " ")) {
+            let k = word_kind(&t);
+            add(t, k);
+        }
+    }
+    let flag = regex::Regex::new(r"(?:^|[\s(\[,])(--?[A-Za-z][A-Za-z0-9-]*)").expect("valid regex");
+    for c in flag.captures_iter(&prose) {
+        add(c[1].to_lowercase(), TermKind::Flag);
+    }
+    for r in &item.refs {
+        let kind = match r.kind {
+            RefKind::Path => TermKind::Path,
+            RefKind::Script | RefKind::Command | RefKind::MakeTarget | RefKind::NpmScript | RefKind::Skill => {
+                TermKind::Word
+            }
+            RefKind::Url => continue,
+        };
+        let v = r.value.trim().trim_matches('/').to_lowercase();
+        if tokens(&v).is_empty() {
+            continue;
+        }
+        if v.contains(char::is_whitespace) {
+            for t in tokens(&v) {
+                let k = word_kind(&t);
+                add(t, k);
+            }
+        } else if kind == TermKind::Path || v.contains('/') {
+            // Keep a path whole: overlap also matches its file name.
+            add(v, TermKind::Path);
+        } else {
+            add(v, kind);
+        }
+    }
+    let quoted = regex::Regex::new(r#""([^"\n]{2,80})"|“([^”\n]{2,80})”"#).expect("valid regex");
+    for c in quoted.captures_iter(&prose) {
+        let q = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()).unwrap_or("");
+        let toks = tokens(q);
+        match toks.len() {
+            0 => {}
+            1 => add(toks[0].clone(), word_kind(&toks[0])),
+            _ => add(q.trim().to_lowercase(), TermKind::Phrase),
+        }
+    }
+    out
+}
+
+/// The distinctive terms of `item` (see [`classified_terms`]).
+pub fn item_terms(item: &Item) -> Vec<String> {
+    classified_terms(item).into_iter().map(|(t, _)| t).collect()
+}
+
+/// Every string an assertion of `test` checks: tool names, parameter patterns (all call
+/// forms and ordering references), file globs and patterns, `in_agent`, and stdout review
+/// text.
+pub fn assertion_texts(test: &Test) -> Vec<String> {
+    let mut out = Vec::new();
+    let params = |out: &mut Vec<String>, p: Option<&std::collections::HashMap<String, String>>| {
+        if let Some(p) = p {
+            out.extend(p.values().cloned());
+        }
+    };
+    for a in &test.assertions {
+        if let Some(t) = &a.tool {
+            out.extend(t.as_vec().into_iter().cloned());
+        }
+        params(&mut out, a.params.as_ref());
+        params(&mut out, a.first_call_params.as_ref());
+        params(&mut out, a.last_call_params.as_ref());
+        for p in a.nth_call_params.iter().flat_map(|m| m.values()) {
+            params(&mut out, Some(p));
+        }
+        for o in [&a.called_after, &a.called_before].into_iter().flatten() {
+            out.extend(o.tool().as_vec().into_iter().cloned());
+            params(&mut out, o.params());
+        }
+        if let Some(s) = &a.stdout {
+            out.push(s.review.clone());
+        }
+        out.extend(
+            [&a.file_changed, &a.file_unchanged, &a.file_read, &a.file_not_read, &a.in_agent]
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        if let Some(fc) = &a.file_contains {
+            out.push(fc.path.clone());
+            out.push(fc.pattern.clone());
+        }
+    }
+    out
+}
+
+/// The terms of `terms` that `texts` (assertion strings) mention. A single-word term matches
+/// an assertion token (regex escapes like `\.` are undone first, and path tokens also count
+/// by each segment); a path also matches by its file name; a phrase or path matches as a
+/// substring.
+pub fn overlap(terms: &[String], texts: &[String]) -> Vec<String> {
+    // Regex class escapes (`\b`, `\s`, ...) separate words; escaped punctuation is literal.
+    let class = regex::Regex::new(r"\\[bBsSdDwWAzZ]").expect("valid regex");
+    let lowered: Vec<String> = texts
+        .iter()
+        .map(|t| {
+            class.replace_all(t, " ").replace("\\.", ".").replace("\\-", "-").replace("\\/", "/").to_lowercase()
+        })
+        .collect();
+    let mut vocab = std::collections::HashSet::new();
+    for t in &lowered {
+        for tok in tokens(t) {
+            if tok.contains('/') {
+                vocab.extend(tok.split('/').filter(|s| !s.is_empty()).map(str::to_string));
+            }
+            vocab.insert(tok);
+        }
+    }
+    terms
+        .iter()
+        .filter(|term| {
+            if term.contains(char::is_whitespace) || term.contains('/') {
+                let base = term.rsplit('/').next().unwrap_or(term);
+                lowered.iter().any(|t| t.contains(term.as_str())) || (!base.contains(' ') && vocab.contains(base))
+            } else {
+                vocab.contains(term.as_str())
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// [`overlap`] of `terms` with the assertions of `tests` (repo-relative, under `root`).
+/// Tests that fail to load are skipped (coverage already warned about them).
+pub fn assertion_overlap(root: &Path, tests: &[TestRef], terms: &[String]) -> Vec<String> {
+    let mut texts = Vec::new();
+    for t in tests {
+        if let Ok(test) = crate::yaml::load_test(&root.join(&t.test_path)) {
+            texts.extend(assertion_texts(&test));
+        }
+    }
+    overlap(terms, &texts)
+}
+
+fn overlap_line(terms: &[String], overlap: &[String]) -> String {
+    if terms.is_empty() {
+        "assertion overlap: the item names no code, flags, commands or quoted strings".into()
+    } else if overlap.is_empty() {
+        format!("assertion overlap: none (the item names {})", fmt_terms(terms))
+    } else {
+        format!("assertion overlap: {} (of {} terms the item names)", fmt_terms(overlap), terms.len())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// --dry-run
+// ---------------------------------------------------------------------------
+
+/// One covering test in a [`PrunePlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedTest {
+    /// Repo-relative test path.
+    pub test: PathBuf,
+    pub name: String,
+    /// Why the test cannot vouch for the item, known before any runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cannot_vouch: Option<String>,
+    /// Cached passes / runs per arm (at most `runs` of them).
+    pub base: Option<Count>,
+    pub without: Option<Count>,
+    pub variant: Option<Count>,
+    /// `sensitive`, `flaky`, `undetected` (from cached runs) or `unknown`.
+    pub sensitivity: String,
+    /// Most new runs this test needs (fewer if it turns out not to be sensitive).
+    pub planned_runs: u32,
+}
+
+/// What `aptitude prune --dry-run` reports: coverage, cache state, overlap and run count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunePlan {
+    pub target: Target,
+    /// Runs per run kind.
+    pub runs: u32,
+    pub tests: Vec<PlannedTest>,
+    pub item_terms: Vec<String>,
+    pub assertion_overlap: Vec<String>,
+    /// Most new agent runs a real prune would start.
+    pub planned_runs: u32,
+    /// Runs a real prune would reuse from the cache.
+    pub cached_runs: u32,
+    pub warnings: Vec<String>,
+}
+
+/// Plan the experiment for `item_id` without running anything.
+pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &PruneOptions) -> Result<PrunePlan> {
+    if opts.runs == 0 {
+        bail!("--runs must be at least 1");
+    }
+    let root = root.canonicalize().with_context(|| format!("Repo root not found: {}", root.display()))?;
+    let item = model.item(item_id).with_context(|| format!("no item with id `{item_id}`"))?;
+    let (cov, warnings) = coverage::build(&root, &opts.config, model)?;
+    let tests = cov.covers(&item.source).to_vec();
+    let item_terms = item_terms(item);
+    let cache = Cache::load(opts.cache_path.as_deref());
+    let n = opts.runs as usize;
+
+    let mut planned = Vec::new();
+    for t in &tests {
+        let mut p = PlannedTest {
+            test: t.test_path.clone(),
+            name: t.name.clone(),
+            cannot_vouch: None,
+            base: None,
+            without: None,
+            variant: None,
+            sensitivity: "unknown".into(),
+            planned_runs: 0,
+        };
+        let setup = match setup_test(model, &root, item, t, opts) {
+            Ok(Ok(s)) => s,
+            Ok(Err(reason)) => {
+                p.cannot_vouch = Some(reason);
+                planned.push(p);
+                continue;
+            }
+            Err(e) => {
+                p.cannot_vouch = Some(format!("{e:#}"));
+                planned.push(p);
+                continue;
+            }
+        };
+        let cached = |k: RunKind| {
+            let r = cache.runs(&setup.keys[k as usize]);
+            r[..r.len().min(n)].to_vec()
+        };
+        let (b, w, v) = (cached(RunKind::Base), cached(RunKind::Without), cached(RunKind::Variant));
+        let some = |r: &[RunRecord]| (!r.is_empty()).then(|| Count::of(r));
+        (p.base, p.without, p.variant) = (some(&b), some(&w), some(&v));
+        let missing = |r: &[RunRecord]| (n - r.len()) as u32;
+        if b.len() == n && !base_reliable(Count::of(&b)) {
+            p.sensitivity = "flaky".into();
+        } else if b.len() == n && w.len() == n {
+            match sensitivity(Count::of(&b), Count::of(&w)) {
+                Sensitivity::Sensitive => {
+                    p.sensitivity = "sensitive".into();
+                    p.planned_runs = missing(&v);
+                }
+                _ => p.sensitivity = "undetected".into(),
+            }
+        } else {
+            p.planned_runs = missing(&b) + missing(&w) + missing(&v);
+        }
+        planned.push(p);
+    }
+    let cached_runs = planned
+        .iter()
+        .map(|p| [p.base, p.without, p.variant].iter().flatten().map(|c| c.runs).sum::<u32>())
+        .sum();
+    Ok(PrunePlan {
+        target: Target { id: item.id.clone(), source: item.source.clone(), lines: item.lines, text: item.text.clone() },
+        runs: opts.runs,
+        planned_runs: planned.iter().map(|p| p.planned_runs).sum(),
+        cached_runs,
+        tests: planned,
+        assertion_overlap: assertion_overlap(&root, &tests, &item_terms),
+        item_terms,
+        warnings,
+    })
+}
+
+/// Text rendering of a [`PrunePlan`].
+pub fn render_plan_text(p: &PrunePlan) -> String {
+    let mut s = String::new();
+    let (a, b) = p.target.lines;
+    let loc = if a == b { format!("{}:{a}", p.target.source.display()) } else { format!("{}:{a}-{b}", p.target.source.display()) };
+    s.push_str(&format!("{loc}  {}\n", first_line(&p.target.text)));
+    s.push_str("  dry run: nothing was run\n");
+    if p.tests.is_empty() {
+        s.push_str(&format!("  coverage: no aptitude test covers {}\n", p.target.source.display()));
+        s.push_str(&add_test_hint(&p.target.source));
+    } else {
+        s.push_str(&format!("  coverage: {} test(s)\n", p.tests.len()));
+        s.push_str(&format!("  {}\n", overlap_line(&p.item_terms, &p.assertion_overlap)));
+        s.push_str("\n  test                                      as-is  without  variant  cache state       planned\n");
+        let c = |c: &Option<Count>| c.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        for t in &p.tests {
+            let state = match &t.cannot_vouch {
+                Some(r) => format!("cannot vouch: {r}"),
+                None => format!("{:<16}  {:>7}", t.sensitivity, t.planned_runs),
+            };
+            s.push_str(&format!(
+                "  {:<40}  {:>5}  {:>7}  {:>7}  {state}\n",
+                t.test.display(),
+                c(&t.base),
+                c(&t.without),
+                c(&t.variant)
+            ));
+        }
+    }
+    for w in &p.warnings {
+        s.push_str(&format!("  warning: {w}\n"));
+    }
+    s.push_str(&format!(
+        "\n  planned: up to {} new runs ({} per arm), {} cached\n",
+        p.planned_runs, p.runs, p.cached_runs
+    ));
+    s
+}
+
+// ---------------------------------------------------------------------------
+// --suggest-test
+// ---------------------------------------------------------------------------
+
+/// `s` as a double-quoted YAML scalar.
+fn yaml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Most assertion stubs a suggested test gets.
+const MAX_STUBS: usize = 8;
+
+/// A test YAML skeleton for `item_id` (no LLM): the first covering test's agent, fixture,
+/// `context:` and `agent_args`, a TODO name and prompt, and one assertion stub per term the
+/// item names. Without a covering test, the context entry is a TODO copying the item's file.
+pub fn suggest_test(model: &SteeringModel, root: &Path, item_id: &str, config: &Config) -> Result<String> {
+    let root = root.canonicalize().with_context(|| format!("Repo root not found: {}", root.display()))?;
+    let item = model.item(item_id).with_context(|| format!("no item with id `{item_id}`"))?;
+    let (cov, _) = coverage::build(&root, config, model)?;
+    let covering = cov.covers(&item.source).first().cloned();
+    let (a, b) = item.lines;
+    let loc = if a == b { format!("{}:{a}", item.source.display()) } else { format!("{}:{a}-{b}", item.source.display()) };
+
+    let mut y = format!("# Suggested by `aptitude prune --suggest-test` for {loc} ({}).\n", item.id);
+    y.push_str("# Fill in the TODOs. The test must pass as-is and fail with `aptitude run --without-context`.\n");
+    let loaded = covering.as_ref().and_then(|t| {
+        crate::yaml::load_test_with_options(&root.join(&t.test_path)).ok().map(|(test, o)| (t, test, o))
+    });
+    match &loaded {
+        Some((t, ..)) => y.push_str(&format!(
+            "# Save it next to {} so the fixture and context paths below resolve.\n",
+            t.test_path.display()
+        )),
+        None => y.push_str(&format!(
+            "# No test covers {} yet: save it as tests/<name>/test.aptitude.yaml.\n",
+            item.source.display()
+        )),
+    }
+    y.push_str(&format!("name: {}\n", yaml_str(&format!("TODO: the behavior {loc} asks for"))));
+    y.push_str(&format!("prompt: {}\n", yaml_str(&format!("TODO: a task where {loc} matters"))));
+    match &loaded {
+        Some((_, test, o)) => {
+            if let Some(agent) = &test.agent {
+                y.push_str(&format!("agent: {}\n", yaml_str(agent)));
+            }
+            if let Some(f) = &o.fixture {
+                y.push_str(&format!("fixture: {}\n", yaml_str(&f.to_string_lossy())));
+            }
+            if !o.context.is_empty() {
+                y.push_str("context:\n");
+                for e in &o.context {
+                    let line = match e {
+                        ContextEntry::Path(p) => yaml_str(&p.to_string_lossy()),
+                        ContextEntry::Replace { path, without } => format!(
+                            "{{ path: {}, without: {} }}",
+                            yaml_str(&path.to_string_lossy()),
+                            yaml_str(&without.to_string_lossy())
+                        ),
+                        ContextEntry::From { path, from } => format!(
+                            "{{ path: {}, from: {} }}",
+                            yaml_str(&path.to_string_lossy()),
+                            yaml_str(&from.to_string_lossy())
+                        ),
+                    };
+                    y.push_str(&format!("  - {line}\n"));
+                }
+            }
+            if !o.agent_args.is_empty() {
+                let args: Vec<String> = o.agent_args.iter().map(|a| yaml_str(a)).collect();
+                y.push_str(&format!("agent_args: [{}]\n", args.join(", ")));
+            }
+        }
+        None => {
+            let skill_dir = model
+                .source(&item.source)
+                .filter(|s| matches!(s.kind, SourceKind::Skill | SourceKind::SkillFile))
+                .and_then(|_| item.source.parent());
+            let (ws, src) = match skill_dir {
+                Some(dir) => (
+                    format!(".claude/skills/{}", dir.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+                    dir.display().to_string(),
+                ),
+                None => (
+                    item.source.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+                    item.source.display().to_string(),
+                ),
+            };
+            y.push_str("fixture: \"./fixture\"\n");
+            y.push_str("context:\n");
+            y.push_str(&format!(
+                "  - {{ path: {}, from: {} }}\n",
+                yaml_str(&ws),
+                yaml_str(&format!("TODO: relative path to {src}"))
+            ));
+        }
+    }
+    y.push_str("assertions:\n");
+    let terms = classified_terms(item);
+    if terms.is_empty() {
+        y.push_str("  # The item names no code, flags, commands or quoted strings: assert on what it asks for.\n");
+        y.push_str("  - tool: Bash\n    params: { command: \"TODO\" }\n");
+    }
+    for (term, kind) in terms.iter().take(MAX_STUBS) {
+        y.push_str(&format!("  # from `{term}`\n"));
+        match kind {
+            TermKind::Flag | TermKind::Word => {
+                y.push_str(&format!("  - tool: Bash\n    params: {{ command: {} }}\n", yaml_str(term)))
+            }
+            TermKind::Path => y.push_str(&format!("  - file_read: {}   # or file_changed\n", yaml_str(term))),
+            TermKind::Phrase => y.push_str(&format!(
+                "  - stdout:\n      review: {}\n",
+                yaml_str(&format!("TODO: the reply should reflect \"{term}\""))
+            )),
+        }
+    }
+    if terms.len() > MAX_STUBS {
+        y.push_str(&format!("  # {} more terms not shown\n", terms.len() - MAX_STUBS));
+    }
+    Ok(y)
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,7 +2092,196 @@ mod tests {
             savings: Savings { tokens: 5, per: SavingsUnit::Session },
             stats: RunStats::default(),
             warnings: vec![],
+            item_terms: vec![],
+            assertion_overlap: vec![],
         }
+    }
+
+    fn bullet(text: &str, refs: Vec<crate::steering::Ref>) -> Item {
+        let mut i = item("CLAUDE.md#x/y", 3, text);
+        i.refs = refs;
+        i
+    }
+
+    fn cmd_ref(value: &str, kind: crate::steering::RefKind) -> crate::steering::Ref {
+        crate::steering::Ref {
+            kind,
+            value: value.into(),
+            line: 3,
+            in_fence: false,
+            qualifier: None,
+            resolved: crate::steering::Resolved::Unknown,
+        }
+    }
+
+    #[test]
+    fn item_terms_pick_code_flags_refs_and_quotes() {
+        use crate::steering::RefKind;
+        let i = bullet(
+            "- Add a reminder with `remind add` and pass --at for the time; run `scripts/notify.sh`.\n  Write \"the prompt as an instruction\", not a question.",
+            vec![cmd_ref("scripts/notify.sh", RefKind::Script), cmd_ref("README.md", RefKind::Path)],
+        );
+        let terms = classified_terms(&i);
+        let names: Vec<&str> = terms.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            names,
+            ["remind", "add", "scripts/notify.sh", "--at", "readme.md", "the prompt as an instruction"]
+        );
+        assert!(terms.contains(&("--at".into(), TermKind::Flag)));
+        assert!(terms.contains(&("readme.md".into(), TermKind::Path)));
+        assert!(terms.contains(&("the prompt as an instruction".into(), TermKind::Phrase)));
+        // Plain prose names nothing.
+        assert!(item_terms(&bullet("- Write clean code.", vec![])).is_empty());
+        // Fenced code counts; stopwords and numbers do not.
+        let fenced = bullet("Example:\n```\nremind add --at 3pm \"call mom\"\n```", vec![]);
+        assert_eq!(item_terms(&fenced), ["remind", "add", "--at", "3pm", "call", "mom"]);
+    }
+
+    #[test]
+    fn overlap_matches_tokens_paths_and_phrases() {
+        let terms: Vec<String> =
+            ["add", "--at", "scripts/notify.sh", "the prompt as an instruction", "remind"].map(String::from).into();
+        // Regex params: `^pnpm (add|install)` names `add`; `--at\s` names `--at`.
+        let texts = vec!["^pnpm (add|install)".to_string(), "--at\\s+\\d".to_string()];
+        assert_eq!(overlap(&terms, &texts), ["add", "--at"]);
+        // A path matches whole, by file name (escaped), or not at all.
+        assert_eq!(overlap(&terms, &["notify\\.sh".to_string()]), ["scripts/notify.sh"]);
+        assert_eq!(overlap(&terms, &["bash scripts/notify.sh".to_string()]), ["scripts/notify.sh"]);
+        // Phrases match as substrings, case-insensitively; partial words do not match.
+        assert_eq!(
+            overlap(&terms, &["Should write The prompt as an instruction".to_string()]),
+            ["the prompt as an instruction"]
+        );
+        assert!(overlap(&terms, &["address reminders".to_string()]).is_empty());
+        // `\b` and friends separate words rather than gluing onto them.
+        let pnpm: Vec<String> = vec!["pnpm".into(), "test".into()];
+        assert_eq!(overlap(&pnpm, &["\\bpnpm (run )?test\\b".to_string()]), ["pnpm", "test"]);
+        // Placeholders in code are not terms.
+        let i = bullet("- Run scripts with `pnpm <script>` (e.g. `pnpm test`).", vec![]);
+        assert_eq!(item_terms(&i), ["pnpm", "test"]);
+    }
+
+    #[test]
+    fn assertion_texts_cover_every_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.aptitude.yaml");
+        write(
+            &p,
+            "name: T\nprompt: p\nassertions:\n  - tool: Bash\n    params: { command: \"remind add\" }\n  - tool: [Edit, Write]\n    called: false\n    called_after: { tool: Bash, params: { command: \"make check\" } }\n  - file_read: \"docs/**\"\n  - file_contains: { path: README.md, pattern: \"v0\\\\.5\" }\n  - stdout:\n      review: \"mentions the deadline\"\n",
+        );
+        let test = crate::yaml::load_test(&p).unwrap();
+        let texts = assertion_texts(&test);
+        for want in ["Bash", "remind add", "Edit", "make check", "docs/**", "README.md", "v0\\.5", "mentions the deadline"] {
+            assert!(texts.iter().any(|t| t == want), "{want} missing from {texts:?}");
+        }
+    }
+
+    #[test]
+    fn no_change_without_overlap_says_so() {
+        let dir = repo(None);
+        let mut m = model(dir.path());
+        m.items[2].text = "- Pass --at to `remind add`.".into();
+        write(&dir.path().join("CLAUDE.md"), "# slugkit\n\n- Use pnpm.\n- Pass --at to `remind add`.\n");
+        let stub = Stub::new(true, false);
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1, None), &stub, &|_| {}).unwrap();
+        assert!(matches!(r.verdict, Verdict::NoChangeDetected { .. }), "{r:?}");
+        assert_eq!(r.item_terms, ["remind", "add", "--at"]);
+        assert!(r.assertion_overlap.is_empty());
+        let text = render_text(&r);
+        assert!(
+            text.contains(
+                "— no assertion in these tests mentions anything this item names (`remind`, `add`, `--at`); \
+                 the tests may not exercise it"
+            ),
+            "{text}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["assertion_overlap"], serde_json::json!([]));
+        assert_eq!(json["item_terms"][2], "--at");
+
+        // With an assertion naming `remind`, the summary is the plain verdict plus an overlap line.
+        write(
+            &dir.path().join("tests/a/t.aptitude.yaml"),
+            "name: A\nprompt: p\nfixture: fixture\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\nassertions:\n  - tool: Bash\n    params: { command: \"^remind\" }\n",
+        );
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1, None), &stub, &|_| {}).unwrap();
+        assert_eq!(r.assertion_overlap, ["remind"]);
+        let text = render_text(&r);
+        assert!(!text.contains("may not exercise"), "{text}");
+        assert!(text.contains("assertion overlap: `remind` (of 3 terms the item names)"), "{text}");
+    }
+
+    #[test]
+    fn dry_run_reports_cache_state_without_running() {
+        let dir = repo(None);
+        let m = model(dir.path());
+        let cache = dir.path().join(CACHE_PATH);
+        let o = opts(2, Some(cache.clone()));
+        let p = plan(&m, dir.path(), "CLAUDE.md#slugkit/filler", &o).unwrap();
+        assert_eq!(p.planned_runs, 6);
+        assert_eq!(p.cached_runs, 0);
+        assert_eq!(p.tests[0].sensitivity, "unknown");
+        assert!(!cache.exists(), "a dry run must not write the cache");
+
+        // After a real prune of another item, base and without are cached and sensitive:
+        // only the variant is left to run.
+        let stub = Stub::new(true, false);
+        prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &o, &stub, &|_| {}).unwrap();
+        let p = plan(&m, dir.path(), "CLAUDE.md#slugkit/filler", &o).unwrap();
+        assert_eq!((p.planned_runs, p.cached_runs), (2, 4));
+        assert_eq!(p.tests[0].sensitivity, "sensitive");
+        assert_eq!(p.tests[0].base, Some(c(2, 2)));
+        let text = render_plan_text(&p);
+        assert!(text.contains("dry run: nothing was run"), "{text}");
+        assert!(text.contains("planned: up to 2 new runs (2 per arm), 4 cached"), "{text}");
+
+        // A flaky cached base needs no more runs.
+        let stub = Stub::new(false, false);
+        let o3 = opts(2, Some(dir.path().join("other-cache.json")));
+        prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &o3, &stub, &|_| {}).unwrap();
+        let p = plan(&m, dir.path(), "CLAUDE.md#slugkit/filler", &o3).unwrap();
+        assert_eq!((p.tests[0].sensitivity.as_str(), p.planned_runs), ("flaky", 0));
+
+        // No covering test: the add-a-test hint.
+        let empty = tempfile::tempdir().unwrap();
+        write(&empty.path().join("CLAUDE.md"), CLAUDE_MD);
+        let p = plan(&model(empty.path()), empty.path(), "CLAUDE.md#slugkit/pnpm", &o).unwrap();
+        assert!(p.tests.is_empty() && p.planned_runs == 0);
+        assert!(render_plan_text(&p).contains("no aptitude test covers CLAUDE.md"));
+    }
+
+    #[test]
+    fn suggested_test_is_a_loadable_skeleton() {
+        let dir = repo(None);
+        write(
+            &dir.path().join("tests/a/t.aptitude.yaml"),
+            "name: A\nprompt: p\nfixture: fixture\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\nagent_args: [\"--setting-sources\", \"project\"]\nassertions: []\n",
+        );
+        let mut m = model(dir.path());
+        m.items[2].text = "- Pass --at to `remind add`; say \"done for today\".".into();
+        let y = suggest_test(&m, dir.path(), "CLAUDE.md#slugkit/filler", &Config::default()).unwrap();
+        assert!(y.contains("Save it next to tests/a/t.aptitude.yaml"), "{y}");
+        assert!(y.contains("  - { path: \"CLAUDE.md\", from: \"../../CLAUDE.md\" }"), "{y}");
+        assert!(y.contains("agent_args: [\"--setting-sources\", \"project\"]"), "{y}");
+        assert!(y.contains("  - tool: Bash\n    params: { command: \"--at\" }"), "{y}");
+        assert!(y.contains("review: \"TODO: the reply should reflect \\\"done for today\\\"\""), "{y}");
+
+        // It parses as a test file.
+        let p = dir.path().join("tests/a/suggested.aptitude.yaml");
+        write(&p, &y);
+        let (test, o) = crate::yaml::load_test_with_options(&p).unwrap();
+        assert_eq!(test.assertions.len(), 4);
+        assert_eq!(o.agent_args, ["--setting-sources", "project"]);
+
+        // Without coverage: a TODO context entry copying the file.
+        let empty = tempfile::tempdir().unwrap();
+        write(&empty.path().join("CLAUDE.md"), CLAUDE_MD);
+        let y = suggest_test(&model(empty.path()), empty.path(), "CLAUDE.md#slugkit/filler", &Config::default())
+            .unwrap();
+        assert!(y.contains("from: \"TODO: relative path to CLAUDE.md\""), "{y}");
+        assert!(y.contains("command: \"TODO\""), "{y}");
+        // Valid YAML (the TODO `from:` path does not exist yet, so it does not load as a test).
+        serde_yaml::from_str::<serde_yaml::Value>(&y).unwrap();
     }
 
     #[test]

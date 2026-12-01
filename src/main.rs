@@ -10,7 +10,7 @@ use aptitude::output::{OutputConfig, OutputFormatter};
 use aptitude::parser::ToolCall;
 use aptitude::agents::ToolNameMapping;
 use aptitude::cli::{
-    self, hook::HookArgs, lint::LintArgs, model::ModelArgs, prune::PruneArgs, trigger::TriggerArgs,
+    self, check::CheckArgs, hook::HookArgs, lint::LintArgs, model::ModelArgs, prune::PruneArgs, trigger::TriggerArgs,
 };
 use aptitude::report::{AssertionReport, TestReport};
 use aptitude::streaming::{StreamEvent, StreamHandle};
@@ -176,6 +176,9 @@ enum Commands {
     /// Measure how reliably a skill triggers on should / shouldn't prompts
     Trigger(TriggerArgs),
 
+    /// CI / pre-push: lint, then run the tests and trigger prompts for changed steering
+    Check(CheckArgs),
+
     /// Install or remove the PostToolUse hook that lints steering on write
     Hook(HookArgs),
 }
@@ -259,6 +262,7 @@ fn main() -> Result<()> {
         Commands::Lint(args) => exit_with(cli::lint::run(&args)?),
         Commands::Prune(args) => exit_with(cli::prune::run(&args)?),
         Commands::Trigger(args) => exit_with(cli::trigger::run(&args)?),
+        Commands::Check(args) => exit_with(cli::check::run(&args)?),
         Commands::Hook(args) => exit_with(cli::hook::run(&args)?),
     }
 

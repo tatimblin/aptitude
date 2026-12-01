@@ -222,6 +222,11 @@ are never confused with someone's style.
   rule is unneeded or no test exercises it. So:
   - A test only counts if it is sensitive: it passes with the steering and fails without it.
   - Results are worded as "no change detected in N/N runs", never "not needed".
+  - Before any run, prune reports the *assertion overlap*: the item's distinctive terms
+    (code spans, flags, commands, paths, quoted strings; stopwords ignored) that appear in
+    the covering tests' assertions (params, file globs, stdout review text). "No change
+    detected" with an empty overlap says the tests may not exercise the item: a fact about
+    the tests, not a judgment of the item.
   - Each test is judged on its own, and flaky tests are set aside.
   - A set of cuts is run together once before it is proposed, to catch rules that back each
     other up.
@@ -233,7 +238,8 @@ are never confused with someone's style.
 | Command | Does |
 |---|---|
 | `aptitude lint [paths]` | Static and cost rules; fast, no agent runs |
-| `aptitude prune` | Experiment rules; proposes edits, applies on confirm |
+| `aptitude prune` | Experiment rules; proposes edits, applies on confirm. `--dry-run` prints coverage, cached sensitivity, assertion overlap and planned runs; `--suggest-test` prints a test skeleton for the item (no LLM) |
+| `aptitude check` | CI / pre-push: lint, then the tests covering steering changed since a base (`--changed[=<base>]`, default merge-base with `origin/HEAD`, `main` or `master`) and trigger prompts of changed skills. Exit 1 on lint errors or failing tests; trigger rates fail only against your `trigger.min_should` / `trigger.max_should_not` |
 | `aptitude model` | Prints the steering model: a summary (always-loaded files, one line per skill, other sources, always-loaded total); `--files` lists every file; `--json` the full model |
 | `aptitude hook install` | Lint on steering writes |
 | `aptitude run` | Existing test runner, unchanged |

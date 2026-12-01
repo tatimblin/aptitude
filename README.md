@@ -136,7 +136,9 @@ aptitude model [path] [--files] [--json]       # what steering exists, when it l
 aptitude lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R]
 aptitude hook install                          # lint steering as the agent edits it
 aptitude prune <file:line | item-id> [--runs N] [--apply]   # does removing it change behavior?
+aptitude prune <file:line> --dry-run | --suggest-test        # plan / test skeleton, no runs
 aptitude trigger <skill> [--generate | --from-logs] [--runs N] [--with-siblings]
+aptitude check [--changed[=<base>]] [--no-run] [--json]      # CI / pre-push
 ```
 
 - `lint` runs fact rules by default (stale paths and scripts, duplicates, orphaned skill
@@ -148,8 +150,19 @@ aptitude trigger <skill> [--generate | --from-logs] [--runs N] [--with-siblings]
   new problems in that file right away, and usually fixes them. It writes the portable
   `aptitude lint --hook` when `aptitude` is on your PATH (`--absolute` for this binary's path).
 - `prune` removes one item, runs the tests that cover it with and without it, and reports
-  what changed. It never claims more than it measured.
+  what changed. It never claims more than it measured. Before any run it also reports the
+  *assertion overlap*: which terms the item names (code spans, flags, commands, paths,
+  quoted strings) appear in the covering tests' assertions. "No change detected" with no
+  overlap means the tests may not exercise the item at all. `--dry-run` prints coverage,
+  cached sensitivity, overlap and the planned run count; `--suggest-test` prints a test
+  skeleton with assertion stubs for the item's terms.
 - `trigger` measures how often a skill fires for prompts that should and shouldn't use it.
+- `check` is the CI / pre-push command: lint, then run the tests that cover steering changed
+  since `<base>` (default: the merge-base with `origin/HEAD`, `main` or `master`; everything
+  without `--changed`) and the trigger prompts of changed skills. It exits 1 on lint errors,
+  a failing test, or a trigger rate outside `trigger.min_should` / `trigger.max_should_not`
+  (rates between 0 and 1, unset by default: rates are reported, never judged, until you set
+  them). `--no-run` prints what would run.
 
 See `docs/design/steering-lint.md` for the design.
 

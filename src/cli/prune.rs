@@ -23,6 +23,15 @@ pub struct PruneArgs {
     /// Print the result as JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Print coverage, cached sensitivity, assertion overlap and the planned run count;
+    /// run nothing
+    #[arg(long, conflicts_with = "apply")]
+    pub dry_run: bool,
+
+    /// Print a test YAML skeleton for the item to stdout (no LLM, no runs)
+    #[arg(long, conflicts_with_all = ["apply", "dry_run", "json"])]
+    pub suggest_test: bool,
 }
 
 /// The repo root for `cwd`: the directory of the nearest `.aptitude.yaml` inside the git
@@ -53,6 +62,19 @@ pub fn run(args: &PruneArgs) -> anyhow::Result<i32> {
         config: config.clone(),
         cache_path: Some(root.join(prune::CACHE_PATH)),
     };
+    if args.suggest_test {
+        print!("{}", prune::suggest_test(&model, &root, &item.id, &opts.config)?);
+        return Ok(0);
+    }
+    if args.dry_run {
+        let plan = prune::plan(&model, &root, &item.id, &opts)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        } else {
+            print!("{}", prune::render_plan_text(&plan));
+        }
+        return Ok(0);
+    }
     let runner = LiveRunner { config };
     let report = prune::prune(&model, &root, &item.id, &opts, &runner, &|line| eprintln!("  {line}"))?;
 

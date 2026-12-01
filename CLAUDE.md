@@ -58,7 +58,10 @@ cargo run -- model [path] [--files] [--json]
 cargo run -- lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R] [--hook]
 cargo run -- hook install|uninstall [--user] [--absolute]   # bare `aptitude` if on PATH
 cargo run -- prune <file:line | item-id> [--runs N] [--model M] [--apply] [--json]
+#   [--dry-run]  coverage, cached sensitivity, assertion overlap, planned runs; no runs
+#   [--suggest-test]  test YAML skeleton for the item on stdout (no LLM)
 cargo run -- trigger <skill> [--all] [--generate | --from-logs] [--runs N] [--with-siblings]
+cargo run -- check [--changed[=<base>]] [--no-run] [--json]   # lint + tests/triggers for changed steering
 ```
 
 Agent resolution order for `run`: `--agent` flag > test file `agent:` field > default (`claude`).
@@ -125,10 +128,13 @@ assertions are written against canonical names regardless of which agent produce
   `rules/` holds the built-ins (facts on by default; opinions in `aptitude:suggested` or
   by name only: `misplaced`, `prose-deny`, `conflict`).
 - **experiment/** — `coverage` (tests' `context:` → sources), `edit` (typed edits → transforms),
-  `prune` (sensitivity check, variant runs, cached per-test verdicts).
+  `prune` (sensitivity check, variant runs, cached per-test verdicts; assertion overlap of
+  the item's terms with the covering tests' assertions; `--dry-run` plan; `--suggest-test`).
 - **trigger/** — skill trigger rates: prompts file, `--generate`, `--from-logs` mining, runs.
 - **cli/** — one module per steering subcommand; `lint_hook.rs` is the PostToolUse hook
-  (pre-edit baseline from `originalFile`, never runs script rules, exits 0 on any error).
+  (pre-edit baseline from `originalFile`, never runs script rules, exits 0 on any error);
+  `check.rs` is `aptitude check` (base detection via git, changed files → tests via
+  coverage, a `CheckRunner` trait so selection and exit codes are tested with stubs).
 
 Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.
 

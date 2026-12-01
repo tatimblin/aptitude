@@ -270,8 +270,8 @@ enum Match {
     Skip,
     /// No line matches.
     None,
-    /// Several lines tie for the best match.
-    Tie,
+    /// Several lines tie for the best match: `(source index, 1-based line)` of each.
+    Tie(Vec<(usize, u32)>),
     /// `(source index, 1-based line)`: one line, or (plain commands) one per prescribed
     /// simple command of the call.
     Lines(Vec<(usize, u32)>),
@@ -283,7 +283,7 @@ fn unique_best(mut cands: Vec<(u32, usize, u32)>) -> Match {
     cands.dedup();
     let Some(&(best, s, l)) = cands.last() else { return Match::None };
     if cands.iter().filter(|c| c.0 == best).count() > 1 {
-        Match::Tie
+        Match::Tie(cands.iter().filter(|c| c.0 == best).map(|c| (c.1, c.2)).collect())
     } else {
         Match::Lines(vec![(s, l)])
     }
@@ -428,13 +428,13 @@ fn bash_match(ix: &Index, active: &[usize], cmd: &str) -> Match {
                     }
                 }
             }
-            Match::Tie => tie = true,
+            Match::Tie(_) => tie = true,
             _ => {}
         }
     }
     match (matched.is_empty(), tie) {
         (false, _) => Match::Lines(matched),
-        (true, true) => Match::Tie,
+        (true, true) => Match::Tie(Vec::new()),
         (true, false) => Match::None,
     }
 }
@@ -482,6 +482,39 @@ fn path_match(ix: &Index, active: &[usize], target: &str, s: &Session) -> Match 
         }
     }
     unique_best(cands)
+}
+
+/// The enclosing markdown headings of line `l` (1-based) in `src`: `(level, line)`, outermost
+/// first. Lines inside code blocks are never headings.
+fn heading_path(src: &Src, l: u32) -> Vec<(usize, u32)> {
+    let mut path: Vec<(usize, u32)> = Vec::new();
+    for (i, text) in src.lines.iter().enumerate().take(l as usize) {
+        if src.code.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let level = text.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&level) && text[level..].starts_with(' ') {
+            path.retain(|&(lv, _)| lv < level);
+            path.push((level, i as u32 + 1));
+        }
+    }
+    path
+}
+
+/// For lines tied in one source: the line of the deepest heading enclosing them all, if any.
+/// Lines in different sources have no common heading.
+fn common_heading(ix: &Index, tied: &[(usize, u32)]) -> Option<(usize, u32)> {
+    let (&(a, first), rest) = tied.split_first()?;
+    if rest.iter().any(|&(b, _)| b != a) {
+        return None;
+    }
+    let mut common = heading_path(&ix.srcs[a], first);
+    for &(_, l) in rest {
+        let p = heading_path(&ix.srcs[a], l);
+        let n = common.iter().zip(&p).take_while(|(x, y)| x == y).count();
+        common.truncate(n);
+    }
+    common.last().map(|&(_, line)| (a, line))
 }
 
 /// API calls strictly after `ts`, up to the next compaction after `ts` (or the end).
@@ -567,7 +600,7 @@ fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
                 out.considered += 1;
                 out.unattributed += 1;
             }
-            Match::Tie => {
+            Match::Tie(_) => {
                 out.considered += 1;
                 out.unattributed += 1;
                 out.ties += 1;
@@ -599,8 +632,13 @@ fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
                             active.iter().copied().filter(|&a| ix.srcs[a].skill_dir == src.skill_dir).collect();
                         let invoked = same.iter().any(|&a| ix.srcs[a].kind == SourceKind::Skill);
                         if invoked {
-                            if let Match::Lines(v) = path_match(ix, &same, &target_path(c, cwd).unwrap_or_default(), s) {
-                                let (a, l) = v[0];
+                            let edge = match path_match(ix, &same, &target_path(c, cwd).unwrap_or_default(), s) {
+                                Match::Lines(v) => Some(v[0]),
+                                // Tied lines of one file: the closest heading enclosing them all.
+                                Match::Tie(v) => common_heading(ix, &v),
+                                _ => None,
+                            };
+                            if let Some((a, l)) = edge {
                                 *out.edges.entry((ix.srcs[a].key.clone(), l, src.key.clone())).or_insert(0) += 1;
                             }
                         }
@@ -784,7 +822,11 @@ mod tests {
         assert_eq!((a.unattributed, a.ties), (1, 1), "b.md is named on two lines");
         assert_eq!(hits(&a, "skills/foo/SKILL.md", 12).actions, 1);
         let edges: Vec<_> = a.edges.iter().map(|((f, l, t), n)| (f.as_str(), *l, t.as_str(), *n)).collect();
-        assert_eq!(edges, [("skills/foo/SKILL.md", 12, "skills/foo/references/a.md", 1)]);
+        // b.md's two naming lines tie: its edge goes to the heading enclosing both (`# Foo`).
+        assert_eq!(
+            edges,
+            [("skills/foo/SKILL.md", 5, "skills/foo/references/b.md", 1), ("skills/foo/SKILL.md", 12, "skills/foo/references/a.md", 1)]
+        );
     }
 
     #[test]

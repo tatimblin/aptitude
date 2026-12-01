@@ -83,6 +83,7 @@ impl RunFlags {
             disallowed_tools: list(&self.disallowed_tools),
             model: self.model.clone(),
             agent_args: self.agent_args.clone(),
+            ..Default::default()
         }
     }
 }

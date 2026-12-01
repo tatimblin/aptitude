@@ -131,7 +131,9 @@ pub fn run_with(payload: &str, build: BuildFn, debug: bool) -> i32 {
 }
 
 /// Evaluate one hook payload: `Some(stderr report)` if the edit introduced warning/error
-/// findings, `None` if there is nothing to say.
+/// findings (followed by the configured `hook.note`, if any), or, with
+/// `hook.note_always`, the note alone when a steering file was edited without findings.
+/// `None` if there is nothing to say.
 pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>> {
     let input = HookInput::parse(payload)?;
     let original = input.original_file().map(|s| s.as_bytes().to_vec());
@@ -156,8 +158,17 @@ pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>>
     if !maybe_steering(&root, &rel, &cfg.steering.include) {
         return Ok(None);
     }
-    let diags = new_findings(&root, &rel, original.as_deref(), &cfg, cfg_path.as_deref(), build)?;
-    Ok((!diags.is_empty()).then(|| render(&rel, &diags)))
+    let Some(diags) = findings_if_steering(&root, &rel, original.as_deref(), &cfg, cfg_path.as_deref(), build)?
+    else {
+        return Ok(None);
+    };
+    let note = cfg.hook.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    Ok(match (diags.is_empty(), note) {
+        (false, Some(n)) => Some(format!("{}{n}\n", render(&rel, &diags))),
+        (false, None) => Some(render(&rel, &diags)),
+        (true, Some(n)) if cfg.hook.note_always => Some(format!("{n}\n")),
+        (true, _) => None,
+    })
 }
 
 /// Cheap pre-check (no model build): could `rel` (repo-relative) be a steering source?
@@ -199,17 +210,29 @@ pub fn new_findings(
     cfg_path: Option<&Path>,
     build: BuildFn,
 ) -> anyhow::Result<Vec<Diagnostic>> {
+    Ok(findings_if_steering(root, rel, original, cfg, cfg_path, build)?.unwrap_or_default())
+}
+
+/// [`new_findings`], or `None` if `rel` is not a steering source.
+fn findings_if_steering(
+    root: &Path,
+    rel: &Path,
+    original: Option<&[u8]>,
+    cfg: &LintConfig,
+    cfg_path: Option<&Path>,
+    build: BuildFn,
+) -> anyhow::Result<Option<Vec<Diagnostic>>> {
     let steering = super::steering_config(root, &cfg.steering);
     let model = build(root, &steering)?;
     if model.source(rel).is_none() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let current = file_findings(&model, cfg, cfg_path, rel)?;
     if current.is_empty() {
-        return Ok(current);
+        return Ok(Some(current));
     }
     let Some(head) = original.map(<[u8]>::to_vec).or_else(|| head_content(root, rel)) else {
-        return Ok(current);
+        return Ok(Some(current));
     };
 
     let tmp = tempfile::tempdir()?;
@@ -227,7 +250,7 @@ pub fn new_findings(
     for d in &before {
         *seen.entry(key(d)).or_default() += 1;
     }
-    Ok(current
+    Ok(Some(current
         .into_iter()
         .filter(|d| match seen.get_mut(&key(d)) {
             Some(n) if *n > 0 => {
@@ -236,7 +259,7 @@ pub fn new_findings(
             }
             _ => true,
         })
-        .collect())
+        .collect()))
 }
 
 /// Lint `model` (without script rules) and keep the warning/error findings in `rel`.
@@ -567,6 +590,34 @@ mod tests {
         assert_eq!(run_with(&p, &failing, false), 0);
         let panicking = |_: &Path, _: &SteeringConfig| -> anyhow::Result<SteeringModel> { panic!("boom") };
         assert_eq!(run_with(&p, &panicking, false), 0);
+    }
+
+    #[test]
+    fn hook_note_is_appended_and_optionally_always_shown() {
+        let (_d, root) = repo();
+        let p = payload(&root.join("CLAUDE.md"), &root);
+
+        // Clean edit, no config: silent.
+        write(&root, "CLAUDE.md", "- fine\n");
+        assert_eq!(evaluate(&p, &mini_build).unwrap(), None);
+
+        // A note is appended to findings, verbatim.
+        write(&root, ".aptitude.yaml", "rules:\n  stale-ref: warning\nhook: { note: \"Check this edit doesn't contradict other rules in the file\" }\n");
+        write(&root, "CLAUDE.md", "- `scripts/old.sh`\n");
+        let out = evaluate(&p, &mini_build).unwrap().unwrap();
+        assert!(out.contains("stale-ref") || out.contains("aptitude lint: CLAUDE.md"), "{out}");
+        assert!(out.ends_with("Check this edit doesn't contradict other rules in the file\n"), "{out}");
+
+        // Without note_always a clean edit stays silent.
+        write(&root, "CLAUDE.md", "- fine\n");
+        assert_eq!(evaluate(&p, &mini_build).unwrap(), None);
+
+        // With note_always: the note alone, exit 2.
+        write(&root, ".aptitude.yaml", "rules:\n  stale-ref: warning\nhook: { note: \"Re-read the file\", note_always: true }\n");
+        assert_eq!(evaluate(&p, &mini_build).unwrap().as_deref(), Some("Re-read the file\n"));
+        assert_eq!(run_with(&p, &mini_build, false), 2);
+        // ...but never for a file that is not steering.
+        assert_eq!(evaluate(&payload(&root.join("src/keep.rs"), &root), &mini_build).unwrap(), None);
     }
 
     fn payload_with_original(file: &Path, cwd: &Path, original: &str) -> String {

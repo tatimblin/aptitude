@@ -78,6 +78,15 @@ pub struct TriggerRunOptions {
     pub siblings: Vec<TriggerSkill>,
     /// Most runs at once (0 = [`MAX_PARALLEL`]).
     pub parallel: usize,
+    /// Let the user's own MCP servers load (`defaults: { mcp: allow }` in `.aptitude.yaml`).
+    /// Default false: runs pass `--strict-mcp-config`.
+    pub allow_mcp: bool,
+    /// Extra runs for each prompt whose first-pass outcome disagreed with its expectation
+    /// (`trigger.confirm_runs`); 0 disables the confirmation pass.
+    pub confirm_runs: u32,
+    /// Spend cap over both passes (0 = none). The first pass is checked by
+    /// [`TriggerPlan::check_budget`]; confirmation runs past the cap are skipped.
+    pub max_runs: u32,
 }
 
 /// One run's result.
@@ -135,16 +144,39 @@ pub fn execute(
         bail!("`claude` is not available on this system");
     }
 
-    let jobs = jobs(plan);
-    let total = jobs.len();
+    let first = jobs(plan);
+    let mut results = run_jobs(&harness, plan, &first, opts, 0, first.len(), on_done);
+
+    // Confirmation pass: rerun every prompt that disagreed with its expectation, so a
+    // single miss is not reported as a property of the prompt.
+    let (confirm, skipped) = confirm_jobs(plan, &results, opts.confirm_runs, opts.max_runs);
+    if !confirm.is_empty() {
+        let total = first.len() + confirm.len();
+        results.extend(run_jobs(&harness, plan, &confirm, opts, first.len(), total, on_done));
+    }
+    let mut report = build_report(plan, &results, opts);
+    report.confirm_skipped = skipped;
+    Ok(report)
+}
+
+/// Run `jobs` up to `opts.parallel` at a time. `on_done` gets `(offset + finished, total)`.
+fn run_jobs(
+    harness: &AgentHarness,
+    plan: &TriggerPlan,
+    jobs: &[Job],
+    opts: &TriggerRunOptions,
+    offset: usize,
+    total: usize,
+    on_done: &(dyn Fn(usize, usize) + Sync),
+) -> Vec<RunResult> {
     let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<RunResult>>> = Mutex::new(vec![None; total]);
+    let done = AtomicUsize::new(offset);
+    let results: Mutex<Vec<Option<RunResult>>> = Mutex::new(vec![None; jobs.len()]);
     let workers = match opts.parallel {
         0 => MAX_PARALLEL,
         n => n,
     }
-    .min(total.max(1));
+    .min(jobs.len().max(1));
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -153,7 +185,7 @@ pub fn execute(
                 let Some(job) = jobs.get(i) else { break };
                 let (skill, _) = &plan.skills[job.skill];
                 let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
-                let outcome = run_once(&harness, skill, prompt, opts).map_err(|e| format!("{e:#}"));
+                let outcome = run_once(harness, skill, prompt, opts).map_err(|e| format!("{e:#}"));
                 results.lock().unwrap()[i] = Some(RunResult {
                     skill: job.skill,
                     kind: job.kind,
@@ -165,8 +197,47 @@ pub fn execute(
         }
     });
 
-    let results: Vec<RunResult> = results.into_inner().unwrap().into_iter().flatten().collect();
-    Ok(build_report(plan, &results, opts))
+    results.into_inner().unwrap().into_iter().flatten().collect()
+}
+
+/// The confirmation jobs: `confirm_runs` more runs of every prompt whose first-pass runs
+/// disagreed with its expectation (a should prompt that missed, a should-not prompt that
+/// triggered). With `max_runs` > 0, prompts that would exceed it (counting the first pass)
+/// are skipped; returns the jobs and the number of prompts skipped.
+fn confirm_jobs(plan: &TriggerPlan, first: &[RunResult], confirm_runs: u32, max_runs: u32) -> (Vec<Job>, u32) {
+    if confirm_runs == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut budget = match max_runs {
+        0 => u64::MAX,
+        n => (n as u64).saturating_sub(first.len() as u64),
+    };
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for (si, (_, p)) in plan.skills.iter().enumerate() {
+        for (kind, list) in [(PromptKind::Should, &p.should), (PromptKind::ShouldNot, &p.should_not)] {
+            for pi in 0..list.len() {
+                let disagreed = first.iter().any(|r| {
+                    r.skill == si
+                        && r.kind == kind
+                        && r.prompt == pi
+                        && r.outcome.as_ref().is_ok_and(|ev| ev.triggered != (kind == PromptKind::Should))
+                });
+                if !disagreed {
+                    continue;
+                }
+                if budget < confirm_runs as u64 {
+                    skipped += 1;
+                    continue;
+                }
+                budget -= confirm_runs as u64;
+                for _ in 0..confirm_runs {
+                    out.push(Job { skill: si, kind, prompt: pi });
+                }
+            }
+        }
+    }
+    (out, skipped)
 }
 
 /// One agent run in a fresh workspace.
@@ -192,6 +263,7 @@ fn run_once(
             "--max-turns".into(),
             opts.max_turns.to_string(),
         ],
+        isolate_mcp: !opts.allow_mcp,
         ..Default::default()
     };
     let config = ExecutionConfig::new()
@@ -276,8 +348,15 @@ pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRun
                     errors: 0,
                     error: None,
                     competitors: BTreeMap::new(),
+                    confirm_runs: 0,
                 };
+                let mut n = 0u32;
                 for r in results.iter().filter(|r| r.skill == si && r.kind == kind && r.prompt == pi) {
+                    // Runs past the first `plan.runs` of a prompt are confirmation runs.
+                    n += 1;
+                    if n > plan.runs {
+                        pr.confirm_runs += 1;
+                    }
                     match &r.outcome {
                         Ok(ev) => {
                             pr.rate.runs += 1;
@@ -322,6 +401,8 @@ pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRun
     }
     TriggerReport {
         runs_per_prompt: plan.runs,
+        confirm_runs: opts.confirm_runs,
+        confirm_skipped: 0,
         model: opts.model.clone(),
         with_siblings: !opts.siblings.is_empty(),
         tokens: skills.iter().map(|s| s.tokens).sum(),
@@ -403,6 +484,56 @@ mod tests {
         assert_eq!(rep.tokens, 50);
         assert!(s.was_listed());
         assert_eq!(s.builtins_listed, vec!["dataviz"]);
+    }
+
+    #[test]
+    fn confirmation_reruns_only_disagreeing_prompts() {
+        let p = plan(2, 2, 3, 1);
+        let ev = |triggered: bool| Ok(RunEvidence { triggered, ..RunEvidence::default() });
+        let r = |kind, prompt, outcome| RunResult { skill: 0, kind, prompt, outcome };
+        let mut first = Vec::new();
+        for _ in 0..3 {
+            first.push(r(PromptKind::Should, 0, ev(true)));
+            first.push(r(PromptKind::ShouldNot, 0, ev(false)));
+            first.push(r(PromptKind::ShouldNot, 1, ev(false)));
+        }
+        // s1: one miss in three; n1 triggered once; an errored run is not a disagreement.
+        first.push(r(PromptKind::Should, 1, ev(true)));
+        first.push(r(PromptKind::Should, 1, ev(true)));
+        first.push(r(PromptKind::Should, 1, ev(false)));
+        first[2] = r(PromptKind::ShouldNot, 1, ev(true));
+        first[0] = r(PromptKind::Should, 0, Err("boom".into()));
+
+        let (jobs, skipped) = confirm_jobs(&p, &first, 2, 0);
+        let keys: Vec<(PromptKind, usize)> = jobs.iter().map(|j| (j.kind, j.prompt)).collect();
+        assert_eq!(
+            keys,
+            [(PromptKind::Should, 1), (PromptKind::Should, 1), (PromptKind::ShouldNot, 1), (PromptKind::ShouldNot, 1)]
+        );
+        assert_eq!(skipped, 0);
+        assert!(confirm_jobs(&p, &first, 0, 0).0.is_empty(), "0 disables");
+        // Cap: 12 first-pass runs, cap 14 leaves room for one prompt's 2 reruns.
+        let (jobs, skipped) = confirm_jobs(&p, &first, 2, 14);
+        assert_eq!((jobs.len(), skipped), (2, 1));
+
+        // The reruns confirm s1 (missed again twice: 2/5, a majority miss) and clear n1.
+        let mut all = first.clone();
+        all.push(r(PromptKind::Should, 1, ev(false)));
+        all.push(r(PromptKind::Should, 1, ev(false)));
+        all.push(r(PromptKind::ShouldNot, 1, ev(false)));
+        all.push(r(PromptKind::ShouldNot, 1, ev(false)));
+        let opts = TriggerRunOptions { confirm_runs: 2, ..Default::default() };
+        let rep = build_report(&p, &all, &opts);
+        let s = &rep.skills[0];
+        let s1 = &s.prompts[1];
+        assert_eq!((s1.rate, s1.confirm_runs), (Rate { triggered: 2, runs: 5 }, 2));
+        assert!(s1.confirmed_miss());
+        let n1 = &s.prompts[3];
+        assert_eq!((n1.rate, n1.confirm_runs), (Rate { triggered: 1, runs: 5 }, 2));
+        assert!(n1.misbehaved() && !n1.confirmed_miss());
+        assert_eq!(s.prompts[0].confirm_runs, 0, "errors count as runs of the first pass");
+        assert_eq!(s.confirmed_misses(PromptKind::Should), 1);
+        assert_eq!(s.confirmed_misses(PromptKind::ShouldNot), 0);
     }
 
     #[test]

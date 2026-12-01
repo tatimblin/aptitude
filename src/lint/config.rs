@@ -27,6 +27,19 @@ pub struct LintConfig {
     pub steering: SteeringConfig,
     /// Settings for `aptitude trigger`.
     pub trigger: TriggerConfig,
+    /// Settings for `aptitude lint --hook`.
+    pub hook: HookConfig,
+}
+
+/// Settings for `aptitude lint --hook`. aptitude adds no text of its own: the note is yours.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookConfig {
+    /// Text appended to the hook's stderr whenever it reports findings, e.g. "Check this edit
+    /// doesn't contradict other rules in the file". Default: none.
+    pub note: Option<String>,
+    /// Also print `note` (alone, exit 2) when a steering file is edited with no findings.
+    pub note_always: bool,
 }
 
 impl Default for LintConfig {
@@ -38,6 +51,7 @@ impl Default for LintConfig {
             prune: PruneConfig::default(),
             steering: SteeringConfig::default(),
             trigger: TriggerConfig::default(),
+            hook: HookConfig::default(),
         }
     }
 }
@@ -82,11 +96,28 @@ pub struct TriggerConfig {
     pub max_turns: u32,
     /// Spend cap: max total agent runs per invocation. Default 60.
     pub max_runs: u32,
+    /// Where each skill's prompts file lives, relative to the directory of `.aptitude.yaml`
+    /// (or the current directory without one). `{skill}` is the skill name. Default
+    /// `tests/{skill}/triggers.yaml`, so the prompts live with the tests and do not ship
+    /// inside the skill.
+    pub prompts: String,
+    /// Extra runs for each prompt whose first-pass outcomes disagreed with its expectation.
+    /// Default 2; 0 disables.
+    pub confirm_runs: u32,
 }
+
+/// Default for [`TriggerConfig::prompts`].
+pub const DEFAULT_PROMPTS_TEMPLATE: &str = "tests/{skill}/triggers.yaml";
 
 impl Default for TriggerConfig {
     fn default() -> Self {
-        Self { runs: 3, max_turns: 3, max_runs: 60 }
+        Self {
+            runs: 3,
+            max_turns: 3,
+            max_runs: 60,
+            prompts: DEFAULT_PROMPTS_TEMPLATE.to_string(),
+            confirm_runs: 2,
+        }
     }
 }
 
@@ -132,6 +163,7 @@ rules:
   emphasis: off
 steering: { chars_per_token: 3.5 }
 trigger: { max_runs: 10 }
+hook: { note: "Check the rest of the file", note_always: true }
 "#;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".aptitude.yaml");
@@ -145,7 +177,12 @@ trigger: { max_runs: 10 }
         assert_eq!(c.prune.counts_as_change, vec!["assertions"]);
         assert_eq!(c.rules.len(), 2);
         assert_eq!(c.steering.chars_per_token, 3.5);
-        assert_eq!(c.trigger, TriggerConfig { runs: 3, max_turns: 3, max_runs: 10 });
+        assert_eq!(c.trigger, TriggerConfig { max_runs: 10, ..TriggerConfig::default() });
+        assert_eq!(c.trigger.prompts, "tests/{skill}/triggers.yaml");
+        assert_eq!(c.trigger.confirm_runs, 2);
+        assert_eq!(c.hook.note.as_deref(), Some("Check the rest of the file"));
+        assert!(c.hook.note_always);
+        assert_eq!(LintConfig::default().hook, HookConfig::default());
 
         // The runner's config still parses the same file.
         let (rc, _) = crate::config::Config::load(&path).unwrap();

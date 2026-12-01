@@ -122,16 +122,26 @@ pub fn execute_test_with_options(
 
     let transforms = workspace_transforms(test_opts, &test_dir, fixture.is_some(), opts, &mut warnings)?;
 
+    // `template:` renders date placeholders in the prompt and the fixture copy, against
+    // one clock reading.
+    let template = test_opts.template.as_ref().filter(|t| t.enabled());
+    let now = crate::template::now_secs();
+    let prompt = match template {
+        Some(_) => crate::template::render(&test.prompt, now),
+        None => test.prompt.clone(),
+    };
+    if template.is_some() && fixture.is_none() {
+        warnings.push("`template:` renders only the prompt without a fixture".to_string());
+    }
+
     let workspace: Option<Workspace> = match &fixture {
         Some(fx) => {
             if opts.workdir.is_some() {
                 warnings.push("--workdir is ignored because the test uses a fixture".to_string());
             }
-            Some(workspace::prepare(
-                fx,
-                &transforms,
-                &prepare_options(&test_path_abs, test_opts, &test_dir, opts),
-            )?)
+            let mut prep = prepare_options(&test_path_abs, test_opts, &test_dir, opts);
+            prep.template = template.map(|t| workspace::TemplateRender { files: t.files(), now });
+            Some(workspace::prepare(fx, &transforms, &prep)?)
         }
         None => {
             if test_opts.git.is_some() {
@@ -169,7 +179,7 @@ pub fn execute_test_with_options(
         .with_working_dir(workdir.clone())
         .with_options(options);
 
-    let run = run_agent(&harness, agent_type, &test.prompt, config, &workdir, workspace.is_some(), opts)?;
+    let run = run_agent(&harness, agent_type, &prompt, config, &workdir, workspace.is_some(), opts)?;
 
     let change_set = match &before {
         Some(before) => {
@@ -267,6 +277,7 @@ fn prepare_options(
         exclude,
         git_init: test_opts.git == Some(GitMode::Init),
         keep: opts.keep_workdir,
+        template: None,
     }
 }
 

@@ -28,6 +28,8 @@ use crate::workspace::Transform;
 /// disallowed_tools: [WebFetch]
 /// model: sonnet
 /// agent_args: [--setting-sources, project]
+/// mcp: allow                  # default isolated: the user's MCP servers stay out
+/// template: true              # render {{today-3d}} etc. in the prompt and fixture files
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -49,6 +51,34 @@ pub struct TestOptions {
     pub model: Option<String>,
     /// Extra raw arguments for the agent CLI (appended after config defaults).
     pub agent_args: Vec<String>,
+    /// `mcp: allow` lets the user's own MCP servers load (default: isolated).
+    pub mcp: Option<crate::config::McpMode>,
+    /// `template: true` renders date placeholders (`{{today-3d}}`, see [`crate::template`])
+    /// in the prompt and every fixture text file; a list of globs limits the files.
+    pub template: Option<TemplateSpec>,
+}
+
+/// The `template:` key: `true` / `false`, or a list of fixture-relative globs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum TemplateSpec {
+    Enabled(bool),
+    Files(Vec<String>),
+}
+
+impl TemplateSpec {
+    /// Whether templating is on.
+    pub fn enabled(&self) -> bool {
+        !matches!(self, TemplateSpec::Enabled(false))
+    }
+
+    /// The globs limiting which files render (`None` = all text files).
+    pub fn files(&self) -> Option<Vec<String>> {
+        match self {
+            TemplateSpec::Files(f) => Some(f.clone()),
+            TemplateSpec::Enabled(_) => None,
+        }
+    }
 }
 
 /// One entry of a test's `context:` list.
@@ -194,6 +224,7 @@ impl TestOptions {
             disallowed_tools: self.disallowed_tools.clone(),
             model: self.model.clone(),
             agent_args: self.agent_args.clone(),
+            mcp: self.mcp,
         }
     }
 
@@ -477,12 +508,31 @@ assertions:
     }
 
     #[test]
+    fn mcp_and_template_keys_parse() {
+        let o = TestOptions::from_yaml("mcp: allow\ntemplate: true\n").unwrap();
+        assert_eq!(o.mcp, Some(crate::config::McpMode::Allow));
+        assert!(!o.run_settings().clone().into_options().isolate_mcp);
+        assert_eq!(o.template, Some(TemplateSpec::Enabled(true)));
+        assert!(o.template.as_ref().unwrap().enabled());
+        assert_eq!(o.template.unwrap().files(), None);
+
+        let o = TestOptions::from_yaml("template: [logs/*.log, notes.md]\n").unwrap();
+        assert_eq!(o.template.as_ref().unwrap().files().unwrap(), ["logs/*.log", "notes.md"]);
+        assert!(o.run_settings().into_options().isolate_mcp, "isolated by default");
+
+        let o = TestOptions::from_yaml("template: false\n").unwrap();
+        assert!(!o.template.unwrap().enabled());
+        assert!(TestOptions::from_yaml("mcp: maybe\n").is_err());
+    }
+
+    #[test]
     fn top_level_keys_match_structs() {
         let mut keys = top_level_keys();
         keys.sort_unstable();
         let mut expected = vec![
             "name", "prompt", "agent", "assertions", "fixture", "context", "git",
             "permission_mode", "allowed_tools", "disallowed_tools", "model", "agent_args",
+            "mcp", "template",
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected, "update docs/yaml-api.md if the key set changed");
@@ -519,6 +569,8 @@ allowed_tools: [Edit]
 disallowed_tools: [WebFetch]
 model: opus
 agent_args: [--verbose]
+mcp: allow
+template: [logs/**]
 assertions: []
 "#;
         check_top_level_keys(yaml).unwrap();

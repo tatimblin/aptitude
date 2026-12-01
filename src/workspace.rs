@@ -91,6 +91,15 @@ pub enum Transform {
     },
 }
 
+/// Which workspace files to render, and against what time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateRender {
+    /// Globs relative to the workspace root; `None` = every text file.
+    pub files: Option<Vec<String>>,
+    /// The time placeholders render against (epoch seconds, UTC).
+    pub now: i64,
+}
+
 /// Options for [`prepare`].
 #[derive(Debug, Clone, Default)]
 pub struct PrepareOptions {
@@ -106,6 +115,9 @@ pub struct PrepareOptions {
     pub git_init: bool,
     /// Keep the directory when the [`Workspace`] is dropped.
     pub keep: bool,
+    /// Render date placeholders (see [`crate::template`]) in the copied files, after the
+    /// transforms and before `git init`.
+    pub template: Option<TemplateRender>,
 }
 
 /// Copy `fixture` into a fresh temp directory and apply `transforms`.
@@ -138,6 +150,9 @@ pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) 
     copy_fixture(&fixture, workspace.path(), &filter)?;
     for t in transforms {
         apply_transform(workspace.path(), t, &filter)?;
+    }
+    if let Some(t) = &opts.template {
+        crate::template::render_tree(workspace.path(), t.files.as_deref(), t.now)?;
     }
     if opts.git_init {
         git_init(workspace.path())?;
@@ -690,6 +705,22 @@ mod tests {
         drop(c);
         assert!(c_path.exists());
         fs::remove_dir_all(&c_path).unwrap();
+    }
+
+    #[test]
+    fn template_renders_the_copy_not_the_fixture() {
+        let fx = fixture();
+        fs::write(fx.path().join("rules.log"), "seen {{today-3d|%Y}} {{other}}").unwrap();
+        fs::write(fx.path().join("CLAUDE.md"), "as of {{today}}").unwrap();
+        let t = TemplateRender { files: Some(vec!["*.log".into()]), now: 0 };
+        let ws = prepare(fx.path(), &[], &PrepareOptions { template: Some(t), ..opts() }).unwrap();
+        assert_eq!(fs::read_to_string(ws.path().join("rules.log")).unwrap(), "seen 1969 {{other}}");
+        assert_eq!(fs::read_to_string(ws.path().join("CLAUDE.md")).unwrap(), "as of {{today}}");
+        assert!(fs::read_to_string(fx.path().join("rules.log")).unwrap().contains("{{today-3d"));
+
+        let t = TemplateRender { files: None, now: 0 };
+        let ws = prepare(fx.path(), &[], &PrepareOptions { template: Some(t), ..opts() }).unwrap();
+        assert_eq!(fs::read_to_string(ws.path().join("CLAUDE.md")).unwrap(), "as of 1970-01-01");
     }
 
     #[test]

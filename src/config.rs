@@ -76,6 +76,23 @@ pub struct RunSettings {
     pub disallowed_tools: Option<Vec<String>>,
     pub model: Option<String>,
     pub agent_args: Vec<String>,
+    /// MCP servers: `isolated` (default) or `allow`. See [`McpMode`].
+    pub mcp: Option<McpMode>,
+}
+
+/// Which MCP servers a run may load.
+///
+/// `isolated` (the default) keeps the user's own servers out of test runs: the claude.ai
+/// connectors of the logged-in account (Gmail, Calendar, Drive, ...) and user-scope servers
+/// load even under `--setting-sources project`. Isolation passes `--strict-mcp-config`, plus
+/// `--mcp-config <workdir>/.mcp.json` when the workspace has one, so the project's own servers
+/// still load. `allow` passes neither flag. Claude only; other agents ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpMode {
+    #[default]
+    Isolated,
+    Allow,
 }
 
 /// The `defaults:` block of `.aptitude.yaml`.
@@ -95,6 +112,9 @@ impl RunSettings {
         }
         if higher.model.is_some() {
             self.model = higher.model.clone();
+        }
+        if higher.mcp.is_some() {
+            self.mcp = higher.mcp;
         }
         self.agent_args.extend(higher.agent_args.iter().cloned());
         self
@@ -117,6 +137,7 @@ impl RunSettings {
             disallowed_tools: self.disallowed_tools.unwrap_or_default(),
             model: self.model,
             extra_args: self.agent_args,
+            isolate_mcp: self.mcp.unwrap_or_default() == McpMode::Isolated,
         }
     }
 }
@@ -260,6 +281,7 @@ mod tests {
             disallowed_tools: Some(vec!["WebFetch".into()]),
             model: Some("haiku".into()),
             agent_args: vec!["--a".into()],
+            mcp: None,
         };
         let test = RunSettings {
             permission_mode: Some("acceptEdits".into()),
@@ -289,6 +311,21 @@ mod tests {
         // An explicitly empty list at a higher layer still replaces.
         let clear = RunSettings { allowed_tools: Some(vec![]), ..Default::default() };
         assert!(RunSettings::resolve(&config, &clear, &none).allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn mcp_isolated_by_default_and_allow_opts_out() {
+        let none = RunSettings::default();
+        assert!(RunSettings::resolve(&none, &none, &none).isolate_mcp);
+        let allow = RunSettings { mcp: Some(McpMode::Allow), ..Default::default() };
+        assert!(!RunSettings::resolve(&allow, &none, &none).isolate_mcp);
+        // A test's `mcp: isolated` overrides a config `allow`.
+        let iso = RunSettings { mcp: Some(McpMode::Isolated), ..Default::default() };
+        assert!(RunSettings::resolve(&allow, &iso, &none).isolate_mcp);
+
+        let config: Config = serde_yaml::from_str("defaults:\n  mcp: allow\n").unwrap();
+        assert_eq!(config.defaults.mcp, Some(McpMode::Allow));
+        assert!(serde_yaml::from_str::<Config>("defaults:\n  mcp: yes-please\n").is_err());
     }
 
     #[test]

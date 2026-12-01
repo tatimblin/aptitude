@@ -9,7 +9,6 @@ use super::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::steering::{Item, Qualifier, Ref, Source, SourceKind, SteeringModel};
 
 mod budget;
-mod conflict;
 mod coverage;
 mod duplicate;
 mod filler;
@@ -25,7 +24,6 @@ mod stale_ref;
 pub(crate) mod testutil;
 
 pub use budget::Budget;
-pub use conflict::Conflict;
 pub use coverage::CoverageRule;
 pub use duplicate::Duplicate;
 pub use filler::Filler;
@@ -53,7 +51,6 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(SkillRepoPath),
         Box::new(CoverageRule),
         Box::new(Duplicate),
-        Box::new(Conflict),
         Box::new(Budget),
         Box::new(Misplaced),
         Box::new(ProseDeny),
@@ -218,7 +215,8 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 12);
+        assert_eq!(rules.len(), 11);
+        assert!(!names.contains("conflict"), "removed: 0% precision on real repos");
         for r in &rules {
             assert!(!r.description().is_empty());
             match r.layer() {

@@ -487,15 +487,18 @@ pub fn render_text(r: &CheckReport) -> String {
     s
 }
 
-/// The prompts file of `skill` (single place to follow the prompts-file location).
-fn prompts_file(skill: &crate::trigger::TriggerSkill) -> PathBuf {
-    crate::trigger::prompts_path(&skill.dir)
+/// The prompts file of `skill` (single place to follow the prompts-file location): the
+/// configured `trigger.prompts` file, else the deprecated in-skill one, else the configured
+/// path (which does not exist).
+fn prompts_file(skill: &crate::trigger::TriggerSkill, loc: &crate::trigger::PromptsLocation) -> PathBuf {
+    loc.existing(skill).unwrap_or_else(|| loc.path(skill))
 }
 
 /// The skills under `root` that are in `model` (so fixture skills are left out).
 fn skill_candidates(
     root: &Path,
     model: &crate::steering::SteeringModel,
+    loc: &crate::trigger::PromptsLocation,
 ) -> anyhow::Result<Vec<SkillCandidate>> {
     let mut out = Vec::new();
     for skill in crate::trigger::find_skills(root)? {
@@ -503,7 +506,7 @@ fn skill_candidates(
             continue;
         }
         let dir = skill.dir.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| skill.dir.clone());
-        let pf = prompts_file(&skill);
+        let pf = prompts_file(&skill, loc);
         let prompts = pf.is_file().then(|| pf.strip_prefix(root).map(Path::to_path_buf).unwrap_or(pf));
         out.push(SkillCandidate { skill, dir, prompts });
     }
@@ -535,7 +538,8 @@ pub fn check_at(
         }
         None => (None, None),
     };
-    let skills = skill_candidates(&root, &model)?;
+    let loc = crate::trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
+    let skills = skill_candidates(&root, &model, &loc)?;
     let selection = select(&model, &coverage, changed.as_deref(), &skills);
     let input = CheckInput { lint, base, selection, thresholds, warnings };
     Ok(execute(&root, input, args.no_run, runner, progress))
@@ -546,8 +550,10 @@ pub fn check_at(
 pub struct LiveCheckRunner {
     /// Runner config (`defaults:`).
     pub config: crate::config::Config,
-    /// `trigger:` settings (runs, max_turns, max_runs).
+    /// `trigger:` settings (runs, max_turns, max_runs, confirm_runs).
     pub trigger: crate::lint::config::TriggerConfig,
+    /// Where the trigger prompts files live.
+    pub prompts: crate::trigger::PromptsLocation,
 }
 
 #[cfg(feature = "yaml")]
@@ -564,7 +570,7 @@ impl CheckRunner for LiveCheckRunner {
         use crate::trigger::{self, TriggerPlan, TriggerRunOptions};
         let mut planned = Vec::new();
         for c in skills {
-            planned.push((c.skill.clone(), trigger::load_prompts(&c.skill)?));
+            planned.push((c.skill.clone(), trigger::load_prompts(&c.skill, &self.prompts)?));
         }
         let plan = TriggerPlan { skills: planned, runs: self.trigger.runs.max(1) };
         eprintln!("{}", plan.describe());
@@ -574,6 +580,9 @@ impl CheckRunner for LiveCheckRunner {
             model: None,
             siblings: Vec::new(),
             parallel: 0,
+            allow_mcp: self.config.defaults.mcp == Some(crate::config::McpMode::Allow),
+            confirm_runs: self.trigger.confirm_runs,
+            max_runs: self.trigger.max_runs,
         };
         let progress = |done: usize, total: usize| {
             eprint!("\r  {done}/{total} trigger runs done");
@@ -590,9 +599,10 @@ impl CheckRunner for LiveCheckRunner {
 pub fn run(args: &CheckArgs) -> anyhow::Result<i32> {
     let cwd = std::env::current_dir()?;
     let root = super::lint::project_root(&cwd);
-    let (cfg, _) = crate::lint::LintConfig::discover(&root)?;
+    let (cfg, cfg_path) = crate::lint::LintConfig::discover(&root)?;
     let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
-    let runner = LiveCheckRunner { config, trigger: cfg.trigger.clone() };
+    let prompts = crate::trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
+    let runner = LiveCheckRunner { config, trigger: cfg.trigger.clone(), prompts };
     let report = check_at(&root, args, &runner, &|l| eprintln!("  {l}"))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -727,6 +737,8 @@ mod tests {
             let (should, should_not) = self.trigger.context("trigger budget exceeded")?;
             Ok(TriggerReport {
                 runs_per_prompt: 3,
+                confirm_runs: 0,
+                confirm_skipped: 0,
                 model: None,
                 with_siblings: false,
                 tokens: 0,

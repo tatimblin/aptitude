@@ -64,9 +64,11 @@ Contents:
 | `disallowed_tools` | no | Tools the agent may not use. |
 | `model` | no | Model override for the agent. |
 | `agent_args` | no | Extra raw arguments for the agent CLI, e.g. `["--setting-sources", "project"]`. |
+| `mcp` | no | `isolated` (default) or `allow`. See [MCP isolation](#mcp-isolation). |
+| `template` | no | `true`, or a list of fixture-relative globs: render date placeholders such as `{{today-3d}}` in the prompt and fixture files. See [Date-relative fixtures](#date-relative-fixtures-template). |
 
 Kiro supports only `model` and `agent_args`; setting any other agent option for
-a Kiro test is an error.
+a Kiro test is an error (`mcp` is ignored for Kiro).
 
 Any other top-level key is an error that names the key and lists the valid
 ones, so a typo such as `fixtrue:` or `permision_mode:` cannot silently drop a
@@ -120,6 +122,48 @@ through a parent directory.
 Without `fixture:` the agent runs in `-w <dir>` or the current directory, in
 place, with no isolation. If the test file is inside that directory, the run
 prints a warning that the agent can read it.
+
+### Date-relative fixtures (`template:`)
+
+A fixture like "mail rules from the last few days of logs" goes stale as real
+time passes. With `template: true`, aptitude renders date placeholders in the
+prompt and in every UTF-8 file of the workspace copy (after `context` copies
+and transforms, before `git: init`); the fixture on disk is never changed. A
+list of globs (`template: ["logs/**", "notes.md"]`, relative to the fixture
+root) limits which files render; the prompt always renders.
+
+| Placeholder | Renders as (UTC) |
+|---|---|
+| `{{today}}` | `2026-11-30` |
+| `{{today-3d}}`, `{{today+2w}}` | the date 3 days earlier, 2 weeks later |
+| `{{now}}`, `{{now-6h}}` | `2026-11-30T16:54:07Z` |
+| `{{today-3d\|%d %b %Y}}` | `27 Nov 2026` |
+
+Offsets take `d`, `w` and `h`. Formats support `%Y %y %m %d %e %H %M %S %j %b
+%B %a %A %F %T %s %%`. Anything else in `{{…}}` (an unknown name, unit or
+directive, e.g. `{{ user.name }}` or `${{ secrets.X }}`) is left untouched.
+All placeholders in one run render against the same clock reading.
+
+```yaml
+prompt: "Graduate the mail rules that fired since {{today-7d}}."
+fixture: ./fixture        # fixture/logs/rules.log has lines like "{{today-2d}} rule=…"
+template: ["logs/**"]
+```
+
+### MCP isolation
+
+The logged-in account's claude.ai connectors (Gmail, Google Calendar, Drive,
+...) and user-scope MCP servers load in `claude -p` runs **even with
+`--setting-sources project`**, so a test could read your mail. By default
+`run` (and `prune`, `trigger`, `check`) passes `--strict-mcp-config` to Claude,
+which keeps them out, plus `--mcp-config <workspace>/.mcp.json` when the
+workspace has a `.mcp.json`, so the project's own servers still load.
+
+To let the user's servers load, set `mcp: allow` in the test, or in
+`.aptitude.yaml` under `defaults:` (the test wins over the config). Passing
+`--strict-mcp-config` yourself in `agent_args` is not duplicated. The fluent
+Rust API and `aptitude log` do not isolate unless asked
+(`AgentOptions::isolate_mcp`).
 
 ### `context:` and `--without-context`
 
@@ -233,7 +277,7 @@ Every assertion has exactly **one kind**, chosen by its key:
 | `tool` | tool calls (the default kind) |
 | `stdout` | the agent's final reply, graded by an LLM |
 | `file_changed` / `file_unchanged` | the workspace change set |
-| `file_read` / `file_not_read` | which paths Read / Grep / Glob touched |
+| `file_read` / `file_not_read` | which paths Read / Grep / Glob (or a Bash reader like `cat`) touched |
 | `file_contains` | a file's final contents |
 
 Any assertion may also carry an `id:`, a stable name used in reports and
@@ -452,8 +496,8 @@ assertions:
 |---|---|
 | `file_changed: <glob>` | some file matching the glob was added, modified or deleted |
 | `file_unchanged: <glob>` | no file matching the glob was added, modified or deleted |
-| `file_read: <glob>` | some Read / Grep / Glob call explicitly touched a matching path (strict) |
-| `file_not_read: <glob>` | no Read / Grep / Glob call possibly touched a matching path (conservative) |
+| `file_read: <glob>` | some Read / Grep / Glob call or Bash read explicitly touched a matching path (strict) |
+| `file_not_read: <glob>` | no Read / Grep / Glob call or Bash read possibly touched a matching path (conservative) |
 | `file_contains: {path, pattern}` | the file's final contents match `pattern` (regex, then glob, then exact) |
 
 Globs are relative to the workdir. `*` stays within one directory and `**`
@@ -464,10 +508,21 @@ crosses directories: `testdata/golden/**`.
   They need a snapshot, which every run with `fixture:` takes. Without a
   snapshot they report "unavailable" and fail. Paths in `exclude` (e.g. `.git`)
   are not snapshotted.
-- `file_read` / `file_not_read` look only at Read (`file_path`), NotebookRead,
-  Grep (`path`, `glob`) and Glob (`path`, and `pattern` joined onto it). A
-  `cat` in Bash is not a read here, so pair `file_not_read` with a Bash
-  `called: false` assertion when that matters.
+- `file_read` / `file_not_read` look at Read (`file_path`), NotebookRead,
+  Grep (`path`, `glob`), Glob (`path`, and `pattern` joined onto it), and
+  Bash commands that read files with `cat`, `head`, `tail`, `less`, `more`,
+  `bat`, `sed`, `awk`, `grep` (`egrep`/`fgrep`) or `rg`. The command line is
+  split on `&&`, `||`, `;`, `|`, `&` and newlines; flags (and their values)
+  are skipped, as are the script of `sed`/`awk` and the pattern of
+  `grep`/`rg` (`sed -n '1,80p' FILE` reads `FILE`; a `-f` script or pattern
+  file is a read too). Only **exact operands** count, in both forms:
+  `grep -r pat dir/` counts `dir/`, not the files under it; operands with
+  `$VAR`, `~`, globs or braces are skipped; heredoc bodies and `echo cat x`
+  are not reads. A `cd dir &&` earlier on the line applies to later relative
+  operands. Bash paths are matched like other path params (absolute or
+  workdir-relative, `/var` ↔ `/private/var`). Other commands (`python
+  script.py`, `xargs cat`, `$(cat x)`) are not recognized, so a Bash
+  `called: false` assertion is still the stronger guard for sensitive files.
 - The two forms are deliberately **asymmetric**, each resolving "a search over
   a directory may have looked at this file" in the direction that avoids a
   false pass:

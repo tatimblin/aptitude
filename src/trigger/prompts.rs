@@ -1,4 +1,6 @@
-//! The prompts file (`<skill dir>/aptitude.triggers.yaml`) and `--generate`.
+//! The prompts file (default `tests/<skill>/triggers.yaml`, set by `trigger.prompts`) and
+//! `--generate`. The old in-skill location `<skill dir>/aptitude.triggers.yaml` is still read,
+//! with a deprecation note.
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::skills::TriggerSkill;
 use crate::agents::{AgentHarness, AgentType};
 
-/// File name of the prompts file inside a skill directory.
+/// File name of the deprecated in-skill prompts file (it shipped with every install of the
+/// skill). Still read as a fallback; never written.
 pub const PROMPTS_FILE: &str = "aptitude.triggers.yaml";
 
 /// Header written at the top of a generated prompts file.
@@ -42,22 +45,74 @@ impl TriggerPrompts {
     }
 }
 
-/// Path of the prompts file for a skill directory.
-pub fn prompts_path(skill_dir: &Path) -> PathBuf {
+/// Where prompts files live: `template` (with `{skill}`) resolved against `root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptsLocation {
+    /// The directory the template is relative to (the config file's directory).
+    pub root: PathBuf,
+    /// `trigger.prompts`, e.g. `tests/{skill}/triggers.yaml`.
+    pub template: String,
+}
+
+impl PromptsLocation {
+    /// A location with the default template.
+    pub fn new(root: impl Into<PathBuf>, template: impl Into<String>) -> Self {
+        Self { root: root.into(), template: template.into() }
+    }
+
+    /// The location set by `trigger.prompts` in the config file at `cfg_path` (relative to
+    /// its directory), or relative to `root` without a config file.
+    pub fn from_config(cfg_path: Option<&Path>, root: &Path, template: &str) -> Self {
+        Self::new(cfg_path.and_then(Path::parent).unwrap_or(root), template)
+    }
+
+    /// The configured prompts file for `skill` (where `--generate` / `--from-logs` write).
+    pub fn path(&self, skill: &TriggerSkill) -> PathBuf {
+        self.root.join(self.template.replace("{skill}", &skill.name))
+    }
+
+    /// The file to read for `skill`: the configured one, else the deprecated in-skill
+    /// file. `None` if neither exists.
+    pub fn existing(&self, skill: &TriggerSkill) -> Option<PathBuf> {
+        let configured = self.path(skill);
+        if configured.is_file() {
+            return Some(configured);
+        }
+        let legacy = legacy_prompts_path(&skill.dir);
+        legacy.is_file().then_some(legacy)
+    }
+}
+
+/// Path of the deprecated in-skill prompts file for a skill directory.
+pub fn legacy_prompts_path(skill_dir: &Path) -> PathBuf {
     skill_dir.join(PROMPTS_FILE)
 }
 
-/// Load a skill's prompts file. A missing file is an error that says how to create it.
-pub fn load_prompts(skill: &TriggerSkill) -> anyhow::Result<TriggerPrompts> {
-    let path = prompts_path(&skill.dir);
-    if !path.is_file() {
+/// The deprecation note for a prompts file found inside the skill.
+pub fn legacy_note(legacy: &Path, configured: &Path) -> String {
+    format!(
+        "note: reading {} from inside the skill (deprecated: it ships with every install). \
+         Move it to {}.",
+        legacy.display(),
+        configured.display()
+    )
+}
+
+/// Load a skill's prompts file from `loc` (falling back to the deprecated in-skill file,
+/// with a note on stderr). A missing file is an error that says how to create it.
+pub fn load_prompts(skill: &TriggerSkill, loc: &PromptsLocation) -> anyhow::Result<TriggerPrompts> {
+    let configured = loc.path(skill);
+    let Some(path) = loc.existing(skill) else {
         bail!(
             "no prompts for skill `{}`: {} does not exist.\n  Run `aptitude trigger {} --generate` \
              to draft one, or write it yourself as `should: [..]` / `should_not: [..]`.",
             skill.name,
-            path.display(),
+            configured.display(),
             skill.name
         );
+    };
+    if path != configured {
+        eprintln!("{}", legacy_note(&path, &configured));
     }
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
@@ -163,6 +218,15 @@ pub fn render_prompts_file(p: &TriggerPrompts) -> anyhow::Result<String> {
     Ok(format!("{GENERATED_HEADER}{}", serde_yaml::to_string(p)?))
 }
 
+/// Write a new prompts file, creating its parent directories.
+pub fn write_new(path: &Path, text: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    std::fs::write(path, text).with_context(|| format!("Failed to write {}", path.display()))
+}
+
 /// What [`generate`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generated {
@@ -172,15 +236,16 @@ pub struct Generated {
     pub dropped: usize,
 }
 
-/// Draft a prompts file for `skill` with the model and write it, after dropping
-/// should-prompts that copy the description. Refuses to overwrite an existing file.
-pub fn generate(skill: &TriggerSkill, model: Option<&str>) -> anyhow::Result<Generated> {
-    let path = prompts_path(&skill.dir);
-    if path.exists() {
+/// Draft a prompts file for `skill` with the model and write it to `loc`, after dropping
+/// should-prompts that copy the description. Refuses to overwrite an existing file (at the
+/// configured or the deprecated in-skill location).
+pub fn generate(skill: &TriggerSkill, model: Option<&str>, loc: &PromptsLocation) -> anyhow::Result<Generated> {
+    let path = loc.path(skill);
+    if let Some(existing) = loc.existing(skill) {
         bail!(
             "{} already exists; aptitude never overwrites it. Edit it, or delete it and run \
              --generate again.",
-            path.display()
+            existing.display()
         );
     }
     let reply = AgentHarness::new()
@@ -195,8 +260,7 @@ pub fn generate(skill: &TriggerSkill, model: Option<&str>) -> anyhow::Result<Gen
              description; nothing written. Run --generate again or write them by hand."
         );
     }
-    std::fs::write(&path, render_prompts_file(&prompts)?)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    write_new(&path, &render_prompts_file(&prompts)?)?;
     Ok(Generated { path, dropped })
 }
 
@@ -204,25 +268,51 @@ pub fn generate(skill: &TriggerSkill, model: Option<&str>) -> anyhow::Result<Gen
 mod tests {
     use super::*;
 
+    fn default_loc(root: &Path) -> PromptsLocation {
+        PromptsLocation::new(root, crate::lint::config::DEFAULT_PROMPTS_TEMPLATE)
+    }
+
     #[test]
-    fn parses_prompts_file() {
+    fn parses_legacy_in_skill_prompts_file() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trigger/repo");
         let skill = super::super::skills::load_skill(
             &root.join(".claude/skills/demo-greeter"),
             &root,
         )
         .unwrap();
-        let p = load_prompts(&skill).unwrap();
+        let loc = default_loc(&root);
+        assert_eq!(loc.existing(&skill), Some(legacy_prompts_path(&skill.dir)));
+        let p = load_prompts(&skill, &loc).unwrap();
         assert_eq!(p.should.len(), 2);
         assert_eq!(p.should_not, vec!["Translate \"hello\" into French"]);
     }
 
     #[test]
-    fn missing_prompts_file_mentions_generate() {
+    fn configured_location_wins_over_legacy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trigger/repo");
+        let skill = super::super::skills::load_skill(
+            &root.join(".claude/skills/demo-greeter"),
+            &root,
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = PromptsLocation::new(tmp.path(), "t/{skill}/p.yaml");
+        assert_eq!(loc.path(&skill), tmp.path().join("t/greeter/p.yaml"));
+        write_new(&loc.path(&skill), "should: [x]\nshould_not: [y]\n").unwrap();
+        assert_eq!(loc.existing(&skill), Some(loc.path(&skill)));
+        let p = load_prompts(&skill, &loc).unwrap();
+        assert_eq!(p.should, vec!["x"]);
+        let note = legacy_note(Path::new("a"), Path::new("b"));
+        assert!(note.contains("deprecated") && note.contains("Move it to b"), "{note}");
+    }
+
+    #[test]
+    fn missing_prompts_file_mentions_generate_and_new_path() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trigger/repo");
         let skill = super::super::skills::load_skill(&root.join("skills/dir-named"), &root).unwrap();
-        let err = load_prompts(&skill).unwrap_err().to_string();
+        let err = load_prompts(&skill, &default_loc(&root)).unwrap_err().to_string();
         assert!(err.contains("--generate"), "{err}");
+        assert!(err.contains("tests/dir-named/triggers.yaml"), "{err}");
     }
 
     #[test]

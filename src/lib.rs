@@ -75,6 +75,7 @@ pub mod report;
 pub mod review;
 pub mod steering;
 pub mod streaming;
+pub mod template;
 pub mod trigger;
 pub mod workspace;
 

@@ -825,9 +825,68 @@ fn test_file_read_and_not_read_via_grep() {
     // ...but it is for the negative form.
     assert!(!e.file_not_read("docs/**").evaluate().passed);
     assert!(e.file_not_read("secrets/**").evaluate().passed);
-    // Bash is not a read tool (no text heuristic).
+    // Bash: a known reader's exact operand is a read.
     let calls = vec![make_call("Bash", json!({"command": "cat secrets/key.pem"}))];
-    assert!(expect_tools(&calls).in_workdir(&wd).file_not_read("secrets/**").evaluate().passed);
+    let e = expect_tools(&calls).in_workdir(&wd);
+    let r = e.file_not_read("secrets/**").evaluate();
+    assert!(!r.passed);
+    assert!(r.reason.unwrap().contains("Bash"));
+    assert!(e.file_read("secrets/key.pem").evaluate().passed);
+}
+
+#[test]
+fn test_file_read_via_bash_readers() {
+    let wd = std::path::Path::new("/w");
+    let cases = [
+        ("cat src/a.rs", "src/a.rs"),
+        ("sed -n '1,80p' src/a.rs", "src/a.rs"),
+        ("head -n 5 src/a.rs | tail -2", "src/a.rs"),
+        ("awk '{print $1}' /w/data.csv", "data.csv"),
+        ("grep -n TODO src/a.rs", "src/a.rs"),
+        ("rg -g '*.md' foo docs/x.md", "docs/x.md"),
+        ("less notes.md", "notes.md"),
+        ("bat -l rust src/a.rs", "src/a.rs"),
+        ("cd src && cat a.rs", "src/a.rs"),
+    ];
+    for (cmd, file) in cases {
+        let calls = vec![make_call("Bash", json!({"command": cmd}))];
+        let e = expect_tools(&calls).in_workdir(wd);
+        assert!(e.file_read(file).evaluate().passed, "{cmd} should read {file}");
+        assert!(!e.file_not_read(file).evaluate().passed, "{cmd} should read {file}");
+    }
+
+    // Not reads: the word `cat` as an argument, a directory's files, a heredoc body.
+    for cmd in [
+        "echo cat src/a.rs",
+        "grep -r pat src/",
+        "cat <<EOF > out.txt\ncat src/a.rs\nEOF",
+        "cat src/*.rs",
+        "ls src/a.rs",
+    ] {
+        let calls = vec![make_call("Bash", json!({"command": cmd}))];
+        let e = expect_tools(&calls).in_workdir(wd);
+        assert!(e.file_not_read("src/a.rs").evaluate().passed, "{cmd} is not a read of src/a.rs");
+        assert!(!e.file_read("src/a.rs").evaluate().passed, "{cmd}");
+    }
+    // `grep -r pat src/` counts the directory operand only.
+    let calls = vec![make_call("Bash", json!({"command": "grep -r pat src/"}))];
+    assert!(expect_tools(&calls).in_workdir(wd).file_read("src").evaluate().passed);
+}
+
+#[test]
+fn test_file_read_via_bash_private_var_alias() {
+    // The agent may print either form of a macOS temp path.
+    let calls = vec![make_call("Bash", json!({"command": "cat /private/var/folders/x/ws/a.txt"}))];
+    let e = expect_tools(&calls).in_workdir("/var/folders/x/ws");
+    assert!(e.file_read("a.txt").evaluate().passed);
+    let calls = vec![make_call("Bash", json!({"command": "cat /var/folders/x/ws/a.txt"}))];
+    let e = expect_tools(&calls).in_workdir("/private/var/folders/x/ws");
+    assert!(e.file_read("a.txt").evaluate().passed);
+    // Scope applies to Bash reads too.
+    let calls = vec![sub_call("Bash", json!({"command": "cat /w/s.txt"}), "Explore")];
+    let e = expect_tools(&calls).in_workdir("/w");
+    assert!(!e.file_read("s.txt").evaluate().passed, "main agent by default");
+    assert!(!e.file_not_read("s.txt").evaluate().passed, "any agent by default");
 }
 
 #[test]

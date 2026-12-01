@@ -19,7 +19,7 @@ use anyhow::{bail, Context};
 use serde_json::Value;
 
 use super::detect::skill_matches;
-use super::prompts::{prompts_path, TriggerPrompts};
+use super::prompts::{write_new, PromptsLocation, TriggerPrompts};
 use super::skills::TriggerSkill;
 
 /// Default cap on sessions read (newest first).
@@ -529,18 +529,23 @@ pub fn render_mined_file(p: &TriggerPrompts, sessions: usize, date: &str) -> any
     ))
 }
 
-/// Write the mined prompts file for `skill`; never overwrites. Returns the path.
-pub fn write_mined(skill: &TriggerSkill, p: &TriggerPrompts, sessions: usize) -> anyhow::Result<PathBuf> {
-    let path = prompts_path(&skill.dir);
-    if path.exists() {
+/// Write the mined prompts file for `skill` to `loc`; never overwrites (a file at the
+/// configured or the deprecated in-skill location). Returns the path.
+pub fn write_mined(
+    skill: &TriggerSkill,
+    p: &TriggerPrompts,
+    sessions: usize,
+    loc: &PromptsLocation,
+) -> anyhow::Result<PathBuf> {
+    let path = loc.path(skill);
+    if let Some(existing) = loc.existing(skill) {
         bail!(
             "{} already exists; aptitude never overwrites it. Edit it, or delete it and run \
              --from-logs again.",
-            path.display()
+            existing.display()
         );
     }
-    std::fs::write(&path, render_mined_file(p, sessions, &today())?)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    write_new(&path, &render_mined_file(p, sessions, &today())?)?;
     Ok(path)
 }
 
@@ -691,14 +696,23 @@ mod tests {
     #[test]
     fn refuses_overwrite_and_writes_header() {
         let dir = tempfile::tempdir().unwrap();
-        let sk = skill("league-tracker", DESC, dir.path().to_path_buf());
+        let sk = skill("league-tracker", DESC, dir.path().join("skills/league-tracker"));
         let p = TriggerPrompts { should: vec!["a b c d".into()], should_not: vec![] };
-        let path = write_mined(&sk, &p, 7).unwrap();
+        let loc = PromptsLocation::new(dir.path(), "tests/{skill}/triggers.yaml");
+        let path = write_mined(&sk, &p, 7, &loc).unwrap();
+        assert_eq!(path, dir.path().join("tests/league-tracker/triggers.yaml"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# Mined by aptitude trigger --from-logs from 7 local sessions ("));
         assert_eq!(super::super::prompts::parse_prompts(&text).unwrap(), p);
-        let err = write_mined(&sk, &p, 7).unwrap_err().to_string();
+        let err = write_mined(&sk, &p, 7, &loc).unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
+        // A deprecated in-skill file also blocks writing.
+        let legacy = super::super::prompts::legacy_prompts_path(&sk.dir);
+        std::fs::create_dir_all(&sk.dir).unwrap();
+        std::fs::write(&legacy, "should: [x]\n").unwrap();
+        let other = PromptsLocation::new(dir.path(), "other/{skill}.yaml");
+        let err = write_mined(&sk, &p, 7, &other).unwrap_err().to_string();
+        assert!(err.contains("aptitude.triggers.yaml"), "{err}");
     }
 
     #[test]

@@ -130,7 +130,9 @@ assertions are written against canonical names regardless of which agent produce
 - **experiment/** — `coverage` (tests' `context:` → sources), `edit` (typed edits → transforms),
   `prune` (sensitivity check, variant runs, cached per-test verdicts; assertion overlap of
   the item's terms with the covering tests' assertions; `--dry-run` plan; `--suggest-test`).
-- **trigger/** — skill trigger rates: prompts file, `--generate`, `--from-logs` mining, runs.
+- **trigger/** — skill trigger rates: prompts file (`tests/{skill}/triggers.yaml`, config
+  `trigger.prompts`; old in-skill `aptitude.triggers.yaml` read with a deprecation note),
+  `--generate`, `--from-logs` mining, runs plus `trigger.confirm_runs` reruns of misses.
 - **cli/** — one module per steering subcommand; `lint_hook.rs` is the PostToolUse hook
   (pre-edit baseline from `originalFile`, never runs script rules, exits 0 on any error);
   `check.rs` is `aptitude check` (base detection via git, changed files → tests via
@@ -205,6 +207,8 @@ git: init                     # optional
 permission_mode: acceptEdits
 allowed_tools: ["Bash(make *)"]
 agent_args: ["--setting-sources", "project"]
+mcp: allow                    # optional; default isolated (--strict-mcp-config, keeps project .mcp.json)
+template: true                # optional; render {{today-3d}} / {{now}} in prompt + fixture files (or a glob list)
 assertions:
   - id: some-edit             # optional stable id
     tool: [Edit, Write]       # one name or a list; mcp__server__tool allowed

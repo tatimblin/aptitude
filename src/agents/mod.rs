@@ -76,6 +76,11 @@ pub struct AgentOptions {
     pub model: Option<String>,
     /// Extra raw arguments for the agent CLI.
     pub extra_args: Vec<String>,
+    /// Keep the user's own MCP servers (claude.ai connectors, user-scope servers) out of
+    /// the run. The Claude adapter passes `--strict-mcp-config`, plus `--mcp-config
+    /// <workdir>/.mcp.json` when the workdir has one. Other agents ignore it. Off by
+    /// default here; test runs (`run`, `prune`, `trigger`) turn it on unless `mcp: allow`.
+    pub isolate_mcp: bool,
 }
 
 impl ExecutionConfig {

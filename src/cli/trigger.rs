@@ -57,7 +57,9 @@ pub struct TriggerArgs {
 /// Run `aptitude trigger`; returns the exit code (1 if any skill misses a threshold).
 pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
     let root = std::env::current_dir()?;
-    let (cfg, _) = LintConfig::discover(&root)?;
+    let (cfg, cfg_path) = LintConfig::discover(&root)?;
+    // `trigger.prompts` is relative to the config file's directory (else the cwd).
+    let loc = trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
     let all = trigger::find_skills(&root)?;
 
     let selected: Vec<TriggerSkill> = match (&args.skill, args.all) {
@@ -72,10 +74,10 @@ pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
     };
 
     if args.generate {
-        return generate(&selected, args);
+        return generate(&selected, args, &loc);
     }
     if args.from_logs {
-        return from_logs(&selected, args);
+        return from_logs(&selected, args, &loc);
     }
 
     let runs = args.runs.unwrap_or(cfg.trigger.runs);
@@ -85,7 +87,7 @@ pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
     let max_runs = args.max_runs.unwrap_or(cfg.trigger.max_runs);
     let mut skills = Vec::new();
     for s in selected {
-        let p = trigger::load_prompts(&s)?;
+        let p = trigger::load_prompts(&s, &loc)?;
         skills.push((s, p));
     }
     let plan = TriggerPlan { skills, runs };
@@ -97,6 +99,10 @@ pub fn run(args: &TriggerArgs) -> anyhow::Result<i32> {
         model: args.model.clone(),
         siblings: if args.with_siblings { all } else { Vec::new() },
         parallel: 0,
+        confirm_runs: cfg.trigger.confirm_runs,
+        max_runs,
+        allow_mcp: crate::config::Config::try_discover(&root)?
+            .is_some_and(|(c, _)| c.defaults.mcp == Some(crate::config::McpMode::Allow)),
     };
     let progress = |done: usize, total: usize| {
         eprint!("\r  {done}/{total} runs done");
@@ -131,15 +137,14 @@ fn resolve_skill(arg: &str, all: &[TriggerSkill], root: &Path) -> anyhow::Result
 }
 
 /// `--generate`: draft a prompts file per skill; never overwrite one.
-fn generate(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> {
+fn generate(skills: &[TriggerSkill], args: &TriggerArgs, loc: &trigger::PromptsLocation) -> anyhow::Result<i32> {
     for s in skills {
-        let path = trigger::prompts_path(&s.dir);
-        if args.all && path.exists() {
+        if let (true, Some(path)) = (args.all, loc.existing(s)) {
             eprintln!("skip {}: {} already exists", s.name, path.display());
             continue;
         }
         eprintln!("Drafting prompts for {}…", s.name);
-        let written = trigger::generate(s, args.model.as_deref())?;
+        let written = trigger::generate(s, args.model.as_deref(), loc)?;
         println!("wrote {}", written.path.display());
         if written.dropped > 0 {
             println!(
@@ -155,15 +160,14 @@ fn generate(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> 
 
 /// `--from-logs`: draft a prompts file per skill from local session logs; never overwrite
 /// one. Prints counts and paths only, never other prompts.
-fn from_logs(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32> {
+fn from_logs(skills: &[TriggerSkill], args: &TriggerArgs, loc: &trigger::PromptsLocation) -> anyhow::Result<i32> {
     use trigger::mine;
     if args.max_prompts == 0 {
         bail!("--max-prompts must be at least 1");
     }
     let mut todo = Vec::new();
     for s in skills {
-        let path = trigger::prompts_path(&s.dir);
-        if path.exists() {
+        if let Some(path) = loc.existing(s) {
             if args.all {
                 eprintln!("skip {}: {} already exists", s.name, path.display());
                 continue;
@@ -197,13 +201,15 @@ fn from_logs(skills: &[TriggerSkill], args: &TriggerArgs) -> anyhow::Result<i32>
         if m.prompts.is_empty() {
             eprintln!(
                 "note: no real prompts found for {} in your logs; nothing written. Write \
-                 aptitude.triggers.yaml by hand, or run `aptitude trigger {} --generate`.",
-                s.name, s.name
+                 {} by hand, or run `aptitude trigger {} --generate`.",
+                s.name,
+                loc.path(s).display(),
+                s.name
             );
             code = 1;
             continue;
         }
-        let path = mine::write_mined(s, &m.prompts, scan.sessions.len())?;
+        let path = mine::write_mined(s, &m.prompts, scan.sessions.len(), loc)?;
         println!(
             "wrote {} ({} should, {} should_not)",
             path.display(),

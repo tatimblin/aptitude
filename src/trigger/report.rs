@@ -72,6 +72,10 @@ pub struct PromptReport {
     pub error: Option<String>,
     /// Other skills invoked, with the number of runs each appeared in.
     pub competitors: BTreeMap<String, u32>,
+    /// Of the runs above, how many were confirmation reruns (the prompt disagreed with its
+    /// expectation in the first pass).
+    #[serde(default)]
+    pub confirm_runs: u32,
 }
 
 impl PromptReport {
@@ -82,6 +86,16 @@ impl PromptReport {
             PromptKind::Should => self.rate.triggered < self.rate.runs,
             PromptKind::ShouldNot => self.rate.triggered > 0,
         }
+    }
+
+    /// The prompt misbehaved in the majority of its completed runs (first pass plus
+    /// confirmation runs): a miss that is not noise.
+    pub fn confirmed_miss(&self) -> bool {
+        let bad = match self.kind {
+            PromptKind::Should => self.rate.runs - self.rate.triggered,
+            PromptKind::ShouldNot => self.rate.triggered,
+        };
+        bad * 2 > self.rate.runs
     }
 }
 
@@ -116,6 +130,11 @@ impl SkillReport {
         self.listed.iter().any(|n| super::detect::skill_matches(n, &self.name))
     }
 
+    /// Prompts of `kind` that misbehaved in the majority of their runs.
+    pub fn confirmed_misses(&self, kind: PromptKind) -> usize {
+        self.prompts.iter().filter(|p| p.kind == kind && p.confirmed_miss()).count()
+    }
+
     /// Runs that failed to execute.
     pub fn errors(&self) -> u32 {
         self.prompts.iter().map(|p| p.errors).sum()
@@ -139,6 +158,12 @@ impl SkillReport {
 pub struct TriggerReport {
     /// Runs per prompt.
     pub runs_per_prompt: u32,
+    /// Confirmation reruns per disagreeing prompt (0 = disabled).
+    #[serde(default)]
+    pub confirm_runs: u32,
+    /// Disagreeing prompts not rerun because of the spend cap.
+    #[serde(default)]
+    pub confirm_skipped: u32,
     /// Model used, if overridden.
     pub model: Option<String>,
     /// Whether sibling skills were installed alongside.
@@ -215,6 +240,15 @@ fn competitors_suffix(p: &PromptReport) -> String {
     format!("  (invoked instead: {})", list.join(", "))
 }
 
+/// ` (2 confirmed misses)`, or nothing for none.
+fn confirmed_suffix(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => " (1 confirmed miss)".to_string(),
+        n => format!(" ({n} confirmed misses)"),
+    }
+}
+
 /// Group digits: 1234567 -> "1,234,567".
 fn thousands(n: u64) -> String {
     let s = n.to_string();
@@ -233,8 +267,8 @@ pub fn render_text(report: &TriggerReport) -> String {
     let mut o = String::new();
     for s in &report.skills {
         let _ = writeln!(o, "{}  ({})", s.name, s.skill_md.display());
-        let _ = writeln!(o, "  should trigger: {}", s.should);
-        let _ = writeln!(o, "  should not:     {}", s.should_not);
+        let _ = writeln!(o, "  should trigger: {}{}", s.should, confirmed_suffix(s.confirmed_misses(PromptKind::Should)));
+        let _ = writeln!(o, "  should not:     {}{}", s.should_not, confirmed_suffix(s.confirmed_misses(PromptKind::ShouldNot)));
         let bad: Vec<&PromptReport> = s.prompts.iter().filter(|p| p.misbehaved()).collect();
         if !bad.is_empty() {
             let _ = writeln!(o, "  misbehaving prompts:");
@@ -243,7 +277,12 @@ pub fn render_text(report: &TriggerReport) -> String {
                     PromptKind::Should => "should    ",
                     PromptKind::ShouldNot => "should not",
                 };
-                let _ = writeln!(o, "    {label}  {}  {:?}{}", p.rate, p.prompt, competitors_suffix(p));
+                let tag = match (p.confirmed_miss(), p.confirm_runs) {
+                    (true, _) => "  [confirmed miss]",
+                    (false, n) if n > 0 => "  [not confirmed]",
+                    _ => "",
+                };
+                let _ = writeln!(o, "    {label}  {}  {:?}{}{tag}", p.rate, p.prompt, competitors_suffix(p));
             }
         }
         if !s.was_listed() && s.prompts.iter().any(|p| p.rate.runs > 0) {
@@ -256,6 +295,13 @@ pub fn render_text(report: &TriggerReport) -> String {
         }
         let _ = writeln!(o, "  tokens: {}", thousands(s.tokens));
         let _ = writeln!(o);
+    }
+    if report.confirm_skipped > 0 {
+        let _ = writeln!(
+            o,
+            "note: {} prompt(s) were not rerun to confirm a miss: the spend cap was reached",
+            report.confirm_skipped
+        );
     }
     let _ = writeln!(o, "total tokens: {}", thousands(report.tokens));
     for d in to_diagnostics(report) {
@@ -276,6 +322,7 @@ mod tests {
             errors: 0,
             error: None,
             competitors: BTreeMap::new(),
+            confirm_runs: 0,
         }
     }
 
@@ -297,7 +344,15 @@ mod tests {
     }
 
     fn report(s: SkillReport) -> TriggerReport {
-        TriggerReport { runs_per_prompt: 3, model: None, with_siblings: false, tokens: s.tokens, skills: vec![s] }
+        TriggerReport {
+            runs_per_prompt: 3,
+            confirm_runs: 2,
+            confirm_skipped: 0,
+            model: None,
+            with_siblings: false,
+            tokens: s.tokens,
+            skills: vec![s],
+        }
     }
 
     #[test]
@@ -346,5 +401,27 @@ mod tests {
         assert!(text.contains("invoked instead: rival ×1"));
         assert!(text.contains("tokens: 1,234,567"));
         assert!(text.contains("warning: .claude/skills/greeter/SKILL.md:3"));
+        assert!(!text.contains("confirmed"), "{text}");
+    }
+
+    #[test]
+    fn renders_confirmed_misses() {
+        let mut s = skill(vec![
+            prompt(PromptKind::Should, 1, 3),
+            prompt(PromptKind::Should, 4, 5),
+            prompt(PromptKind::ShouldNot, 3, 5),
+        ]);
+        s.prompts[1].confirm_runs = 2;
+        s.prompts[2].confirm_runs = 2;
+        assert!(s.prompts[0].confirmed_miss() && !s.prompts[1].confirmed_miss());
+        let mut r = report(s);
+        r.confirm_skipped = 1;
+        let text = render_text(&r);
+        assert!(text.contains("should trigger: 5/8 (63%) (1 confirmed miss)"), "{text}");
+        assert!(text.contains("should not:     3/5 (60%) (1 confirmed miss)"), "{text}");
+        assert!(text.contains("[not confirmed]") && text.contains("[confirmed miss]"), "{text}");
+        assert!(text.contains("1 prompt(s) were not rerun"), "{text}");
+        // Exactly half is not a majority.
+        assert!(!prompt(PromptKind::Should, 1, 2).confirmed_miss());
     }
 }

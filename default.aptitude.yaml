@@ -23,3 +23,4 @@ exclude:
 #   disallowed_tools: [WebFetch]
 #   model: sonnet
 #   agent_args: ["--setting-sources", "project"]
+#   mcp: allow          # default isolated: claude.ai connectors and user MCP servers stay out

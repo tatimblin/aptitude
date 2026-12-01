@@ -374,10 +374,34 @@ pub(crate) fn build_claude_command(
         cmd.current_dir(dir);
     }
     cmd.args(claude_option_args(&config.options))
+        .args(mcp_isolation_args(&config.options, &locator.workdir, &extra_args))
         .args(&extra_args)
         .args(&session_args);
 
     Ok((cmd, locator))
+}
+
+/// The flags that keep the user's own MCP servers out of a run (see
+/// [`AgentOptions::isolate_mcp`](super::AgentOptions::isolate_mcp)).
+///
+/// Verified live on Claude Code 2.1.333 (FACTS.md): under `--setting-sources project` the
+/// account's claude.ai connectors still load; `--strict-mcp-config` drops them, and also the
+/// project's `.mcp.json`, which `--mcp-config <file>` puts back.
+pub(crate) fn mcp_isolation_args(
+    options: &super::AgentOptions,
+    workdir: &Path,
+    extra_args: &[String],
+) -> Vec<String> {
+    if !options.isolate_mcp || extra_args.iter().any(|a| a == "--strict-mcp-config") {
+        return Vec::new();
+    }
+    let mut args = vec!["--strict-mcp-config".to_string()];
+    let project = workdir.join(".mcp.json");
+    if project.is_file() {
+        args.push("--mcp-config".to_string());
+        args.push(project.to_string_lossy().into_owned());
+    }
+    args
 }
 
 /// Map [`AgentOptions`](super::AgentOptions) (minus `extra_args`) onto Claude CLI flags.
@@ -567,6 +591,29 @@ mod tests {
         // A --resume in options.extra_args is still rejected.
         let bad = ExecutionConfig::new().with_args(["--resume"]);
         assert!(build_claude_command("hi", &bad).is_err());
+    }
+
+    #[test]
+    fn mcp_isolation_adds_strict_flag_and_keeps_project_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ExecutionConfig::new().with_working_dir(dir.path().to_path_buf());
+        // Off by default at the adapter level (fluent API, `log`).
+        assert!(!command_args(&config).iter().any(|a| a.contains("mcp")));
+
+        config.options.isolate_mcp = true;
+        let a = command_args(&config);
+        assert!(a.contains(&"--strict-mcp-config".to_string()), "{a:?}");
+        assert!(!a.contains(&"--mcp-config".to_string()), "{a:?}");
+
+        std::fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let a = command_args(&config);
+        let i = a.iter().position(|x| x == "--mcp-config").expect("project config passed");
+        assert!(a[i + 1].ends_with(".mcp.json"), "{a:?}");
+
+        // A user who passes --strict-mcp-config themselves gets no duplicate.
+        config.options.extra_args = args(&["--strict-mcp-config"]);
+        let a = command_args(&config);
+        assert_eq!(a.iter().filter(|x| *x == "--strict-mcp-config").count(), 1, "{a:?}");
     }
 
     #[test]

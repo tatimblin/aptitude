@@ -69,6 +69,31 @@ Project `.claude/settings.json` with matcher `Edit|Write` and a command that sav
 `message.usage` = `{input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens, output_tokens_details{thinking_tokens}, cache_creation{ephemeral_1h_input_tokens, ephemeral_5m_input_tokens}, iterations[], service_tier, ...}`.
 One API response is split into several `assistant` lines (thinking, then tool_use), and each line **repeats the same `message.id` and usage**.
 
+## 5. MCP isolation (2.1.333, live, 2026-11-30)
+
+6 `claude -p ... --setting-sources project --model haiku --max-turns 4` runs in fresh
+`$TMPDIR/aptmcp-*` dirs, asking the model to ToolSearch "gmail calendar" and list `mcp__*` tools.
+Scanned each log for `mcp__` names and `deferred_tools_delta` / `mcp_instructions_delta` attachments.
+
+| Flags | `.mcp.json` in cwd | claude.ai connectors | project server |
+|---|---|---|---|
+| (none) | no | **loaded**: 65 `mcp__claude_ai_{Gmail,Google_Calendar,Google_Drive,Google_Docs,Claude_Docs}__*` | n/a |
+| `--strict-mcp-config` | no | none | n/a |
+| (none) | yes (bogus `projfake`) | loaded | loaded (in `failedMcpServers`, ENOENT) |
+| `--strict-mcp-config` | yes | none | **dropped** (never mentioned in the log) |
+| `--strict-mcp-config --mcp-config .mcp.json` | yes | none | loaded (in `failedMcpServers`) |
+
+- `--setting-sources project` does **not** keep the account's claude.ai connectors (or user
+  MCP servers) out. They arrive lazily: a second `deferred_tools_delta` attachment lists the
+  `mcp__claude_ai_*` names, and an `mcp_instructions_delta` carries their server instructions.
+  The first `deferred_tools_delta` (built-ins only) has `pendingMcpServers`/`failedMcpServers` empty.
+- `--strict-mcp-config` alone removes them, and also the project `.mcp.json`;
+  `--mcp-config <path to .mcp.json>` restores the project servers. `{"mcpServers":{}}` is not
+  needed. aptitude passes `--strict-mcp-config` (+ `--mcp-config <ws>/.mcp.json` if present)
+  by default for run/prune/trigger/check; `mcp: allow` opts out.
+- Quirk: via `--mcp-config` the bogus server's spawn error read `posix_spawn 'stdio'` instead
+  of the command path (it still attempted the server).
+
 ## Implications for implementers
 
 - The skill trigger detector should match a `tool_use` with `name=="Skill"` on `input.skill`
@@ -80,3 +105,4 @@ One API response is split into several `assistant` lines (thinking, then tool_us
 - Detect hook feedback through an `attachment.type=="hook_blocking_error"` line keyed by `toolUseID`. ToolOutcome stays `Success`.
 - Deduplicate usage by `message.id` before summing tokens.
 - A max-turns hit means exit code 1 plus a `max_turns_reached` attachment. That is not an agent crash.
+- Isolate test runs from the user's accounts with `--strict-mcp-config` (section 5); `--setting-sources project` is not enough.

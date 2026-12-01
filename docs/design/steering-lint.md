@@ -182,8 +182,7 @@ Built-in rules use the same public API.
 | `overlong` | static | suggested | Skills over 500 lines, descriptions over the listing limit |
 | `misplaced` | static | none (by name) | An always-loaded item whose refs all sit in one folder. Out of `suggested`: no real finding on 20 repos |
 | `prose-deny` | static | none (by name) | A "never X" that a permission rule could enforce. Out of `suggested`: no real finding on 20 repos |
-| `conflict` | static | none (by name) | A prohibition and a directive about the same action that load together (word overlap). 0 true positives in 12 hand-labeled findings on real repos, so kept out of presets |
-| `skill-trigger` | experiment | | Trigger rate on generated should and shouldn't prompts |
+| `skill-trigger` | experiment | | Trigger rate on should and shouldn't prompts (kept with the tests, `tests/<skill>/triggers.yaml`); prompts that disagree are rerun `trigger.confirm_runs` times and called a confirmed miss only on a majority |
 | `prune` | experiment | | Items whose removal changed no test result |
 
 ### 6.2 Facts, thresholds and opinions
@@ -208,6 +207,14 @@ rules:
 
 Every finding names where its rule came from (`filler (team-style.yaml)`), so measured facts
 are never confused with someone's style.
+
+A heuristic `conflict` rule (a prohibition and a directive about the same action, by word
+overlap) was built and removed: 0 true positives in 12 hand-labeled findings on real repos.
+Whether rules contradict each other is a judgment, so aptitude leaves it to the agent and the
+user. The hook only carries the user's own words: `hook: { note: "Check this edit doesn't
+contradict other rules in the file" }` is appended to `lint --hook` output when it reports
+findings, and with `note_always: true` also sent alone (exit 2) after a clean steering edit.
+Unset by default.
 
 ## 7. Correctness
 

@@ -51,15 +51,40 @@ fn header(p: &Profile) -> String {
         o.push_str(": static view (no session logs found; --sessions <glob> reads others)\n");
     } else {
         o.push_str(&format!(
-            ": {} sessions ({} yours, {} aptitude runs{})\n",
+            ": {} sessions ({} yours, {} aptitude runs{}{})\n",
             p.sessions.total,
             p.sessions.user,
             p.sessions.runs,
-            p.gathered.runs_from.as_deref().map(|r| format!(" via {r}")).unwrap_or_default()
+            p.gathered.runs_from.as_deref().map(|r| format!(" via {r}")).unwrap_or_default(),
+            if p.sessions.installed > 0 { format!(", {} in other projects", p.sessions.installed) } else { String::new() }
         ));
         o.push_str("Measured columns are counts from session logs.\n");
     }
+    if let Some(i) = &p.gathered.installed {
+        o.push_str(&installed_line(i));
+    }
     o.push_str("Tokens are estimates (chars / steering.chars_per_token).\n");
+    o
+}
+
+/// The `--installed` header line(s): aggregate counts, project names only when collected.
+pub fn installed_line(i: &super::collect::Installed) -> String {
+    let plural = |n: usize, w: &str| if n == 1 { format!("{n} {w}") } else { format!("{n} {w}s") };
+    let mut o = format!(
+        "installed: {} in {} other {} invoked this repo's skills ({}); {} scanned, logs go back {} days\n",
+        plural(i.sessions, "session"),
+        i.projects,
+        if i.projects == 1 { "project" } else { "projects" },
+        plural(i.invocations, "invocation"),
+        plural(i.scanned, "session log"),
+        i.days_of_logs,
+    );
+    if i.sessions > 0 && i.project_names.is_empty() {
+        o.push_str("  (--show-projects names them)\n");
+    }
+    for n in &i.project_names {
+        o.push_str(&format!("  {n}\n"));
+    }
     o
 }
 
@@ -234,7 +259,7 @@ pub fn files(p: &Profile, model: &SteeringModel) -> String {
 
 /// The `used` cell of `--files`.
 fn used(p: &Profile, skill: Option<&str>, path: &str, is_skill_md: bool) -> String {
-    let total = p.sessions.total;
+    let total = p.sessions.total - p.sessions.installed;
     if let Some(r) = p.sources.iter().find(|r| r.source == path) {
         return r.measured.as_ref().map_or(String::new(), |m| format!("loaded in {}/{total} sessions", m.sessions_loaded));
     }

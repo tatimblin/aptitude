@@ -55,6 +55,16 @@ pub fn render_text(result: &LintResult) -> String {
     }
     let (e, w, i) = result.counts();
     let _ = writeln!(out, "{}, {}, {}", plural(e, "error"), plural(w, "warning"), plural(i, "info"));
+    if result.hidden > 0 {
+        let shown = result.diagnostics.len();
+        let _ = writeln!(
+            out,
+            "{} new {} ({} pre-existing hidden; --all shows them)",
+            shown,
+            if shown == 1 { "finding" } else { "findings" },
+            result.hidden
+        );
+    }
     out
 }
 
@@ -104,6 +114,7 @@ mod tests {
                 ("duplicate".into(), "aptitude:facts".into(), Severity::Warning),
                 ("stale-ref".into(), "aptitude:facts".into(), Severity::Error),
             ],
+            hidden: 0,
         }
     }
 
@@ -115,6 +126,10 @@ mod tests {
         assert!(t.contains("\ndb/CLAUDE.md\n"));
         assert!(t.ends_with("1 error, 1 warning, 1 info\n"), "{t}");
         assert!(render_text(&LintResult::default()).ends_with("0 errors, 0 warnings, 0 info\n"));
+        let mut r = result();
+        r.diagnostics.truncate(1);
+        r.hidden = 11;
+        assert!(render_text(&r).ends_with("1 new finding (11 pre-existing hidden; --all shows them)\n"), "{}", render_text(&r));
     }
 
     #[test]

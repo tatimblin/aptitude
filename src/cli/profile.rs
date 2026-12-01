@@ -35,6 +35,16 @@ pub struct ProfileArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Also scan every other project's session logs for invocations of this repo's skills
+    /// (installed or symlinked): skill invocations and skill-file opens only, counted in
+    /// aggregate; no prompt text is kept or printed
+    #[arg(long)]
+    pub installed: bool,
+
+    /// With --installed: name the projects
+    #[arg(long, requires = "installed")]
+    pub show_projects: bool,
+
     /// Claude Code projects dir (default: ~/.claude/projects)
     #[arg(long, hide = true)]
     pub projects_dir: Option<PathBuf>,
@@ -62,7 +72,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         Some(p) => Some(p.clone()),
         None => crate::profile::session::default_projects_dir().ok(),
     };
-    let (sessions, gathered) = match projects {
+    let (mut sessions, mut gathered) = match projects.clone() {
         Some(projects) => {
             let src = Sources {
                 projects,
@@ -76,6 +86,14 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         }
         None => Default::default(),
     };
+    if args.installed {
+        if let Some(projects) = &projects {
+            let (found, summary) =
+                collect::installed(projects, &root, &skills, since, args.show_projects, scfg.chars_per_token);
+            sessions.extend(found);
+            gathered.installed = Some(summary);
+        }
+    }
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
     let profile = measure::measure(&ctx, &sessions, gathered);

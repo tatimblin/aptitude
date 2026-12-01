@@ -34,6 +34,10 @@ pub enum Origin {
     User,
     /// A run aptitude made (ledger entry, or a matched aptitude temp workspace).
     Run,
+    /// A session in another project that invoked one of this repo's skills (installed or
+    /// symlinked); reduced to those invocations and the skill files they opened
+    /// (`profile --installed`).
+    Installed,
 }
 
 /// How a steering file entered context.
@@ -82,6 +86,10 @@ pub struct Session {
     pub origin: Origin,
     /// Repo-relative test path, for ledger runs.
     pub test_path: Option<PathBuf>,
+    /// A ledger run whose steering was altered or that is not a plain test run
+    /// (`without_context`, a variant, a trigger run): it does not count toward load-mode
+    /// notes, which describe what the steering as written does.
+    pub altered: bool,
     /// First `cwd` in the log.
     pub cwd: Option<String>,
     /// Steering loads, in log order.
@@ -267,6 +275,7 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
         calls: Vec::new(),
         injected: HashMap::new(),
         base_dirs: HashMap::new(),
+        altered: false,
     };
     let mut acc = Acc::default();
     scan_lines(main, &mut s, &mut acc, true, cpt);

@@ -38,6 +38,28 @@ pub struct Gathered {
     pub user_from: Vec<String>,
     /// `ledger` or `fallback-scan` or empty.
     pub runs_from: Option<String>,
+    /// What `--installed` found, when asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<Installed>,
+}
+
+/// Aggregate counts of `profile --installed`: sessions in other projects that invoked this
+/// repo's skills. Never any prompt text; project names only with `--show-projects`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Installed {
+    /// Session logs scanned (other projects, within `--since`).
+    pub scanned: usize,
+    /// Sessions with at least one attributed skill invocation.
+    pub sessions: usize,
+    /// Distinct projects those sessions belong to.
+    pub projects: usize,
+    /// Attributed skill invocations.
+    pub invocations: usize,
+    /// Age in days of the oldest session log scanned (how far back the logs go).
+    pub days_of_logs: u64,
+    /// The projects' working directories, only with `--show-projects`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_names: Vec<String>,
 }
 
 /// Claude's project-dir encoding of a path: every non-alphanumeric char becomes `-`.
@@ -131,6 +153,7 @@ pub fn gather(root: &Path, src: &Sources) -> (Vec<Session>, Gathered) {
             }
             if let Ok(mut s) = parse_file(&log, Origin::Run, cpt) {
                 s.test_path = Some(r.test_path.clone());
+                s.altered = r.arm != crate::ledger::Arm::AsIs;
                 out.push(s);
                 from_ledger += 1;
             }
@@ -169,6 +192,129 @@ pub fn gather(root: &Path, src: &Sources) -> (Vec<Session>, Gathered) {
         }
     }
     (out, g)
+}
+
+/// `profile --installed`: scan every project dir under `projects` except the repo's own
+/// (and its worktrees) for sessions that invoked one of `skills` (repo-relative dirs under
+/// `root`). A `Skill` call is attributed when its injected "Base directory for this skill:"
+/// path, canonicalized (so symlink installs resolve), lies under one of the repo's skill
+/// dirs. Each kept session is reduced to those invocations (input: the repo skill's name
+/// only) and the calls that touch the skill's directory; loads, listings, other calls and
+/// all text are dropped. Only files containing `"name":"Skill"` are parsed.
+pub fn installed(
+    projects: &Path,
+    root: &Path,
+    skills: &[crate::steering::SkillDir],
+    since: Option<Duration>,
+    show_projects: bool,
+    cpt: f64,
+) -> (Vec<Session>, Installed) {
+    let own = user_dirs(projects, root);
+    let forms = workdir_forms(root);
+    let ledger_logs: std::collections::HashSet<PathBuf> =
+        crate::ledger::read(root).into_iter().filter_map(|r| r.session_log).collect();
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let dirs: Vec<(PathBuf, &crate::steering::SkillDir)> = skills
+        .iter()
+        .map(|s| {
+            let d = canon_root.join(&s.dir);
+            (d.canonicalize().unwrap_or(d), s)
+        })
+        .collect();
+    let mut summary = Installed::default();
+    let mut out = Vec::new();
+    let mut project_set = std::collections::BTreeSet::new();
+    let mut oldest: Option<SystemTime> = None;
+    let mut project_dirs: Vec<PathBuf> = std::fs::read_dir(projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|d| d.is_dir() && !own.contains(d))
+        .collect();
+    project_dirs.sort();
+    for d in project_dirs {
+        for f in jsonl_in(&d) {
+            if !recent(&f, since) || ledger_logs.contains(&f) {
+                continue;
+            }
+            summary.scanned += 1;
+            if let Ok(m) = std::fs::metadata(&f).and_then(|m| m.modified()) {
+                oldest = Some(oldest.map_or(m, |o| o.min(m)));
+            }
+            let Ok(bytes) = std::fs::read(&f) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            if !text.contains(r#""name":"Skill""#) || !mentions_base_under(&text, &dirs) {
+                continue;
+            }
+            let Ok(s) = parse_file(&f, Origin::Installed, cpt) else { continue };
+            if cwd_under(&s, &forms) {
+                continue; // a session in this repo, not another project
+            }
+            let Some(s) = reduce(s, &dirs) else { continue };
+            summary.sessions += 1;
+            summary.invocations += s.calls.iter().filter(|c| c.name == "Skill").count();
+            project_set.insert(s.cwd.clone().unwrap_or_else(|| d.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+            out.push(s);
+        }
+    }
+    summary.projects = project_set.len();
+    if show_projects {
+        summary.project_names = project_set.into_iter().collect();
+    }
+    summary.days_of_logs = oldest
+        .and_then(|o| SystemTime::now().duration_since(o).ok())
+        .map_or(0, |a| a.as_secs().div_ceil(86_400));
+    (out, summary)
+}
+
+/// Cheap pre-check before parsing: does any raw "Base directory for this skill:" value in
+/// the log text resolve under one of `dirs`?
+fn mentions_base_under(text: &str, dirs: &[(PathBuf, &crate::steering::SkillDir)]) -> bool {
+    const MARK: &str = "Base directory for this skill: ";
+    text.match_indices(MARK).any(|(i, _)| {
+        let rest = &text[i + MARK.len()..];
+        let end = rest.find(['"', '\\', '\n']).unwrap_or(rest.len());
+        let p = Path::new(rest[..end].trim());
+        let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        dirs.iter().any(|(d, _)| canon.starts_with(d))
+    })
+}
+
+/// Keep only the Skill calls whose base directory resolves under one of `dirs` (canonical
+/// repo skill dirs) and the calls that mention that base directory; `None` if no call is
+/// attributed. See [`installed`].
+pub fn reduce(mut s: Session, dirs: &[(PathBuf, &crate::steering::SkillDir)]) -> Option<Session> {
+    use serde_json::{json, Value};
+    let mut forms: Vec<String> = Vec::new();
+    let mut keep_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in s.calls.iter_mut().filter(|c| c.name == "Skill") {
+        let Some(base) = s.base_dirs.get(&c.id) else { continue };
+        let canon = Path::new(base).canonicalize().unwrap_or_else(|_| PathBuf::from(base));
+        let Some((dir, sk)) = dirs.iter().find(|(d, _)| canon.starts_with(d)) else { continue };
+        keep_ids.insert(c.id.clone());
+        c.input = json!({ "skill": sk.name });
+        for f in [base.trim_end_matches('/').to_string(), dir.to_string_lossy().into_owned()] {
+            if !forms.contains(&f) {
+                forms.push(f);
+            }
+        }
+    }
+    if keep_ids.is_empty() {
+        return None;
+    }
+    let mentions = |v: &Value| {
+        let text = v.to_string();
+        forms.iter().any(|f| text.contains(f.as_str()))
+    };
+    s.calls.retain(|c| keep_ids.contains(&c.id) || (c.name != "Skill" && mentions(&c.input)));
+    s.base_dirs.retain(|id, _| keep_ids.contains(id));
+    s.injected.retain(|id, _| keep_ids.contains(id));
+    s.loads.clear();
+    s.listed.clear();
+    s.test_path = None;
+    s.altered = true;
+    Some(s)
 }
 
 /// Parse `14d`, `12h`, `2w`, `30m` into a duration.

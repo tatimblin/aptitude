@@ -593,6 +593,16 @@ impl Resolver {
             .is_ok_and(|o| o.status.success())
     }
 
+    /// True if git history (any ref) has seen `rel`; false outside git.
+    fn in_git_history(&self, rel: &str) -> bool {
+        Command::new("git")
+            .args(["log", "--all", "-1", "--format=%h", "--"])
+            .arg(rel.trim_end_matches('/'))
+            .current_dir(&self.root)
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+    }
+
     pub(crate) fn exists(&self, rel: &Path) -> bool {
         self.root.join(rel).exists()
     }
@@ -913,7 +923,16 @@ impl Resolver {
                 .any(|b| join_rel(b, first).is_some_and(|p| self.root.join(&p).is_dir()));
         let filelike =
             has_known_ext(rel) || rel.ends_with('/') || KNOWN_NAMES.contains(&final_segment(rel));
-        if !(partial || (!in_skill && filelike))
+        // A skill naming a repo-root path (`sonos-api/examples/x.rs`): a file of this repo,
+        // not of the user's project, when its first segment is a repo-root directory and git
+        // history has seen the path. Neither base has it, so it is gone.
+        let root_path = in_skill
+            && !partial
+            && filelike
+            && rel.trim_end_matches('/') != first
+            && self.root.join(first).is_dir()
+            && self.in_git_history(rel);
+        if !(partial || root_path || (!in_skill && filelike))
             || is_placeholder_name(rel)
             || self.exists_elsewhere(rel)
             || self.git_ignored(rel)

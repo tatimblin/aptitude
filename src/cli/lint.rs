@@ -32,6 +32,10 @@ pub struct LintArgs {
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
 
+    /// With --base: show every finding, not only the ones the base commit does not have
+    #[arg(long, requires = "base")]
+    pub all: bool,
+
     /// Add a Claude Code PostToolUse hook that runs `aptitude lint --hook` on steering writes,
     /// to the project's .claude/settings.json (or the user's with --user)
     #[arg(long, conflicts_with = "uninstall_hook")]
@@ -73,7 +77,19 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
     };
     let mut result =
         engine::lint_against(&model, base.as_ref().map(|(_, m)| m), &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
-    result.retain_paths(&relative_paths(&args.paths, &cwd, &root));
+    let keep = relative_paths(&args.paths, &cwd, &root);
+    result.retain_paths(&keep);
+    if let (Some((tree, base_model)), false) = (&base, args.all) {
+        // The base lint runs every rule the head lint does, script rules included.
+        let mut before = engine::lint(base_model, &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
+        let mut base_model = base_model.clone();
+        crate::lint::baseline::remap(&mut base_model, &mut before.diagnostics, &crate::lint::baseline::renames(&root, &tree.sha));
+        let diff = crate::lint::diff::match_items(&base_model, &model);
+        let (shown, hidden) =
+            crate::lint::baseline::subtract(std::mem::take(&mut result.diagnostics), &before.diagnostics, &diff);
+        result.diagnostics = shown;
+        result.hidden = hidden.len();
+    }
     add_open_rates(&root, &model, &mut result.diagnostics);
 
     print!("{}", render(&result, args.json)?);

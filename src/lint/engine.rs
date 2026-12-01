@@ -51,6 +51,14 @@ pub struct LintResult {
     pub diagnostics: Vec<Diagnostic>,
     /// Every rule that ran: `(name, origin, severity)`, sorted by name.
     pub rules_run: Vec<(String, String, Severity)>,
+    /// Findings left out because the base commit already had them (`lint --base` without
+    /// `--all`); see [`super::baseline`]. Not counted by the exit code.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hidden: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl LintResult {
@@ -189,7 +197,7 @@ fn run(
         .iter()
         .map(|r| (r.rule.name().to_string(), r.config.origin.clone(), r.config.severity))
         .collect();
-    Ok(LintResult { diagnostics, rules_run })
+    Ok(LintResult { diagnostics, rules_run, hidden: 0 })
 }
 
 /// Sort diagnostics by path, line, rule (then message, for determinism).

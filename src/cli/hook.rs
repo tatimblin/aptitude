@@ -4,8 +4,8 @@
 //! Install adds, under `hooks.PostToolUse` of `.claude/settings.json` (repo root) or
 //! `~/.claude/settings.json` (`--user`), the entry
 //! `{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "aptitude lint --hook"}]}`.
-//! The command is the bare, portable `aptitude lint --hook` when an `aptitude` is on `$PATH`;
-//! otherwise it is this binary's absolute path, which only works on this machine. Our entry
+//! The command is the canonical absolute path of the binary doing the install (`<exe> lint
+//! --hook`), never a `$PATH` lookup; a different `aptitude` on `$PATH` is mentioned, not used. Our entry
 //! is recognized by a command whose executable is named `aptitude` (bare or a path) followed
 //! by ` lint --hook` (another tool's `x lint --hook` is left alone); re-installing updates its command instead of adding another. Everything else in
 //! the file is preserved, including key order. Uninstall (same `--user` choice of file)
@@ -69,33 +69,23 @@ pub fn run_uninstall(user: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// The portable hook command, resolved through `$PATH`.
+/// The bare hook command an earlier version installed (resolved through `$PATH`); still
+/// recognized as ours, so re-installing replaces it in place.
 pub const BARE_COMMAND: &str = "aptitude lint --hook";
 
-/// Pick the hook command. With an `aptitude` on `$PATH` (`on_path`), the bare
-/// [`BARE_COMMAND`], which works for everyone sharing the settings file. Otherwise the
-/// absolute path of `exe` and a note that it is machine-specific.
+/// Pick the hook command: always the absolute path of `exe`, the binary doing the install,
+/// so the hook runs the aptitude the user just ran rather than whatever `$PATH` resolves to
+/// later. When a different `aptitude` is on `$PATH` (`on_path`), the note names it; it is
+/// not used.
 pub fn choose_command(exe: &Path, on_path: Option<&Path>) -> (String, Option<String>) {
-    if let Some(found) = on_path {
-        let same = found.canonicalize().is_ok_and(|f| f == exe);
-        let note = (!same).then(|| {
-            format!(
-                "`aptitude` on PATH is {}, not this binary ({}); the hook will run that one",
-                found.display(),
-                exe.display()
-            )
-        });
-        return (BARE_COMMAND.to_string(), note);
-    }
-    (
-        hook_command(exe),
-        Some(
-            "no `aptitude` on PATH: the hook uses this binary's absolute path, which is \
-             machine-specific; others sharing this settings file need `aptitude` on their PATH \
-             and to re-run `aptitude lint --install-hook`"
-                .to_string(),
-        ),
-    )
+    let note = on_path.filter(|found| !found.canonicalize().is_ok_and(|f| f == exe)).map(|found| {
+        format!(
+            "`aptitude` on PATH is {}, a different binary; the hook uses this one ({})",
+            found.display(),
+            exe.display()
+        )
+    });
+    (hook_command(exe), note)
 }
 
 /// The first executable file named `name` in the `PATH`-style list `path`.
@@ -337,19 +327,18 @@ mod tests {
         assert_eq!(find_on_path("aptitude", Some(std::ffi::OsStr::new(""))), None);
         assert_eq!(find_on_path("aptitude", None), None);
 
-        // Same binary on PATH: bare command, no note.
-        assert_eq!(choose_command(&on_path, Some(&on_path)), (BARE_COMMAND.into(), None));
-        // A different aptitude on PATH: still bare, with a note naming it.
+        // Same binary on PATH: its absolute path, no note.
+        let canon = on_path.canonicalize().unwrap();
+        assert_eq!(choose_command(&canon, Some(&on_path)), (hook_command(&canon), None));
+        // A different aptitude on PATH: mentioned, not used.
         let other = Path::new("/opt/bin/aptitude");
         let (cmd, note) = choose_command(other, Some(&on_path));
-        assert_eq!(cmd, BARE_COMMAND);
-        assert!(note.unwrap().contains(&on_path.display().to_string()));
-        // None on PATH: the absolute path, flagged as machine-specific.
-        let (cmd, note) = choose_command(other, None);
         assert_eq!(cmd, CMD);
-        assert!(note.unwrap().contains("machine-specific"));
+        assert!(note.unwrap().contains(&on_path.display().to_string()));
+        // None on PATH: the absolute path, no note.
+        assert_eq!(choose_command(other, None), (CMD.into(), None));
 
-        // Both forms are ours: switching between them updates in place.
+        // Both forms are ours: an old bare entry is updated in place to the absolute path.
         assert!(is_ours(BARE_COMMAND) && is_ours(CMD));
         let p = dir.path().join("settings.json");
         assert_eq!(install(&p, CMD).unwrap(), Change::Added);

@@ -8,7 +8,8 @@ as good steering is your call, so opinions are rules you write yourself (see
 ```bash
 aptitude lint                     # the whole repo
 aptitude lint skills/report/      # only findings in these paths
-aptitude lint --base main         # also the diff rules, against main
+aptitude lint --base main         # only findings new since main, plus the diff rules
+aptitude lint --base main --all   # every finding, pre-existing ones included
 aptitude lint --json              # machine-readable
 aptitude lint --max-warnings 0    # fail on any warning (errors always fail)
 aptitude lint --rule stale-ref    # only this rule (repeatable)
@@ -21,7 +22,7 @@ All built-in rules are in the `aptitude:facts` preset, which is on by default.
 
 | Rule | Default | Reports |
 |---|---|---|
-| `stale-ref` | warning | A path, script, make target or npm script the steering names that no longer exists (with the commit that deleted or renamed it). |
+| `stale-ref` | warning | A path, script, make target or npm script the steering names that no longer exists (with the commit that deleted or renamed it). In a skill, a path resolves against the skill's folder, then the repo root; a repo-root path whose first folder exists is reported once git history shows it existed. |
 | `orphan-file` | info | A file in a skill that `SKILL.md` never leads to, so the agent may never open it. |
 | `skill-frontmatter` | error | A `SKILL.md` whose `name`, `description` or `compatibility` breaks the Agent Skills spec, or whose sibling `plugin.json` has a different `name`. |
 | `skill-dependency` | info | A skill that uses another skill (runs its script, points into its folder, invokes it); at warning, a test that installs the one without the other. |
@@ -29,6 +30,18 @@ All built-in rules are in the `aptitude:facts` preset, which is on by default.
 | `duplicate` | info | The same rule written twice in steering that loads together. |
 | `budget` | info | A source or total over a token budget you set. Reports nothing until you set one. |
 | `coverage` | info | A CLAUDE.md, rules file or `SKILL.md` that no aptitude test lists in its `context:`. Quiet in a repo with no tests. Test fixtures are not steering and are never reported. |
+
+### `--base`: new findings only
+
+`aptitude lint --base <ref>` lints the steering at `<ref>` too (script rules included) and
+shows only the findings the base does not have; the footer counts the rest ("1 new finding
+(11 pre-existing hidden; --all shows them)"). The exit code and `--max-warnings` count only
+the findings shown. A finding is pre-existing when the base has one of the same rule about
+the same item (items are matched across edits, so rewording a line keeps its finding), or in
+the same file with the same message, digits ignored. Renamed files (`git diff -M`) are
+followed. A second copy of an existing finding is new, and the diff rules below are always
+new. `--all` shows everything. The `--hook` uses the same matching against the pre-edit
+content.
 
 With `--base <ref>` only:
 
@@ -155,6 +168,7 @@ warnings and errors the edit introduced, and Claude Code feeds them back to the 
 other case exits 0 quietly. If `.aptitude.yaml` fails to parse, the hook prints one line
 saying so and exits 0.
 
-The hook command is `aptitude lint --hook` when `aptitude` is on your `PATH`, so the settings
-file works for everyone who shares it. Otherwise it is this binary's absolute path, which only
-works on your machine.
+The hook command is the absolute path of the `aptitude` binary that ran the install, so the
+hook runs that binary and not whatever `PATH` finds later; if a different `aptitude` is on
+`PATH`, the install says so. The path only works on your machine: others sharing a project
+settings file re-run `aptitude lint --install-hook`, which updates the entry in place.

@@ -22,10 +22,12 @@
 //!
 //! ## Which findings are "new"
 //!
-//! The same lint runs against the file's *baseline* content, and a current finding counts as
-//! new unless the baseline lint has a finding with the same rule and message (digits stripped,
-//! so line numbers and token counts don't matter). Findings are matched as a multiset, so a
-//! second copy of an existing finding is still new. The baseline is the pre-edit content from
+//! The same lint runs against the file's *baseline* content, and the baseline's findings are
+//! subtracted with [`crate::lint::baseline::subtract`] (as `lint --base` does): a current
+//! finding is new unless the baseline has one of the same rule about the same item (matched
+//! with `diff::match_items`) or with the same message (digits stripped, so line numbers and
+//! token counts don't matter). Findings are matched as a multiset, so a second copy of an
+//! existing finding is still new. The baseline is the pre-edit content from
 //! the payload (`tool_response.originalFile`, present for Edit) when there is one, since that
 //! is the true "before"; else the file's content at `HEAD`. A file with neither (a new
 //! untracked file, or a repo without git) has no baseline: every finding is new.
@@ -39,7 +41,7 @@
 //! without symlinks the other entries are left out, which can only hide findings (a ref that
 //! exists looks stale at HEAD too, and matching findings are dropped).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -260,20 +262,8 @@ fn findings_if_steering(
     let head_model = build(&mirror_root, &steering)?;
     let before = file_findings(&head_model, cfg, mirror_cfg.as_deref(), rel)?;
 
-    let mut seen: HashMap<(String, String), usize> = HashMap::new();
-    for d in &before {
-        *seen.entry(key(d)).or_default() += 1;
-    }
-    Ok(Some(current
-        .into_iter()
-        .filter(|d| match seen.get_mut(&key(d)) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                false
-            }
-            _ => true,
-        })
-        .collect()))
+    let diff = crate::lint::diff::match_items(&head_model, &model);
+    Ok(Some(crate::lint::baseline::subtract(current, &before, &diff).0))
 }
 
 /// Lint `model` (without script rules) and keep the warning/error findings in `rel`.
@@ -286,12 +276,6 @@ fn file_findings(
     let mut result = engine::lint_without_scripts(model, cfg, cfg_path)?;
     result.diagnostics.retain(|d| d.path == rel && d.severity >= Severity::Warning);
     Ok(result.diagnostics)
-}
-
-/// Match key of a finding: rule and message with digit runs removed.
-fn key(d: &Diagnostic) -> (String, String) {
-    let msg: String = d.message.chars().filter(|c| !c.is_ascii_digit()).collect();
-    (d.rule.clone(), msg)
 }
 
 /// `rel`'s content at HEAD, or `None` if untracked or not in a git repo.

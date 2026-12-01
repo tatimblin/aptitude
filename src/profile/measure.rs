@@ -48,8 +48,15 @@ pub struct SessionCounts {
     pub user: usize,
     /// aptitude runs.
     pub runs: usize,
-    /// Both.
+    /// Sessions in other projects that invoked this repo's skills (`--installed`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub installed: usize,
+    /// All of them.
     pub total: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Tokens loaded into every session, from the model.
@@ -336,6 +343,8 @@ fn sources(sessions: &[Session], map: &PathMap, model: &SteeringModel) -> Vec<So
         loads: usize,
         tokens: u32,
         mem_type: Option<String>,
+        /// Sessions and startup loads among the unaltered sessions (for the notes).
+        clean: (usize, usize),
     }
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
     for s in sessions {
@@ -354,19 +363,27 @@ fn sources(sessions: &[Session], map: &PathMap, model: &SteeringModel) -> Vec<So
             let a = acc.get_mut(&k).expect("inserted");
             a.sessions += 1;
             a.startup += usize::from(startup);
+            if !s.altered {
+                a.clean.0 += 1;
+                a.clean.1 += usize::from(startup);
+            }
         }
     }
     let n = sessions.len();
+    // Load-mode notes count only as-is runs and real sessions: a without-context or variant
+    // arm removes steering on purpose, so its missing loads say nothing about the declaration.
+    let n_clean = sessions.iter().filter(|s| !s.altered).count();
     let measured = |load: Option<&Load>, a: Option<&Acc>| -> Option<LoadUse> {
         if n == 0 {
             return None;
         }
+        let clean = a.map_or((0, 0), |a| a.clean);
         let a = a.map_or((0, 0, 0), |a| (a.sessions, a.startup, a.loads));
         Some(LoadUse {
             sessions_loaded: a.0,
             sessions_startup: a.1,
             loads: a.2,
-            disagreement: load.and_then(|l| disagreement(l, a.0, a.1, n)),
+            disagreement: load.and_then(|l| disagreement(l, clean.0, clean.1, n_clean)),
         })
     };
 
@@ -570,6 +587,7 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
     let counts = SessionCounts {
         user: sessions.iter().filter(|s| s.origin == Origin::User).count(),
         runs: sessions.iter().filter(|s| s.origin == Origin::Run).count(),
+        installed: sessions.iter().filter(|s| s.origin == Origin::Installed).count(),
         total: sessions.len(),
     };
 
@@ -767,7 +785,11 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
         sessions: counts,
         gathered,
         totals: totals(ctx.model),
-        sources: sources(sessions, &map, ctx.model),
+        sources: {
+            // Sessions of other projects (`--installed`) say nothing about this repo's loads.
+            let own: Vec<Session> = sessions.iter().filter(|s| s.origin != Origin::Installed).cloned().collect();
+            sources(&own, &map, ctx.model)
+        },
         skills,
         other_listed,
         skill_files,

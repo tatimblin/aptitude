@@ -197,6 +197,25 @@ fn measures_loads_skills_and_files() {
 }
 
 #[test]
+fn altered_arms_do_not_count_toward_load_notes() {
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    let projects = tempfile::tempdir().unwrap();
+    let dir = projects.path().join(encode_dir(&cwd));
+    write(&dir.join("s1.jsonl"), &session_log(&cwd));
+    write(&dir.join("s2.jsonl"), &prompt("z1", "2026-11-02T00:00:00.000Z", &cwd, "hello"));
+    let (mut sessions, g) = collect::gather(&root, &sources(projects.path(), true, false));
+    // The session that loads nothing is a without-context arm: CLAUDE.md is not "declared
+    // always; loaded in 1/2".
+    sessions.iter_mut().find(|s| s.path.ends_with("s2.jsonl")).unwrap().altered = true;
+    let p = profile_of(&root, &sessions, g);
+    let m = p.sources.iter().find(|l| l.source == "CLAUDE.md").unwrap().measured.clone().unwrap();
+    assert_eq!(m.sessions_loaded, 1);
+    assert_eq!(m.disagreement, None);
+}
+
+#[test]
 fn fallback_scan_keeps_sessions_under_the_repo() {
     let r = repo();
     let root = r.path().canonicalize().unwrap();
@@ -240,4 +259,55 @@ fn since_and_disagreement() {
     assert!(disagreement(&Load::OnDemand, 2, 1, 4).unwrap().contains("at startup in 1/4"));
     assert_eq!(disagreement(&Load::OnRead { dir: "db".into() }, 1, 0, 4), None);
     assert_eq!(disagreement(&Load::Unknown, 0, 0, 4), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_attributes_symlinked_skills_and_keeps_no_text() {
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let link = home.path().join(".claude/skills/foo");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(root.join("skills/foo"), &link).unwrap();
+    let link = link.to_string_lossy().into_owned();
+    let cwd = "/elsewhere/other-proj";
+    let log = [
+        prompt("u1", "2026-11-01T00:00:01.000Z", cwd, "secret prompt text"),
+        call("c1", "2026-11-01T00:00:02.000Z", "t1", "Skill", json!({"skill":"foo","args":"secret args"})),
+        meta("m1", "2026-11-01T00:00:02.200Z", "t1", &format!("Base directory for this skill: {link}\n\nbody")),
+        call("c2", "2026-11-01T00:00:03.000Z", "t2", "Read", json!({"file_path":format!("{link}/references/a.md")})),
+        call("c3", "2026-11-01T00:00:04.000Z", "t3", "Bash", json!({"command":"cat secret.txt"})),
+        call("c4", "2026-11-01T00:00:05.000Z", "t4", "Skill", json!({"skill":"plugin:bar"})),
+        meta("m2", "2026-11-01T00:00:05.200Z", "t4", "Base directory for this skill: /plugins/bar\n\nx"),
+    ]
+    .join("\n");
+    let projects = tempfile::tempdir().unwrap();
+    write(&projects.path().join(encode_dir(cwd)).join("s1.jsonl"), &log);
+    // No Skill call: scanned, never parsed. A session inside the repo: not "other".
+    write(&projects.path().join("-x").join("s2.jsonl"), &prompt("u1", "2026-11-01T00:00:01.000Z", "/x", "hi"));
+    write(&projects.path().join("-y").join("s3.jsonl"), &session_log(&root.join("sub").to_string_lossy()));
+    let skills = steering::discover::skills(&root).unwrap();
+    let (sessions, summary) = collect::installed(projects.path(), &root, &skills, None, false, 4.0);
+    assert_eq!((summary.scanned, summary.sessions, summary.projects, summary.invocations), (3, 1, 1, 1));
+    assert!(summary.project_names.is_empty());
+    let s = &sessions[0];
+    assert_eq!(s.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Skill", "Read"]);
+    assert!(s.loads.is_empty() && s.listed.is_empty());
+
+    let g = collect::Gathered { installed: Some(summary), ..Default::default() };
+    let p = profile_of(&root, &sessions, g);
+    let foo = p.skills.iter().find(|s| s.skill == "foo").unwrap();
+    assert_eq!(foo.measured.as_ref().unwrap().invocations, 1);
+    let files = &p.skill_files[0];
+    assert_eq!(files.files.iter().find(|f| f.path == "skills/foo/references/a.md").unwrap().opened, 1);
+    let json = serde_json::to_string(&p).unwrap();
+    let text = super::render::text(&p);
+    for out in [&json, &text] {
+        assert!(!out.contains("secret") && !out.contains("other-proj"), "{out}");
+    }
+    assert!(text.contains("installed: 1 session in 1 other project invoked this repo's skills"), "{text}");
+
+    let (_, named) = collect::installed(projects.path(), &root, &skills, None, true, 4.0);
+    assert_eq!(named.project_names, [cwd]);
 }

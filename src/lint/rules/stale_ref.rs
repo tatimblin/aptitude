@@ -249,6 +249,31 @@ mod tests {
     }
 
     #[test]
+    fn skill_names_a_deleted_repo_root_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        write(root, "sonos-api/examples/integration_test.rs", "fn main() {}");
+        write(root, "sonos-api/src/lib.rs", "");
+        write(
+            root,
+            ".claude/skills/s/SKILL.md",
+            "---\nname: s\ndescription: d\n---\n# S\n\n- See `sonos-api/examples/integration_test.rs`.\n\
+             - Edit `sonos-api/src/lib.rs`.\n- In your app, open `sonos-api/src/never.rs`.\n- Open `src/app.rs`.\n",
+        );
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "add"]);
+        git(root, &["rm", "-q", "sonos-api/examples/integration_test.rs"]);
+        git(root, &["commit", "-qm", "rm"]);
+        let model = crate::steering::build(root, &Default::default()).unwrap();
+        let d = run(&StaleRef, &model, "");
+        let msgs: Vec<&str> = d.iter().map(|d| d.message.as_str()).collect();
+        // Deleted in history: reported. Existing, never-seen and project paths: not.
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].starts_with("`sonos-api/examples/integration_test.rs` no longer exists (deleted in"), "{msgs:?}");
+    }
+
+    #[test]
     fn deleted_file_is_stale_with_sha() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

@@ -1,21 +1,33 @@
 //! `aptitude prune` for a single steering item: mutation testing for steering.
 //!
-//! For every aptitude test covering the item's source file, three run kinds are compared:
+//! For every selected test covering the item's source file, three arms are compared:
 //!
-//! - **base**: the test as-is;
+//! - **as-is**: the test as written;
 //! - **without**: the test with its `context:` stripped (`--without-context`);
 //! - **variant**: the test with only the item removed.
 //!
-//! A test can vouch for an item only if it is *sensitive*: it reliably passes as-is and
-//! reliably fails without its steering. The item is [`Verdict::Needed`] when a sensitive
-//! test regresses in the variant, and [`Verdict::NoChangeDetected`] (never "not needed")
-//! when no sensitive test does. See `docs/design/steering-lint.md` section 7.
+//! Sensitivity is judged **per assertion**. An assertion can vouch for steering only if it
+//! is *sensitive*: it passes as-is at least [`base_reliable`]'s bar and fails without context
+//! at least [`without_detects`]'s bar. An assertion that never passes as-is is *failing
+//! as-is* (a broken test, reported, not flaky); one that passes sometimes but under the bar is
+//! *flaky*; one that still passes without context is *undetected*. A test vouches through its
+//! sensitive assertions only: the item is [`Verdict::Needed`] when a sensitive assertion
+//! regresses in the variant, and [`Verdict::NoChangeDetected`] (never "not needed") when
+//! none does. See `docs/design/steering-lint.md` section 7.
 //!
-//! Results are cached per run kind in `.aptitude/cache/prune.json` at the repo root, keyed
-//! by the test, the model, a hash of everything the workspace receives (the test file, the
-//! whole fixture tree, `context:` sources, symlinks followed) and the resolved run settings,
-//! plus, for the variant, the removed item's source, line range and text. A rerun (or a
-//! higher `--runs`) only runs what is missing.
+//! **Selection.** By default only covering tests with at least one assertion that is
+//! sensitive or not yet measured *and* whose terms overlap the item's ([`overlap`]) run; when
+//! none does, prune says so and runs nothing. [`Selection::All`] (`--all-tests`) runs every
+//! covering test, [`Selection::Tests`] (`--test`) the named ones.
+//!
+//! **Reuse.** Every run is appended to the run ledger (`.aptitude/runs.jsonl`, source
+//! `prune`; see [`crate::ledger`]), and earlier ledger records with the same test path, arm,
+//! steering hash ([`steering_hash`]) and model count toward the runs needed, whichever
+//! command made them (`run`, `check`, `prune`). The most recent `runs` records of an arm are
+//! used. The old `.aptitude/cache/prune.json` is migrated: when a prune needs an arm that
+//! the old cache holds for the current steering, those runs are moved into the ledger and
+//! the entry is dropped from the old file (deleted once empty). `--dry-run` reads both and
+//! writes neither.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -27,16 +39,22 @@ use serde::{Deserialize, Serialize};
 use crate::agents::AgentOptions;
 use crate::config::{Config, RunSettings};
 use crate::execute::{execute_test_with_options, RunOptions};
+use crate::ledger::{self, Arm};
 use crate::lint::diagnostic::Edit;
 use crate::report::TestReport;
 use crate::steering::{fnv1a32, Item, Load, SourceKind, SteeringModel, TestRef};
 use crate::workspace::Transform;
-use crate::yaml::{ContextEntry, Test, TestOptions};
+use crate::yaml::{Assertion, ContextEntry, Test, TestOptions};
+
+pub use crate::ledger::AssertionResult;
 
 use super::{coverage, edit};
 
-/// Repo-relative path of the prune cache.
+/// Repo-relative path of the old prune cache (migrated into the ledger on use).
 pub const CACHE_PATH: &str = ".aptitude/cache/prune.json";
+
+/// `source` of the ledger records prune writes.
+pub const SOURCE: &str = "prune";
 
 /// Max agent runs in flight at once within one test.
 const PARALLEL_RUNS: usize = 2;
@@ -55,6 +73,25 @@ pub enum RunKind {
     Without,
     /// The test with the item removed.
     Variant,
+}
+
+impl RunKind {
+    /// The ledger arm of this kind for item `item_id`.
+    pub fn arm(self, item_id: &str) -> Arm {
+        match self {
+            RunKind::Base => Arm::AsIs,
+            RunKind::Without => Arm::WithoutContext,
+            RunKind::Variant => Arm::Variant { item_id: item_id.to_string() },
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            RunKind::Base => "as-is",
+            RunKind::Without => "without context",
+            RunKind::Variant => "without the item",
+        }
+    }
 }
 
 /// One agent run to perform.
@@ -93,17 +130,10 @@ impl Runner for LiveRunner {
 }
 
 // ---------------------------------------------------------------------------
-// Run records and the cache
+// Run records, the ledger and the old cache
 // ---------------------------------------------------------------------------
 
-/// One assertion's result in one run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssertionResult {
-    pub id: String,
-    pub passed: bool,
-}
-
-/// The cached result of one run.
+/// The part of one run the verdict needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     /// Every assertion passed.
@@ -116,11 +146,7 @@ pub struct RunRecord {
 impl RunRecord {
     /// Summarize a report (reads its session log for the token count).
     pub fn from_report(report: &TestReport) -> Self {
-        let tokens = report
-            .session_log_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|log| crate::trigger::session_tokens(&log));
+        let tokens = read_log(report).map(|log| crate::trigger::session_tokens(&log));
         RunRecord {
             passed: report.passed(),
             assertions: report
@@ -132,12 +158,72 @@ impl RunRecord {
         }
     }
 
+    fn from_ledger(r: &ledger::RunRecord) -> Self {
+        RunRecord { passed: r.passed, assertions: r.assertions.clone(), tokens: r.tokens }
+    }
+
     fn assertion_passed(&self, id: &str) -> bool {
         self.assertions.iter().any(|a| a.id == id && a.passed)
     }
 }
 
-/// One cache entry: all runs of one (test, model, steering, kind).
+fn read_log(report: &TestReport) -> Option<String> {
+    report.session_log_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
+}
+
+/// `skill` params of `Skill` tool calls in a session log, in order.
+pub fn skills_in_log(log: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in log.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+            continue;
+        }
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            if c["type"] == "tool_use" && c["name"] == "Skill" {
+                if let Some(s) = c["input"]["skill"].as_str() {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Names of the skills a test's `context:` installs (`.claude/skills/<name>`).
+fn context_skills(opts: &TestOptions) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in &opts.context {
+        let p = match e {
+            ContextEntry::From { path, .. } | ContextEntry::Replace { path, .. } | ContextEntry::Path(path) => path,
+        };
+        let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if let Some(i) = parts.windows(2).position(|w| w[0] == ".claude" && w[1] == "skills") {
+            if let Some(name) = parts.get(i + 2) {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What identifies an arm's runs: the ledger tuple, plus the old cache's key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmKey {
+    /// Repo-relative test path.
+    pub test_path: PathBuf,
+    pub arm: Arm,
+    /// 8 hex chars of [`steering_hash`].
+    pub steering_hash: String,
+    /// Resolved model (`None` = the agent's default).
+    pub model: Option<String>,
+    /// Key of the same arm in the old prune cache.
+    pub legacy_key: String,
+}
+
+/// One entry of the old prune cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheEntry {
     pub test: PathBuf,
@@ -145,53 +231,125 @@ pub struct CacheEntry {
     pub runs: Vec<RunRecord>,
 }
 
-/// The prune result cache. `path: None` keeps it in memory only.
+/// The old prune cache (`.aptitude/cache/prune.json`), read for migration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cache {
     pub version: u32,
     pub entries: BTreeMap<String, CacheEntry>,
-    #[serde(skip)]
-    path: Option<PathBuf>,
 }
 
-impl Cache {
-    /// Load the cache at `path`; a missing or unreadable file gives an empty cache.
-    pub fn load(path: Option<&Path>) -> Self {
-        let mut cache: Cache = path
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .filter(|c: &Cache| c.version == 1)
-            .unwrap_or_default();
-        cache.version = 1;
-        cache.path = path.map(Path::to_path_buf);
-        cache
-    }
+/// Runs available for reuse: ledger records, plus not-yet-migrated old cache entries.
+/// `persist: false` keeps everything in memory (nothing is read or written).
+pub struct Store {
+    root: PathBuf,
+    persist: bool,
+    records: Vec<ledger::RunRecord>,
+    legacy: Cache,
+    /// Unix seconds of the old cache file (the `ts` migrated records get).
+    legacy_ts: i64,
+}
 
-    /// Write the cache back (no-op for an in-memory cache).
-    pub fn save(&self) -> Result<()> {
-        let Some(path) = &self.path else { return Ok(()) };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("Failed to create {}", dir.display()))?;
+impl Store {
+    /// Open the ledger and old cache under `root`.
+    pub fn open(root: &Path, persist: bool) -> Self {
+        let mut s = Store { root: root.to_path_buf(), persist, records: Vec::new(), legacy: Cache::default(), legacy_ts: 0 };
+        if !persist {
+            return s;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)? + "\n")
-            .with_context(|| format!("Failed to write {}", path.display()))
+        s.records = ledger::read(root);
+        let p = root.join(CACHE_PATH);
+        if let Some(c) = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Cache>(&t).ok())
+            .filter(|c| c.version == 1)
+        {
+            s.legacy = c;
+            s.legacy_ts = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+        }
+        s
     }
 
-    /// Cached runs for `key`.
-    pub fn runs(&self, key: &str) -> &[RunRecord] {
-        self.entries.get(key).map(|e| e.runs.as_slice()).unwrap_or(&[])
+    /// The most recent `n` runs of `key` (old cache runs count as older than ledger
+    /// records), each with the source that made it.
+    pub fn runs(&self, key: &ArmKey, n: usize) -> Vec<(RunRecord, String)> {
+        let mut all: Vec<(RunRecord, String)> = self
+            .legacy
+            .entries
+            .get(&key.legacy_key)
+            .map(|e| e.runs.iter().map(|r| (r.clone(), SOURCE.to_string())).collect())
+            .unwrap_or_default();
+        all.extend(
+            self.records
+                .iter()
+                .filter(|r| {
+                    r.test_path == key.test_path
+                        && r.arm == key.arm
+                        && r.steering_hash == key.steering_hash
+                        && r.model == key.model
+                })
+                .map(|r| (RunRecord::from_ledger(r), r.source.clone())),
+        );
+        let skip = all.len().saturating_sub(n);
+        all.split_off(skip)
+    }
+
+    /// Move the old cache's runs of `key` into the ledger.
+    fn migrate(&mut self, key: &ArmKey, test_name: &str) -> Result<()> {
+        let Some(entry) = self.legacy.entries.remove(&key.legacy_key) else { return Ok(()) };
+        for r in &entry.runs {
+            self.add(ledger::RunRecord {
+                v: ledger::VERSION,
+                ts: self.legacy_ts,
+                source: SOURCE.into(),
+                test_path: key.test_path.clone(),
+                test_name: test_name.to_string(),
+                arm: key.arm.clone(),
+                steering_hash: key.steering_hash.clone(),
+                model: key.model.clone(),
+                session_log: None,
+                passed: r.passed,
+                assertions: r.assertions.clone(),
+                skill_invoked: None,
+                skills_invoked: Vec::new(),
+                tokens: r.tokens,
+            })?;
+        }
+        if !self.persist {
+            return Ok(());
+        }
+        let p = self.root.join(CACHE_PATH);
+        if self.legacy.entries.is_empty() {
+            let _ = std::fs::remove_file(&p);
+        } else {
+            std::fs::write(&p, serde_json::to_string_pretty(&self.legacy)? + "\n")
+                .with_context(|| format!("Failed to write {}", p.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Record one run (appended to the ledger when persistent).
+    fn add(&mut self, rec: ledger::RunRecord) -> Result<()> {
+        if self.persist {
+            ledger::append(&self.root, &rec)?;
+        }
+        self.records.push(rec);
+        Ok(())
     }
 }
 
-/// Cache key: fnv1a32 (8 hex chars) of the test path, the model and the steering hash of
-/// the run kind (`base:<h>`, `without:<h>`, `variant:<h>:<item text hash>`).
+/// Old cache key: fnv1a32 (8 hex chars) of the test path, the model and the steering hash
+/// of the run kind (`base:<h>`, `without:<h>`, `variant:<h>:<item text hash>`).
 pub fn cache_key(test_path: &Path, model: &str, kind_hash: &str) -> String {
     let s = format!("{}\0{}\0{}", test_path.display(), model, kind_hash);
     format!("{:08x}", fnv1a32(s.as_bytes()))
 }
 
-/// The steering-content part of a cache key for `kind`. `steering` is
+/// The steering-content part of an old cache key for `kind`. `steering` is
 /// [`steering_hash`] of the test; `item` is [`item_key`] of the removed item (variant only).
 pub fn kind_hash(kind: RunKind, steering: u32, item: &str) -> String {
     match kind {
@@ -201,8 +359,8 @@ pub fn kind_hash(kind: RunKind, steering: u32, item: &str) -> String {
     }
 }
 
-/// What identifies a removed item in a variant key: its source path, line range and text
-/// (two identical bullets in different files, or at different lines, are different variants).
+/// What identified a removed item in an old cache variant key: its source path, line range
+/// and text.
 pub fn item_key(item: &Item) -> String {
     format!("{}:{}-{}\0{}", item.source.display(), item.lines.0, item.lines.1, item.text)
 }
@@ -307,17 +465,7 @@ impl std::fmt::Display for Count {
     }
 }
 
-/// Whether a test can vouch for steering, from its base and without-context runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Sensitivity {
-    Sensitive,
-    /// The test does not pass reliably as-is.
-    FlakyBase(Count),
-    /// The test still passes without its steering.
-    Undetected(Count),
-}
-
-/// Base must pass at least `ceil(0.8 n)` of `n` runs (`n - 1` for `3 <= n <= 5`, all of
+/// As-is must pass at least `ceil(0.8 n)` of `n` runs (`n - 1` for `3 <= n <= 5`, all of
 /// them for `n < 3`).
 pub fn base_reliable(base: Count) -> bool {
     let n = base.runs;
@@ -338,17 +486,73 @@ pub fn without_detects(without: Count) -> bool {
     n > 0 && failed >= 2.max(n.div_ceil(2)).min(n)
 }
 
-/// A test is sensitive iff [`base_reliable`] and [`without_detects`].
-pub fn sensitivity(base: Count, without: Count) -> Sensitivity {
-    if !base_reliable(base) {
-        return Sensitivity::FlakyBase(base);
+/// What one assertion can say about the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Label {
+    /// Not measured yet (or not all of its runs are in).
+    Unknown,
+    /// Never passes as-is: the test is broken, not flaky. Excluded.
+    FailingAsIs,
+    /// Passes as-is sometimes, under the bar. Excluded.
+    Flaky,
+    /// Still passes without context: it does not detect its steering. Excluded.
+    Undetected,
+    /// Passes as-is and fails without context: it can vouch (variant not run yet).
+    Sensitive,
+    /// Sensitive, and the variant did not regress it.
+    NoChange,
+    /// Sensitive, and the variant regressed it.
+    Regressed,
+}
+
+impl Label {
+    fn text(self) -> &'static str {
+        match self {
+            Label::Unknown => "not measured",
+            Label::FailingAsIs => "failing as-is",
+            Label::Flaky => "flaky",
+            Label::Undetected => "undetected",
+            Label::Sensitive => "sensitive",
+            Label::NoChange => "no change",
+            Label::Regressed => "regressed",
+        }
     }
-    let detects = without_detects(without);
-    if detects {
-        Sensitivity::Sensitive
-    } else {
-        Sensitivity::Undetected(without)
+
+    /// Sensitive (any stage of it) or not yet measured: worth running for.
+    pub fn selectable(self) -> bool {
+        !matches!(self, Label::FailingAsIs | Label::Flaky | Label::Undetected)
     }
+
+    fn sensitive(self) -> bool {
+        matches!(self, Label::Sensitive | Label::NoChange | Label::Regressed)
+    }
+}
+
+/// An assertion's sensitivity from its as-is and without-context counts (`None` while the
+/// arm's runs are not all in): [`Label::Unknown`], [`Label::FailingAsIs`] (0 passes as-is),
+/// [`Label::Flaky`] (below [`base_reliable`]), [`Label::Undetected`] (below
+/// [`without_detects`]) or [`Label::Sensitive`].
+pub fn assertion_label(base: Option<Count>, without: Option<Count>) -> Label {
+    let Some(b) = base.filter(|b| b.runs > 0) else { return Label::Unknown };
+    if b.passed == 0 {
+        return Label::FailingAsIs;
+    }
+    if !base_reliable(b) {
+        return Label::Flaky;
+    }
+    match without.filter(|w| w.runs > 0) {
+        None => Label::Unknown,
+        Some(w) if without_detects(w) => Label::Sensitive,
+        Some(_) => Label::Undetected,
+    }
+}
+
+/// Whether `variant` regressed against `base`: variant passes below base passes minus a
+/// tolerance (0 when base passed every run, else 1).
+pub fn regressed(base: Count, variant: Count) -> bool {
+    let tolerance = if base.passed == base.runs { 0 } else { 1 };
+    variant.passed + tolerance < base.passed
 }
 
 /// Base vs. variant pass counts of one assertion.
@@ -360,46 +564,109 @@ pub struct AssertionCompare {
     pub regressed: bool,
 }
 
-/// Compare per-assertion pass counts. An assertion regresses when its variant passes fall
-/// below base passes minus a tolerance: 0 when base passed every run, else 1. Assertion ids
-/// come from the base runs, in first-seen order.
+/// Compare per-assertion pass counts ([`regressed`]); ids in first-seen order. A run
+/// missing an assertion counts as a failure of it.
 pub fn compare(base: &[RunRecord], variant: &[RunRecord]) -> Vec<AssertionCompare> {
-    let mut ids: Vec<&str> = Vec::new();
-    for r in base.iter().chain(variant) {
+    ids_of(&[base, variant])
+        .into_iter()
+        .map(|id| {
+            let b = Count::of_assertion(base, &id);
+            let v = Count::of_assertion(variant, &id);
+            AssertionCompare { regressed: regressed(b, v), id, base: b, variant: v }
+        })
+        .collect()
+}
+
+/// Assertion ids of `arms`' runs in first-seen order.
+fn ids_of(arms: &[&[RunRecord]]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for r in arms.iter().flat_map(|a| a.iter()) {
         for a in &r.assertions {
-            if !ids.contains(&a.id.as_str()) {
-                ids.push(&a.id);
+            if !ids.contains(&a.id) {
+                ids.push(a.id.clone());
             }
         }
     }
-    ids.into_iter()
+    ids
+}
+
+/// One assertion of one test: its counts per arm and what it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionRow {
+    pub id: String,
+    pub as_is: Option<Count>,
+    pub without: Option<Count>,
+    pub variant: Option<Count>,
+    pub label: Label,
+    /// The item's terms this assertion checks (see [`overlap`]).
+    pub overlap: Vec<String>,
+}
+
+impl AssertionRow {
+    /// Why this assertion is excluded, if it is.
+    pub fn exclusion(&self) -> Option<String> {
+        let c = |c: Option<Count>| c.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        match self.label {
+            Label::FailingAsIs => Some(format!("assertion {} fails as-is {} (fix the test)", self.id, c(self.as_is))),
+            Label::Flaky => Some(format!("assertion {} is flaky: passes {} as-is", self.id, c(self.as_is))),
+            Label::Undetected => Some(format!(
+                "assertion {} passes {} without context (does not detect its steering)",
+                self.id,
+                c(self.without)
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Per-assertion rows from the runs of each arm (`None` = arm not run or incomplete).
+/// `overlap_of` gives an assertion id's overlapping item terms.
+pub fn rows(
+    base: &[RunRecord],
+    without: Option<&[RunRecord]>,
+    variant: Option<&[RunRecord]>,
+    overlap_of: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<AssertionRow> {
+    let mut arms: Vec<&[RunRecord]> = vec![base];
+    arms.extend(without);
+    arms.extend(variant);
+    let some = |r: &[RunRecord], id: &str| (!r.is_empty()).then(|| Count::of_assertion(r, id));
+    ids_of(&arms)
+        .into_iter()
         .map(|id| {
-            let b = Count::of_assertion(base, id);
-            let v = Count::of_assertion(variant, id);
-            let tolerance = if b.passed == b.runs { 0 } else { 1 };
-            AssertionCompare {
-                id: id.to_string(),
-                base: b,
-                variant: v,
-                regressed: v.passed + tolerance < b.passed,
+            let as_is = some(base, &id);
+            let w = without.and_then(|w| some(w, &id));
+            let v = variant.and_then(|v| some(v, &id));
+            let mut label = assertion_label(as_is, w);
+            if label == Label::Sensitive {
+                if let (Some(b), Some(v)) = (as_is, v) {
+                    label = if regressed(b, v) { Label::Regressed } else { Label::NoChange };
+                }
             }
+            AssertionRow { overlap: overlap_of(&id), id, as_is, without: w, variant: v, label }
         })
         .collect()
+}
+
+/// Whether the variant is worth running: some assertion is sensitive (and, when
+/// `require_overlap`, checks something the item names).
+fn wants_variant(rows: &[AssertionRow], require_overlap: bool) -> bool {
+    rows.iter().any(|r| r.label.sensitive() && (!require_overlap || !r.overlap.is_empty()))
 }
 
 /// How one covering test came out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TestStatus {
-    /// Sensitive, and the variant regressed at least one assertion.
+    /// The variant regressed at least one sensitive assertion.
     Regressed,
-    /// Sensitive, and no assertion regressed.
+    /// No sensitive assertion regressed.
     NoChange,
     /// The test cannot vouch for the item.
     CannotVouch { reason: String },
 }
 
-/// The per-test row of a [`PruneReport`].
+/// The per-test result of a [`PruneReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestOutcome {
     /// Repo-relative test path.
@@ -407,81 +674,128 @@ pub struct TestOutcome {
     pub name: String,
     #[serde(flatten)]
     pub status: TestStatus,
+    /// Whole-test passes per arm.
     pub base: Option<Count>,
     pub without: Option<Count>,
     pub variant: Option<Count>,
-    pub assertions: Vec<AssertionCompare>,
+    pub assertions: Vec<AssertionRow>,
 }
 
-/// Judge one test from its runs. `without` / `variant` are `None` when they were skipped.
+impl TestOutcome {
+    fn cannot(t: &TestRef, reason: String) -> Self {
+        TestOutcome {
+            test: t.test_path.clone(),
+            name: t.name.clone(),
+            status: TestStatus::CannotVouch { reason },
+            base: None,
+            without: None,
+            variant: None,
+            assertions: Vec::new(),
+        }
+    }
+}
+
+/// Judge one test from its runs (`without` / `variant` are `None` when skipped). Only
+/// sensitive assertions count; with `require_overlap`, only those that check something the
+/// item names.
 pub fn judge(
     test: &TestRef,
     base: &[RunRecord],
     without: Option<&[RunRecord]>,
     variant: Option<&[RunRecord]>,
+    overlap_of: &dyn Fn(&str) -> Vec<String>,
+    require_overlap: bool,
 ) -> TestOutcome {
+    let rows = rows(base, without, variant, overlap_of);
+    let count = |r: &[RunRecord]| (!r.is_empty()).then(|| Count::of(r));
     let mut out = TestOutcome {
         test: test.test_path.clone(),
         name: test.name.clone(),
         status: TestStatus::NoChange,
-        base: Some(Count::of(base)),
-        without: without.map(Count::of),
-        variant: variant.map(Count::of),
+        base: count(base),
+        without: without.and_then(count),
+        variant: variant.and_then(count),
         assertions: Vec::new(),
     };
-    let cannot = |reason: String| TestStatus::CannotVouch { reason };
-    let base_c = Count::of(base);
-    let Some(without) = without else {
-        out.status = cannot(format!("flaky: passed {base_c} runs as-is"));
-        return out;
+    let excluded = || rows.iter().filter_map(|r| r.exclusion()).collect::<Vec<_>>().join("; ");
+    let cannot = |reason: String| TestStatus::CannotVouch { reason: format!("cannot vouch: {reason}") };
+    out.status = if rows.is_empty() {
+        cannot("the test has no assertions".into())
+    } else if rows.iter().all(|r| matches!(r.label, Label::FailingAsIs | Label::Flaky)) {
+        cannot(excluded())
+    } else if without.is_none() {
+        cannot("without-context runs not made".into())
+    } else if !rows.iter().any(|r| r.label.sensitive()) {
+        cannot(format!("no assertion detects its steering ({})", excluded()))
+    } else if !wants_variant(&rows, require_overlap) {
+        let sens: Vec<&str> = rows.iter().filter(|r| r.label.sensitive()).map(|r| r.id.as_str()).collect();
+        let over_rows: Vec<&AssertionRow> = rows.iter().filter(|r| !r.overlap.is_empty()).collect();
+        let detail = if over_rows.is_empty() {
+            "no assertion checks anything the item names".to_string()
+        } else {
+            let mut d: Vec<String> = over_rows
+                .iter()
+                .map(|r| r.exclusion().unwrap_or_else(|| format!("assertion {} is {}", r.id, r.label.text())))
+                .collect();
+            d.dedup();
+            d.join("; ")
+        };
+        cannot(format!(
+            "no sensitive assertion checks anything the item names (sensitive: {}; {detail})",
+            sens.join(", ")
+        ))
+    } else if variant.is_none() {
+        cannot("variant not run".into())
+    } else if rows.iter().any(|r| r.label == Label::Regressed) {
+        TestStatus::Regressed
+    } else {
+        TestStatus::NoChange
     };
-    match sensitivity(base_c, Count::of(without)) {
-        Sensitivity::FlakyBase(c) => out.status = cannot(format!("flaky: passed {c} runs as-is")),
-        Sensitivity::Undetected(c) => {
-            out.status = cannot(format!("does not detect its steering: passed {c} runs without context"))
-        }
-        Sensitivity::Sensitive => {
-            let Some(variant) = variant else {
-                out.status = cannot("variant not run".into());
-                return out;
-            };
-            out.assertions = compare(base, variant);
-            if out.assertions.iter().any(|a| a.regressed) {
-                out.status = TestStatus::Regressed;
-            }
-        }
-    }
+    out.assertions = rows;
     out
 }
 
-/// One regressed assertion of a [`Verdict::Needed`].
+/// Pass counts of one assertion, as-is and in the variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Regression {
+pub struct AssertionCounts {
     pub assertion: String,
     pub base: Count,
     pub variant: Count,
 }
 
-/// A sensitive test whose variant did not regress, with its measured pass counts.
+/// A test whose sensitive assertions did not regress, with their measured counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoChange {
     pub test: PathBuf,
-    /// Passes as-is.
-    pub base: Count,
-    /// Passes without the item.
-    pub variant: Count,
+    /// The sensitive assertions compared.
+    pub assertions: Vec<AssertionCounts>,
 }
 
 /// The verdict for one item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
-    /// A sensitive test regressed without the item.
-    Needed { test: PathBuf, regressed: Vec<Regression> },
-    /// At least one sensitive test, and none regressed.
+    /// A sensitive assertion regressed without the item.
+    Needed { test: PathBuf, regressed: Vec<AssertionCounts> },
+    /// At least one test vouched, and no sensitive assertion regressed.
     NoChangeDetected { tests: Vec<NoChange>, runs: u32 },
     /// No test could vouch for the item.
     Unverified { reason: String },
+}
+
+/// `(a, b): variant 2/2 vs as-is 2/2`, or per assertion when the counts differ.
+fn counts_phrase(a: &[AssertionCounts]) -> String {
+    let ids: Vec<&str> = a.iter().map(|c| c.assertion.as_str()).collect();
+    match a.first() {
+        Some(f) if a.iter().all(|c| c.base == f.base && c.variant == f.variant) => {
+            format!("({}): variant {} vs as-is {}", ids.join(", "), f.variant, f.base)
+        }
+        _ => {
+            let per: Vec<String> =
+                a.iter().map(|c| format!("{}: variant {} vs as-is {}", c.assertion, c.variant, c.base)).collect();
+            format!("({})", per.join(", "))
+        }
+    }
 }
 
 impl Verdict {
@@ -496,13 +810,13 @@ impl Verdict {
                 format!("needed: removing it broke {} in {}", r.join(", "), test.display())
             }
             Verdict::NoChangeDetected { tests, .. } => match tests.as_slice() {
-                [t] => format!("no change detected: variant passed {} (as-is {}) across 1 test", t.variant, t.base),
+                [t] => format!("no change detected in sensitive assertions {}", counts_phrase(&t.assertions)),
                 _ => {
                     let per: Vec<String> = tests
                         .iter()
-                        .map(|t| format!("{} variant passed {} (as-is {})", t.test.display(), t.variant, t.base))
+                        .map(|t| format!("{} {}", t.test.display(), counts_phrase(&t.assertions)))
                         .collect();
-                    format!("no change detected across {} tests: {}", tests.len(), per.join("; "))
+                    format!("no change detected in sensitive assertions of {} tests: {}", tests.len(), per.join("; "))
                 }
             },
             Verdict::Unverified { reason } => format!("unverified: {reason}"),
@@ -515,24 +829,23 @@ pub fn decide(outcomes: &[TestOutcome], runs: u32) -> Verdict {
     if outcomes.is_empty() {
         return Verdict::Unverified { reason: "no aptitude test covers this item".into() };
     }
+    let counts = |o: &TestOutcome, pred: fn(Label) -> bool| -> Vec<AssertionCounts> {
+        o.assertions
+            .iter()
+            .filter(|a| pred(a.label))
+            .filter_map(|a| Some(AssertionCounts { assertion: a.id.clone(), base: a.as_is?, variant: a.variant? }))
+            .collect()
+    };
     if let Some(o) = outcomes.iter().find(|o| o.status == TestStatus::Regressed) {
-        return Verdict::Needed {
-            test: o.test.clone(),
-            regressed: o
-                .assertions
-                .iter()
-                .filter(|a| a.regressed)
-                .map(|a| Regression { assertion: a.id.clone(), base: a.base, variant: a.variant })
-                .collect(),
-        };
+        return Verdict::Needed { test: o.test.clone(), regressed: counts(o, |l| l == Label::Regressed) };
     }
-    let sensitive: Vec<NoChange> = outcomes
+    let vouched: Vec<NoChange> = outcomes
         .iter()
         .filter(|o| o.status == TestStatus::NoChange)
-        .filter_map(|o| Some(NoChange { test: o.test.clone(), base: o.base?, variant: o.variant? }))
+        .map(|o| NoChange { test: o.test.clone(), assertions: counts(o, |l| l == Label::NoChange) })
         .collect();
-    if !sensitive.is_empty() {
-        return Verdict::NoChangeDetected { tests: sensitive, runs };
+    if !vouched.is_empty() {
+        return Verdict::NoChangeDetected { tests: vouched, runs };
     }
     let reasons: Vec<String> = outcomes
         .iter()
@@ -541,7 +854,7 @@ pub fn decide(outcomes: &[TestOutcome], runs: u32) -> Verdict {
             _ => o.test.display().to_string(),
         })
         .collect();
-    Verdict::Unverified { reason: format!("no sensitive test ({})", reasons.join("; ")) }
+    Verdict::Unverified { reason: reasons.join("; ") }
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +892,7 @@ pub fn resolve_target<'m>(model: &'m SteeringModel, root: &Path, cwd: &Path, tar
 }
 
 /// `p` (absolute, or relative to `cwd`) relative to `root`; `p` itself when outside it.
-fn repo_relative(root: &Path, cwd: &Path, p: &Path) -> PathBuf {
+pub fn repo_relative(root: &Path, cwd: &Path, p: &Path) -> PathBuf {
     let abs = normalize(&cwd.join(p));
     let canon = abs.canonicalize().unwrap_or_else(|_| abs.clone());
     let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -641,17 +954,42 @@ fn first_line(text: &str) -> &str {
 // The experiment
 // ---------------------------------------------------------------------------
 
+/// Which tests a prune runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Selection {
+    /// Covering tests with a sensitive-or-unmeasured assertion that overlaps the item.
+    #[default]
+    Overlap,
+    /// Every covering test (`--all-tests`).
+    All,
+    /// These tests (repo-relative; `--test`).
+    Tests(Vec<PathBuf>),
+}
+
+impl Selection {
+    fn name(&self) -> &'static str {
+        match self {
+            Selection::Overlap => "overlap",
+            Selection::All => "all",
+            Selection::Tests(_) => "explicit",
+        }
+    }
+}
+
 /// Settings of one prune.
 #[derive(Debug, Clone)]
 pub struct PruneOptions {
-    /// Runs per run kind.
+    /// Runs per arm.
     pub runs: u32,
     /// `--model` override.
     pub model: Option<String>,
     /// Runner config: test discovery and `defaults:`.
     pub config: Config,
-    /// Cache file; `None` keeps results in memory only.
-    pub cache_path: Option<PathBuf>,
+    /// Read and append the run ledger (and migrate the old cache). `false` keeps results in
+    /// memory only.
+    pub persist: bool,
+    /// Which tests to run.
+    pub selection: Selection,
 }
 
 /// Unit of the token savings.
@@ -683,14 +1021,33 @@ pub struct Target {
 }
 
 /// Run counts and spend.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunStats {
     /// Runs executed by this invocation.
     pub new_runs: u32,
-    /// Runs reused from the cache.
-    pub cached_runs: u32,
+    /// Runs reused from the ledger (or the old cache).
+    pub reused_runs: u32,
+    /// Reused runs by the command that made them (`run`, `check`, `prune`).
+    pub reused_by_source: BTreeMap<String, u32>,
     /// Session tokens of the new runs (only those whose log was readable).
     pub tokens_used: u64,
+}
+
+impl RunStats {
+    fn reuse(&mut self, sources: impl IntoIterator<Item = String>) {
+        for s in sources {
+            self.reused_runs += 1;
+            *self.reused_by_source.entry(s).or_default() += 1;
+        }
+    }
+}
+
+/// A covering test that selection left out, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedTest {
+    pub test: PathBuf,
+    pub name: String,
+    pub reason: String,
 }
 
 /// The result of `aptitude prune` for one item.
@@ -699,9 +1056,13 @@ pub struct PruneReport {
     pub target: Target,
     #[serde(flatten)]
     pub verdict: Verdict,
-    /// Runs per run kind.
+    /// Runs per arm.
     pub runs: u32,
+    /// `overlap` (default), `all` (`--all-tests`) or `explicit` (`--test`).
+    pub selection: String,
     pub tests: Vec<TestOutcome>,
+    /// Covering tests not run (default selection only).
+    pub skipped: Vec<SkippedTest>,
     pub savings: Savings,
     pub stats: RunStats,
     /// Tests that could not be loaded during coverage.
@@ -710,7 +1071,7 @@ pub struct PruneReport {
     /// strings), lowercased; see [`item_terms`].
     #[serde(default)]
     pub item_terms: Vec<String>,
-    /// The subset of `item_terms` that the covering tests' assertions mention. Computed
+    /// The subset of `item_terms` that the considered tests' assertions mention. Computed
     /// before any runs; empty means no assertion looks at anything the item names.
     #[serde(default)]
     pub assertion_overlap: Vec<String>,
@@ -718,7 +1079,7 @@ pub struct PruneReport {
 
 impl PruneReport {
     /// One-line summary: [`Verdict::summary`], plus, for "no change detected", a note when
-    /// no assertion of the covering tests mentions anything the item names.
+    /// no assertion of the tests mentions anything the item names.
     pub fn summary(&self) -> String {
         let base = self.verdict.summary();
         if !matches!(self.verdict, Verdict::NoChangeDetected { .. }) || !self.assertion_overlap.is_empty() {
@@ -758,6 +1119,143 @@ pub fn savings(model: &SteeringModel, item: &Item) -> Savings {
     Savings { tokens: item.tokens, per }
 }
 
+/// Each YAML assertion's overlap with the item's terms, keyed by its `id:` (`None` for
+/// assertions without one, whose run ids are their descriptions).
+pub struct AssertionTerms {
+    per: Vec<(Option<String>, Vec<String>)>,
+}
+
+impl AssertionTerms {
+    /// Overlap of every assertion of `test` with `terms`.
+    pub fn new(test: &Test, terms: &[String]) -> Self {
+        AssertionTerms {
+            per: test.assertions.iter().map(|a| (a.id.clone(), overlap(terms, &assertion_texts_of(a)))).collect(),
+        }
+    }
+
+    /// The overlap of the assertion that reported run id `run_id`: by `id:` (sub-assertions
+    /// are `<id>.<suffix>`); an id-less assertion's run id cannot be told apart, so it gets
+    /// the union of the id-less assertions' overlaps.
+    pub fn of(&self, run_id: &str) -> Vec<String> {
+        if let Some((_, o)) = self.per.iter().find(|(id, _)| id.as_deref().is_some_and(|id| id_matches(id, run_id))) {
+            return o.clone();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (_, o) in self.per.iter().filter(|(id, _)| id.is_none()) {
+            for t in o {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Rows for assertions no run has reported yet (labels unknown).
+    fn unmeasured(&self, seen: &[AssertionRow]) -> Vec<AssertionRow> {
+        let named = |r: &AssertionRow| self.per.iter().any(|(i, _)| i.as_deref().is_some_and(|i| id_matches(i, &r.id)));
+        let idless_seen = seen.iter().any(|r| !named(r));
+        self.per
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, _))| match id {
+                Some(id) => !seen.iter().any(|r| id_matches(id, &r.id)),
+                None => !idless_seen,
+            })
+            .map(|(i, (id, o))| AssertionRow {
+                id: id.clone().unwrap_or_else(|| format!("(assertion {}, no id)", i + 1)),
+                as_is: None,
+                without: None,
+                variant: None,
+                label: Label::Unknown,
+                overlap: o.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Whether run id `run_id` was reported by the assertion with `id:` `yaml_id` (itself, or a
+/// sub-assertion `<id>.<suffix>`).
+fn id_matches(yaml_id: &str, run_id: &str) -> bool {
+    run_id == yaml_id || run_id.strip_prefix(yaml_id).is_some_and(|r| r.starts_with('.'))
+}
+
+/// Everything a test needs before its runs: the loaded test, the variant's workspace
+/// transforms, the arm keys and each assertion's overlap with the item.
+struct TestSetup {
+    tref: TestRef,
+    test: Test,
+    test_opts: TestOptions,
+    test_path: PathBuf,
+    variant_transforms: Vec<Transform>,
+    /// Keys of the base, without and variant arms (indexed by `RunKind as usize`).
+    keys: [ArmKey; 3],
+    terms: AssertionTerms,
+}
+
+impl TestSetup {
+    /// Reusable runs of each arm (at most `n`), with their sources.
+    fn reusable(&self, store: &Store, n: usize) -> [Vec<(RunRecord, String)>; 3] {
+        [store.runs(&self.keys[0], n), store.runs(&self.keys[1], n), store.runs(&self.keys[2], n)]
+    }
+
+    /// Per-assertion rows from complete arms only (an incomplete arm counts as not run),
+    /// plus unknown rows for assertions no run has reported.
+    fn prior_rows(&self, have: &[Vec<(RunRecord, String)>; 3], n: usize) -> Vec<AssertionRow> {
+        let complete = |v: &Vec<(RunRecord, String)>| -> Option<Vec<RunRecord>> {
+            (v.len() >= n).then(|| v.iter().map(|(r, _)| r.clone()).collect())
+        };
+        let (b, w, v) = (complete(&have[0]), complete(&have[1]), complete(&have[2]));
+        let mut rows = match &b {
+            Some(b) => rows(b, w.as_deref(), v.as_deref(), &|id| self.terms.of(id)),
+            None => Vec::new(),
+        };
+        rows.extend(self.terms.unmeasured(&rows));
+        rows
+    }
+}
+
+/// Why `rows` do not select their test, or `None` when one is sensitive-or-unmeasured and
+/// overlaps the item.
+fn not_selected(rows: &[AssertionRow], item_terms: &[String]) -> Option<String> {
+    if rows.iter().any(|r| r.label.selectable() && !r.overlap.is_empty()) {
+        return None;
+    }
+    if item_terms.is_empty() {
+        return Some("the item names no code, flags, commands or quoted strings to match".into());
+    }
+    let over: Vec<String> = rows.iter().filter(|r| !r.overlap.is_empty()).filter_map(|r| r.exclusion()).collect();
+    Some(if over.is_empty() {
+        "no assertion checks anything the item names".into()
+    } else {
+        format!("its overlapping assertions cannot vouch ({})", over.join("; "))
+    })
+}
+
+/// The tests a prune considers: the named ones, or those covering the item's source.
+fn candidates(root: &Path, opts: &PruneOptions, covering: &[TestRef]) -> Result<Vec<TestRef>> {
+    match &opts.selection {
+        Selection::Tests(paths) => paths
+            .iter()
+            .map(|p| {
+                let test = crate::yaml::load_test(&root.join(p))
+                    .with_context(|| format!("Failed to load test {}", p.display()))?;
+                Ok(TestRef { test_path: p.clone(), name: test.name })
+            })
+            .collect(),
+        _ => Ok(covering.to_vec()),
+    }
+}
+
+/// [`overlap`] of the item's terms with every candidate's assertions, in term order.
+fn union_overlap(setups: &[TestSetup], terms: &[String]) -> Vec<String> {
+    terms
+        .iter()
+        .filter(|t| setups.iter().any(|s| s.terms.per.iter().any(|(_, o)| o.contains(t))))
+        .cloned()
+        .collect()
+}
+
 /// Run the experiment for item `item_id` of `model` (built from the repo at `root`).
 /// `progress` receives one line per step.
 pub fn prune(
@@ -774,48 +1272,74 @@ pub fn prune(
     let root = root.canonicalize().with_context(|| format!("Repo root not found: {}", root.display()))?;
     let item = model.item(item_id).with_context(|| format!("no item with id `{item_id}`"))?;
     let (cov, warnings) = coverage::build(&root, &opts.config, model)?;
-    let tests = cov.covers(&item.source).to_vec();
     let item_terms = item_terms(item);
-    let assertion_overlap = assertion_overlap(&root, &tests, &item_terms);
+    let n = opts.runs as usize;
 
     let mut report = PruneReport {
-        target: Target {
-            id: item.id.clone(),
-            source: item.source.clone(),
-            lines: item.lines,
-            text: item.text.clone(),
-        },
+        target: Target { id: item.id.clone(), source: item.source.clone(), lines: item.lines, text: item.text.clone() },
         verdict: Verdict::Unverified { reason: format!("no aptitude test covers {}", item.source.display()) },
         runs: opts.runs,
+        selection: opts.selection.name().into(),
         tests: Vec::new(),
+        skipped: Vec::new(),
         savings: savings(model, item),
         stats: RunStats::default(),
         warnings,
         item_terms,
-        assertion_overlap,
+        assertion_overlap: Vec::new(),
     };
+    let tests = candidates(&root, opts, cov.covers(&item.source))?;
     if tests.is_empty() {
         return Ok(report);
     }
 
-    let mut cache = Cache::load(opts.cache_path.as_deref());
+    let mut store = Store::open(&root, opts.persist);
+    let mut setups = Vec::new();
     for t in &tests {
-        let outcome = run_test(model, &root, item, t, opts, runner, &mut cache, &mut report.stats, progress)?;
+        match setup_test(model, &root, item, t, &report.item_terms, opts)? {
+            Ok(s) => setups.push(s),
+            Err(reason) => report.tests.push(TestOutcome::cannot(t, format!("cannot vouch: {reason}"))),
+        }
+    }
+    report.assertion_overlap = union_overlap(&setups, &report.item_terms);
+
+    let require_overlap = opts.selection == Selection::Overlap;
+    let mut selected = Vec::new();
+    for s in setups {
+        if require_overlap {
+            let rows = s.prior_rows(&s.reusable(&store, n), n);
+            if let Some(reason) = not_selected(&rows, &report.item_terms) {
+                report.skipped.push(SkippedTest { test: s.tref.test_path.clone(), name: s.tref.name.clone(), reason });
+                continue;
+            }
+        }
+        selected.push(s);
+    }
+    if selected.is_empty() && !report.skipped.is_empty() {
+        report.verdict = Verdict::Unverified { reason: nothing_selected_reason(&report.item_terms, report.tests.len()) };
+        return Ok(report);
+    }
+
+    for s in &selected {
+        let outcome = run_test(item, s, opts, require_overlap, runner, &mut store, &mut report.stats, progress)?;
         report.tests.push(outcome);
     }
     report.verdict = decide(&report.tests, opts.runs);
     Ok(report)
 }
 
-/// Everything a covering test needs before its runs: the loaded test, the variant's
-/// workspace transforms and the cache key of each run kind.
-struct TestSetup {
-    test: Test,
-    test_opts: TestOptions,
-    test_path: PathBuf,
-    variant_transforms: Vec<Transform>,
-    /// Cache keys of the base, without and variant arms (indexed by `RunKind as usize`).
-    keys: [String; 3],
+/// The fact stated when default selection leaves nothing to run.
+fn nothing_selected_reason(item_terms: &[String], unrunnable: usize) -> String {
+    let what = if item_terms.is_empty() {
+        "the item names no code, flags, commands or quoted strings, so no assertion can be matched to it".to_string()
+    } else {
+        format!(
+            "no covering test has a sensitive or unmeasured assertion that checks anything the item names ({})",
+            fmt_terms(item_terms)
+        )
+    };
+    let other = if unrunnable > 0 { format!("; {unrunnable} other covering test(s) cannot vouch") } else { String::new() };
+    format!("{what}{other}; nothing was run (--all-tests runs every covering test, --test <path> picks one)")
 }
 
 /// Load test `t` and work out its runs for `item`; `Err(reason)` when the test cannot vouch
@@ -825,6 +1349,7 @@ fn setup_test(
     root: &Path,
     item: &Item,
     t: &TestRef,
+    item_terms: &[String],
     opts: &PruneOptions,
 ) -> Result<std::result::Result<TestSetup, String>> {
     let test_path = root.join(&t.test_path);
@@ -846,40 +1371,31 @@ fn setup_test(
     let steering = steering_hash(&test_path, &test_opts, &settings);
     let model_name = settings.model.clone().unwrap_or_else(|| "default".into());
     let item_k = item_key(item);
-    let key = |kind| cache_key(&t.test_path, &model_name, &kind_hash(kind, steering, &item_k));
+    let key = |kind: RunKind| ArmKey {
+        test_path: t.test_path.clone(),
+        arm: kind.arm(&item.id),
+        steering_hash: format!("{steering:08x}"),
+        model: settings.model.clone(),
+        legacy_key: cache_key(&t.test_path, &model_name, &kind_hash(kind, steering, &item_k)),
+    };
     let keys = [key(RunKind::Base), key(RunKind::Without), key(RunKind::Variant)];
-    Ok(Ok(TestSetup { test, test_opts, test_path, variant_transforms, keys }))
+    let terms = AssertionTerms::new(&test, item_terms);
+    Ok(Ok(TestSetup { tref: t.clone(), test, test_opts, test_path, variant_transforms, keys, terms }))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_test(
-    model: &SteeringModel,
-    root: &Path,
     item: &Item,
-    t: &TestRef,
+    setup: &TestSetup,
     opts: &PruneOptions,
+    require_overlap: bool,
     runner: &dyn Runner,
-    cache: &mut Cache,
+    store: &mut Store,
     stats: &mut RunStats,
     progress: &dyn Fn(&str),
 ) -> Result<TestOutcome> {
-    let setup = match setup_test(model, root, item, t, opts)? {
-        Ok(s) => s,
-        Err(reason) => {
-            return Ok(TestOutcome {
-                test: t.test_path.clone(),
-                name: t.name.clone(),
-                status: TestStatus::CannotVouch { reason },
-                base: None,
-                without: None,
-                variant: None,
-                assertions: Vec::new(),
-            })
-        }
-    };
-    let variant_transforms = &setup.variant_transforms;
-
-    let mut arm = |kind: RunKind, transforms: &[Transform]| -> Result<Vec<RunRecord>> {
+    let mut arm = |kind: RunKind| -> Result<Vec<RunRecord>> {
+        let transforms: &[Transform] = if kind == RunKind::Variant { &setup.variant_transforms } else { &[] };
         let job = RunJob {
             test: &setup.test,
             test_opts: &setup.test_opts,
@@ -888,29 +1404,31 @@ fn run_test(
             extra_transforms: transforms,
             model: opts.model.as_deref(),
         };
-        let key = &setup.keys[kind as usize];
-        ensure_runs(cache, key, &t.test_path, kind, opts.runs, runner, &job, stats, progress)
+        ensure_runs(store, setup, kind, opts.runs, runner, &job, stats, progress)
     };
+    let ov = |id: &str| setup.terms.of(id);
+    let t = &setup.tref;
+    let _ = item;
 
-    let base = arm(RunKind::Base, &[])?;
-    if !base_reliable(Count::of(&base)) {
-        return Ok(judge(t, &base, None, None));
+    let base = arm(RunKind::Base)?;
+    if !rows(&base, None, None, &ov).iter().any(|r| r.label == Label::Unknown) {
+        return Ok(judge(t, &base, None, None, &ov, require_overlap));
     }
-    let without = arm(RunKind::Without, &[])?;
-    if sensitivity(Count::of(&base), Count::of(&without)) != Sensitivity::Sensitive {
-        return Ok(judge(t, &base, Some(&without), None));
+    let without = arm(RunKind::Without)?;
+    if !wants_variant(&rows(&base, Some(&without), None, &ov), require_overlap) {
+        return Ok(judge(t, &base, Some(&without), None, &ov, require_overlap));
     }
-    let variant = arm(RunKind::Variant, variant_transforms)?;
-    Ok(judge(t, &base, Some(&without), Some(&variant)))
+    let variant = arm(RunKind::Variant)?;
+    Ok(judge(t, &base, Some(&without), Some(&variant), &ov, require_overlap))
 }
 
-/// Make sure the cache holds `n` runs under `key`, running only the missing ones (up to
-/// [`PARALLEL_RUNS`] at a time, saving after each batch). Returns the first `n` runs.
+/// Make sure `n` runs of `kind` exist, reusing ledger records and running only the missing
+/// ones (up to [`PARALLEL_RUNS`] at a time). Every new run is appended to the ledger.
+/// Returns the most recent `n` runs.
 #[allow(clippy::too_many_arguments)]
 fn ensure_runs(
-    cache: &mut Cache,
-    key: &str,
-    test: &Path,
+    store: &mut Store,
+    setup: &TestSetup,
     kind: RunKind,
     n: u32,
     runner: &dyn Runner,
@@ -919,19 +1437,19 @@ fn ensure_runs(
     progress: &dyn Fn(&str),
 ) -> Result<Vec<RunRecord>> {
     let n = n as usize;
-    let have = cache.runs(key).len();
-    stats.cached_runs += have.min(n) as u32;
-    let kind_name = match kind {
-        RunKind::Base => "as-is",
-        RunKind::Without => "without context",
-        RunKind::Variant => "without the item",
-    };
-    let mut done = have;
+    let key = &setup.keys[kind as usize];
+    let t = &setup.tref;
+    store.migrate(key, &t.name)?;
+    let have = store.runs(key, n);
+    stats.reuse(have.iter().map(|(_, s)| s.clone()));
+    let skills = context_skills(&setup.test_opts);
+    let mut done = have.len();
     while done < n {
         let batch = (n - done).min(PARALLEL_RUNS);
         progress(&format!(
-            "{}: {kind_name}, runs {}-{} of {n}",
-            test.display(),
+            "{}: {}, runs {}-{} of {n}",
+            t.test_path.display(),
+            kind.describe(),
             done + 1,
             done + batch
         ));
@@ -942,19 +1460,33 @@ fn ensure_runs(
                 .map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("agent run panicked"))))
                 .collect()
         });
-        let entry = cache.entries.entry(key.to_string()).or_insert_with(|| CacheEntry {
-            test: test.to_path_buf(),
-            kind: format!("{kind:?}").to_lowercase(),
-            runs: Vec::new(),
-        });
         let mut first_err = None;
         for r in results {
             match r {
                 Ok(report) => {
                     let rec = RunRecord::from_report(&report);
+                    let invoked = read_log(&report).map(|l| skills_in_log(&l)).unwrap_or_default();
+                    let skill_invoked = (!skills.is_empty()).then(|| {
+                        invoked.iter().any(|i| skills.iter().any(|s| crate::trigger::skill_matches(i, s)))
+                    });
                     stats.new_runs += 1;
                     stats.tokens_used += rec.tokens.unwrap_or(0);
-                    entry.runs.push(rec);
+                    store.add(ledger::RunRecord {
+                        v: ledger::VERSION,
+                        ts: now(),
+                        source: SOURCE.into(),
+                        test_path: key.test_path.clone(),
+                        test_name: t.name.clone(),
+                        arm: key.arm.clone(),
+                        steering_hash: key.steering_hash.clone(),
+                        model: key.model.clone(),
+                        session_log: report.session_log_path.clone(),
+                        passed: rec.passed,
+                        assertions: rec.assertions,
+                        skill_invoked,
+                        skills_invoked: invoked,
+                        tokens: rec.tokens,
+                    })?;
                     done += 1;
                 }
                 Err(e) => {
@@ -962,12 +1494,18 @@ fn ensure_runs(
                 }
             }
         }
-        cache.save()?;
         if let Some(e) = first_err {
-            return Err(e.context(format!("{}: {kind_name} run failed", test.display())));
+            return Err(e.context(format!("{}: {} run failed", t.test_path.display(), kind.describe())));
         }
     }
-    Ok(cache.runs(key)[..n].to_vec())
+    Ok(store.runs(key, n).into_iter().map(|(r, _)| r).collect())
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1524,55 @@ fn fmt_tokens(n: u64) -> String {
     out
 }
 
+fn fmt_count(c: &Option<Count>) -> String {
+    c.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
+}
+
+/// `  <test row>` then one indented row per assertion: as-is, without, variant, label and
+/// the item terms it checks.
+fn render_rows(s: &mut String, test: &Path, counts: [&Option<Count>; 3], state: &str, rows: &[AssertionRow]) {
+    s.push_str(&format!(
+        "  {:<44}  {:>5}  {:>7}  {:>7}  {state}\n",
+        test.display(),
+        fmt_count(counts[0]),
+        fmt_count(counts[1]),
+        fmt_count(counts[2])
+    ));
+    for r in rows {
+        let over = if r.overlap.is_empty() { String::new() } else { format!("  checks {}", fmt_terms(&r.overlap)) };
+        s.push_str(&format!(
+            "      {:<40}  {:>5}  {:>7}  {:>7}  {}{over}\n",
+            r.id,
+            fmt_count(&r.as_is),
+            fmt_count(&r.without),
+            fmt_count(&r.variant),
+            r.label.text()
+        ));
+    }
+}
+
+fn table_head(last: &str) -> String {
+    format!("\n  {:<44}  as-is  without  variant  {last}\n", "test / assertion")
+}
+
+fn render_skipped(s: &mut String, skipped: &[SkippedTest]) {
+    if skipped.is_empty() {
+        return;
+    }
+    s.push_str("\n  not selected (no sensitive or unmeasured assertion overlaps the item):\n");
+    for k in skipped {
+        s.push_str(&format!("    {}: {}\n", k.test.display(), k.reason));
+    }
+}
+
+fn render_reuse(stats: &RunStats) -> String {
+    if stats.reused_by_source.is_empty() {
+        return format!("{} reused", stats.reused_runs);
+    }
+    let per: Vec<String> = stats.reused_by_source.iter().map(|(k, v)| format!("{v} from {k}")).collect();
+    format!("{} reused from the ledger ({})", stats.reused_runs, per.join(", "))
+}
+
 /// Text rendering of a report.
 pub fn render_text(r: &PruneReport) -> String {
     let mut s = String::new();
@@ -995,7 +1582,7 @@ pub fn render_text(r: &PruneReport) -> String {
     s.push_str(&format!("  {}\n", r.summary()));
     let overlap_in_summary =
         matches!(r.verdict, Verdict::NoChangeDetected { .. }) && r.assertion_overlap.is_empty();
-    if !r.tests.is_empty() && !overlap_in_summary {
+    if (!r.tests.is_empty() || !r.skipped.is_empty()) && !overlap_in_summary {
         s.push_str(&format!("  {}\n", overlap_line(&r.item_terms, &r.assertion_overlap)));
     }
     let per = match r.savings.per {
@@ -1010,45 +1597,26 @@ pub fn render_text(r: &PruneReport) -> String {
     });
 
     if !r.tests.is_empty() {
-        s.push_str("\n  test                                      as-is  without  variant  result\n");
-        let c = |c: &Option<Count>| c.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        s.push_str(&table_head("result"));
         for t in &r.tests {
-            let result = match &t.status {
+            let state = match &t.status {
                 TestStatus::Regressed => "regressed".to_string(),
                 TestStatus::NoChange => "no change".to_string(),
-                TestStatus::CannotVouch { reason } => format!("cannot vouch: {reason}"),
+                TestStatus::CannotVouch { reason } => reason.clone(),
             };
-            s.push_str(&format!(
-                "  {:<40}  {:>5}  {:>7}  {:>7}  {result}\n",
-                t.test.display(),
-                c(&t.base),
-                c(&t.without),
-                c(&t.variant)
-            ));
-            for a in &t.assertions {
-                s.push_str(&format!(
-                    "      {:<36}  {:>5}  {:>7}  {:>7}  {}\n",
-                    a.id,
-                    a.base.to_string(),
-                    "",
-                    a.variant.to_string(),
-                    if a.regressed { "regressed" } else { "" }
-                ));
-            }
+            render_rows(&mut s, &t.test, [&t.base, &t.without, &t.variant], &state, &t.assertions);
         }
     }
+    render_skipped(&mut s, &r.skipped);
     if let Verdict::Unverified { .. } = r.verdict {
-        if r.tests.is_empty() {
+        if r.tests.is_empty() && r.skipped.is_empty() {
             s.push_str(&add_test_hint(&r.target.source));
         }
     }
     for w in &r.warnings {
         s.push_str(&format!("  warning: {w}\n"));
     }
-    s.push_str(&format!(
-        "\n  runs: {} new, {} cached",
-        r.stats.new_runs, r.stats.cached_runs
-    ));
+    s.push_str(&format!("\n  runs: {} new, {}", r.stats.new_runs, render_reuse(&r.stats)));
     if r.stats.new_runs > 0 {
         s.push_str(&format!("; tokens used: {}", fmt_tokens(r.stats.tokens_used)));
     }
@@ -1177,9 +1745,13 @@ pub fn classified_terms(item: &Item) -> Vec<(String, TermKind)> {
             add(v, kind);
         }
     }
-    let quoted = regex::Regex::new(r#""([^"\n]{2,80})"|“([^”\n]{2,80})”"#).expect("valid regex");
-    for c in quoted.captures_iter(&prose) {
+    // A quote may wrap onto the next line: match on the prose with line breaks as spaces.
+    let one_line = prose.replace('\n', " ");
+    let quoted = regex::Regex::new(r#""([^"]{2,80})"|“([^”]{2,80})”"#).expect("valid regex");
+    for c in quoted.captures_iter(&one_line) {
         let q = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()).unwrap_or("");
+        let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+        let q = q.as_str();
         let toks = tokens(q);
         match toks.len() {
             0 => {}
@@ -1195,43 +1767,45 @@ pub fn item_terms(item: &Item) -> Vec<String> {
     classified_terms(item).into_iter().map(|(t, _)| t).collect()
 }
 
-/// Every string an assertion of `test` checks: tool names, parameter patterns (all call
-/// forms and ordering references), file globs and patterns, `in_agent`, and stdout review
-/// text.
+/// Every string an assertion of `test` checks (see [`assertion_texts_of`]).
 pub fn assertion_texts(test: &Test) -> Vec<String> {
+    test.assertions.iter().flat_map(assertion_texts_of).collect()
+}
+
+/// Every string assertion `a` checks: tool names, parameter patterns (all call forms and
+/// ordering references), file globs and patterns, `in_agent`, and stdout review text.
+pub fn assertion_texts_of(a: &Assertion) -> Vec<String> {
     let mut out = Vec::new();
     let params = |out: &mut Vec<String>, p: Option<&std::collections::HashMap<String, String>>| {
         if let Some(p) = p {
             out.extend(p.values().cloned());
         }
     };
-    for a in &test.assertions {
-        if let Some(t) = &a.tool {
-            out.extend(t.as_vec().into_iter().cloned());
-        }
-        params(&mut out, a.params.as_ref());
-        params(&mut out, a.first_call_params.as_ref());
-        params(&mut out, a.last_call_params.as_ref());
-        for p in a.nth_call_params.iter().flat_map(|m| m.values()) {
-            params(&mut out, Some(p));
-        }
-        for o in [&a.called_after, &a.called_before].into_iter().flatten() {
-            out.extend(o.tool().as_vec().into_iter().cloned());
-            params(&mut out, o.params());
-        }
-        if let Some(s) = &a.stdout {
-            out.push(s.review.clone());
-        }
-        out.extend(
-            [&a.file_changed, &a.file_unchanged, &a.file_read, &a.file_not_read, &a.in_agent]
-                .into_iter()
-                .flatten()
-                .cloned(),
-        );
-        if let Some(fc) = &a.file_contains {
-            out.push(fc.path.clone());
-            out.push(fc.pattern.clone());
-        }
+    if let Some(t) = &a.tool {
+        out.extend(t.as_vec().into_iter().cloned());
+    }
+    params(&mut out, a.params.as_ref());
+    params(&mut out, a.first_call_params.as_ref());
+    params(&mut out, a.last_call_params.as_ref());
+    for p in a.nth_call_params.iter().flat_map(|m| m.values()) {
+        params(&mut out, Some(p));
+    }
+    for o in [&a.called_after, &a.called_before].into_iter().flatten() {
+        out.extend(o.tool().as_vec().into_iter().cloned());
+        params(&mut out, o.params());
+    }
+    if let Some(s) = &a.stdout {
+        out.push(s.review.clone());
+    }
+    out.extend(
+        [&a.file_changed, &a.file_unchanged, &a.file_read, &a.file_not_read, &a.in_agent]
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    if let Some(fc) = &a.file_contains {
+        out.push(fc.path.clone());
+        out.push(fc.pattern.clone());
     }
     out
 }
@@ -1239,7 +1813,8 @@ pub fn assertion_texts(test: &Test) -> Vec<String> {
 /// The terms of `terms` that `texts` (assertion strings) mention. A single-word term matches
 /// an assertion token (regex escapes like `\.` are undone first, and path tokens also count
 /// by each segment); a path also matches by its file name; a phrase or path matches as a
-/// substring.
+/// substring, and a phrase also by any of its words of 6+ letters (a quoted example such as
+/// "passport reminder" is checked by an assertion on `passport`).
 pub fn overlap(terms: &[String], texts: &[String]) -> Vec<String> {
     // Regex class escapes (`\b`, `\s`, ...) separate words; escaped punctuation is literal.
     let class = regex::Regex::new(r"\\[bBsSdDwWAzZ]").expect("valid regex");
@@ -1263,7 +1838,11 @@ pub fn overlap(terms: &[String], texts: &[String]) -> Vec<String> {
         .filter(|term| {
             if term.contains(char::is_whitespace) || term.contains('/') {
                 let base = term.rsplit('/').next().unwrap_or(term);
-                lowered.iter().any(|t| t.contains(term.as_str())) || (!base.contains(' ') && vocab.contains(base))
+                lowered.iter().any(|t| t.contains(term.as_str()))
+                    || (!base.contains(' ') && vocab.contains(base))
+                    || (term.contains(' ')
+                        && !term.contains('/')
+                        && tokens(term).iter().any(|w| w.chars().filter(char::is_ascii_alphabetic).count() >= 6 && vocab.contains(w)))
             } else {
                 vocab.contains(term.as_str())
             }
@@ -1298,7 +1877,7 @@ fn overlap_line(terms: &[String], overlap: &[String]) -> String {
 // --dry-run
 // ---------------------------------------------------------------------------
 
-/// One covering test in a [`PrunePlan`].
+/// One considered test in a [`PrunePlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedTest {
     /// Repo-relative test path.
@@ -1307,33 +1886,45 @@ pub struct PlannedTest {
     /// Why the test cannot vouch for the item, known before any runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cannot_vouch: Option<String>,
-    /// Cached passes / runs per arm (at most `runs` of them).
+    /// Why default selection leaves the test out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_selected: Option<String>,
+    /// Reusable passes / runs per arm (at most `runs` of them).
     pub base: Option<Count>,
     pub without: Option<Count>,
     pub variant: Option<Count>,
-    /// `sensitive`, `flaky`, `undetected` (from cached runs) or `unknown`.
-    pub sensitivity: String,
-    /// Most new runs this test needs (fewer if it turns out not to be sensitive).
+    /// Per-assertion state from complete reusable arms.
+    pub assertions: Vec<AssertionRow>,
+    /// Most new runs this test needs (fewer if no assertion turns out sensitive).
     pub planned_runs: u32,
 }
 
-/// What `aptitude prune --dry-run` reports: coverage, cache state, overlap and run count.
+/// What `aptitude prune --dry-run` reports: coverage, selection, reusable runs, overlap and
+/// run count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrunePlan {
     pub target: Target,
-    /// Runs per run kind.
+    /// Runs per arm.
     pub runs: u32,
+    /// `overlap`, `all` or `explicit`.
+    pub selection: String,
     pub tests: Vec<PlannedTest>,
     pub item_terms: Vec<String>,
     pub assertion_overlap: Vec<String>,
     /// Most new agent runs a real prune would start.
     pub planned_runs: u32,
-    /// Runs a real prune would reuse from the cache.
-    pub cached_runs: u32,
+    /// Runs a real prune would reuse from the ledger.
+    pub reused_runs: u32,
+    /// Reusable runs by the command that made them.
+    pub reused_by_source: BTreeMap<String, u32>,
+    /// Set when default selection leaves nothing to run: the fact a real prune would state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nothing_to_run: Option<String>,
     pub warnings: Vec<String>,
 }
 
-/// Plan the experiment for `item_id` without running anything.
+/// Plan the experiment for `item_id` without running anything (and without writing the
+/// ledger or migrating the old cache).
 pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &PruneOptions) -> Result<PrunePlan> {
     if opts.runs == 0 {
         bail!("--runs must be at least 1");
@@ -1341,24 +1932,28 @@ pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &PruneOptio
     let root = root.canonicalize().with_context(|| format!("Repo root not found: {}", root.display()))?;
     let item = model.item(item_id).with_context(|| format!("no item with id `{item_id}`"))?;
     let (cov, warnings) = coverage::build(&root, &opts.config, model)?;
-    let tests = cov.covers(&item.source).to_vec();
     let item_terms = item_terms(item);
-    let cache = Cache::load(opts.cache_path.as_deref());
+    let tests = candidates(&root, opts, cov.covers(&item.source))?;
+    let store = Store::open(&root, opts.persist);
     let n = opts.runs as usize;
+    let require_overlap = opts.selection == Selection::Overlap;
 
     let mut planned = Vec::new();
+    let mut setups = Vec::new();
+    let mut stats = RunStats::default();
     for t in &tests {
         let mut p = PlannedTest {
             test: t.test_path.clone(),
             name: t.name.clone(),
             cannot_vouch: None,
+            not_selected: None,
             base: None,
             without: None,
             variant: None,
-            sensitivity: "unknown".into(),
+            assertions: Vec::new(),
             planned_runs: 0,
         };
-        let setup = match setup_test(model, &root, item, t, opts) {
+        let setup = match setup_test(model, &root, item, t, &item_terms, opts) {
             Ok(Ok(s)) => s,
             Ok(Err(reason)) => {
                 p.cannot_vouch = Some(reason);
@@ -1371,41 +1966,51 @@ pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &PruneOptio
                 continue;
             }
         };
-        let cached = |k: RunKind| {
-            let r = cache.runs(&setup.keys[k as usize]);
-            r[..r.len().min(n)].to_vec()
+        let have = setup.reusable(&store, n);
+        let some = |r: &[(RunRecord, String)]| {
+            (!r.is_empty()).then(|| Count::of(&r.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>()))
         };
-        let (b, w, v) = (cached(RunKind::Base), cached(RunKind::Without), cached(RunKind::Variant));
-        let some = |r: &[RunRecord]| (!r.is_empty()).then(|| Count::of(r));
-        (p.base, p.without, p.variant) = (some(&b), some(&w), some(&v));
-        let missing = |r: &[RunRecord]| (n - r.len()) as u32;
-        if b.len() == n && !base_reliable(Count::of(&b)) {
-            p.sensitivity = "flaky".into();
-        } else if b.len() == n && w.len() == n {
-            match sensitivity(Count::of(&b), Count::of(&w)) {
-                Sensitivity::Sensitive => {
-                    p.sensitivity = "sensitive".into();
-                    p.planned_runs = missing(&v);
-                }
-                _ => p.sensitivity = "undetected".into(),
-            }
-        } else {
-            p.planned_runs = missing(&b) + missing(&w) + missing(&v);
+        (p.base, p.without, p.variant) = (some(&have[0]), some(&have[1]), some(&have[2]));
+        p.assertions = setup.prior_rows(&have, n);
+        if require_overlap {
+            p.not_selected = not_selected(&p.assertions, &item_terms);
+        }
+        if p.not_selected.is_none() {
+            let missing = |i: usize| (n - have[i].len()) as u32;
+            let ov = |id: &str| setup.terms.of(id);
+            let recs = |i: usize| have[i].iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+            p.planned_runs = if have[0].len() < n {
+                missing(0) + missing(1) + missing(2)
+            } else if !rows(&recs(0), None, None, &ov).iter().any(|r| r.label == Label::Unknown) {
+                0
+            } else if have[1].len() < n {
+                missing(1) + missing(2)
+            } else if wants_variant(&rows(&recs(0), Some(&recs(1)), None, &ov), require_overlap) {
+                missing(2)
+            } else {
+                0
+            };
+            stats.reuse(have.iter().flatten().map(|(_, s)| s.clone()));
         }
         planned.push(p);
+        setups.push(setup);
     }
-    let cached_runs = planned
-        .iter()
-        .map(|p| [p.base, p.without, p.variant].iter().flatten().map(|c| c.runs).sum::<u32>())
-        .sum();
+    let nothing_to_run = (require_overlap
+        && !planned.is_empty()
+        && planned.iter().all(|p| p.cannot_vouch.is_some() || p.not_selected.is_some())
+        && planned.iter().any(|p| p.not_selected.is_some()))
+    .then(|| nothing_selected_reason(&item_terms, planned.iter().filter(|p| p.cannot_vouch.is_some()).count()));
     Ok(PrunePlan {
         target: Target { id: item.id.clone(), source: item.source.clone(), lines: item.lines, text: item.text.clone() },
         runs: opts.runs,
+        selection: opts.selection.name().into(),
         planned_runs: planned.iter().map(|p| p.planned_runs).sum(),
-        cached_runs,
+        reused_runs: stats.reused_runs,
+        reused_by_source: stats.reused_by_source,
         tests: planned,
-        assertion_overlap: assertion_overlap(&root, &tests, &item_terms),
+        assertion_overlap: union_overlap(&setups, &item_terms),
         item_terms,
+        nothing_to_run,
         warnings,
     })
 }
@@ -1421,30 +2026,39 @@ pub fn render_plan_text(p: &PrunePlan) -> String {
         s.push_str(&format!("  coverage: no aptitude test covers {}\n", p.target.source.display()));
         s.push_str(&add_test_hint(&p.target.source));
     } else {
-        s.push_str(&format!("  coverage: {} test(s)\n", p.tests.len()));
+        let sel = match p.selection.as_str() {
+            "all" => "every covering test (--all-tests)",
+            "explicit" => "the tests named with --test",
+            _ => "covering tests with a sensitive or unmeasured assertion that overlaps the item",
+        };
+        s.push_str(&format!("  tests: {} considered; selection: {sel}\n", p.tests.len()));
         s.push_str(&format!("  {}\n", overlap_line(&p.item_terms, &p.assertion_overlap)));
-        s.push_str("\n  test                                      as-is  without  variant  cache state       planned\n");
-        let c = |c: &Option<Count>| c.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        s.push_str(&table_head("state"));
         for t in &p.tests {
-            let state = match &t.cannot_vouch {
-                Some(r) => format!("cannot vouch: {r}"),
-                None => format!("{:<16}  {:>7}", t.sensitivity, t.planned_runs),
+            let state = match (&t.cannot_vouch, &t.not_selected) {
+                (Some(r), _) => format!("cannot vouch: {r}"),
+                (None, Some(r)) => format!("not selected: {r}"),
+                (None, None) => format!("selected, up to {} new run(s)", t.planned_runs),
             };
-            s.push_str(&format!(
-                "  {:<40}  {:>5}  {:>7}  {:>7}  {state}\n",
-                t.test.display(),
-                c(&t.base),
-                c(&t.without),
-                c(&t.variant)
-            ));
+            render_rows(&mut s, &t.test, [&t.base, &t.without, &t.variant], &state, &t.assertions);
         }
     }
     for w in &p.warnings {
         s.push_str(&format!("  warning: {w}\n"));
     }
+    if let Some(why) = &p.nothing_to_run {
+        s.push_str(&format!("\n  nothing to run: {why}\n"));
+    }
+    let stats = RunStats {
+        reused_runs: p.reused_runs,
+        reused_by_source: p.reused_by_source.clone(),
+        ..RunStats::default()
+    };
     s.push_str(&format!(
-        "\n  planned: up to {} new runs ({} per arm), {} cached\n",
-        p.planned_runs, p.runs, p.cached_runs
+        "\n  planned: up to {} new runs ({} per arm), {}\n",
+        p.planned_runs,
+        p.runs,
+        render_reuse(&stats)
     ));
     s
 }
@@ -1679,6 +2293,11 @@ mod tests {
         (0..n).map(|i| rec(i < pass, &[("a", i < pass)])).collect()
     }
 
+    /// `n` runs of two assertions: `a` passes `pa` of them, `b` passes `pb`.
+    fn recs2(pa: u32, pb: u32, n: u32) -> Vec<RunRecord> {
+        (0..n).map(|i| rec(i < pa && i < pb, &[("a", i < pa), ("b", i < pb)])).collect()
+    }
+
     fn tref(p: &str) -> TestRef {
         TestRef { test_path: p.into(), name: p.into() }
     }
@@ -1687,28 +2306,40 @@ mod tests {
         Count { passed, runs }
     }
 
+    fn no_overlap(_: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     #[test]
-    fn sensitivity_thresholds() {
+    fn label_thresholds() {
+        let l = |b, w| assertion_label(Some(b), Some(w));
         // Proportional bars for larger n: base >= ceil(0.8 n), without fails >= max(2, ceil(n/2)).
-        assert_eq!(sensitivity(c(8, 10), c(5, 10)), Sensitivity::Sensitive);
-        assert_eq!(sensitivity(c(7, 10), c(0, 10)), Sensitivity::FlakyBase(c(7, 10)));
-        assert_eq!(sensitivity(c(10, 10), c(6, 10)), Sensitivity::Undetected(c(6, 10)));
-        assert_eq!(sensitivity(c(5, 6), c(3, 6)), Sensitivity::Sensitive);
-        assert_eq!(sensitivity(c(4, 6), c(0, 6)), Sensitivity::FlakyBase(c(4, 6)));
-        assert_eq!(sensitivity(c(5, 5), c(3, 5)), Sensitivity::Undetected(c(3, 5)));
-        assert_eq!(sensitivity(c(4, 5), c(2, 5)), Sensitivity::Sensitive);
-        assert_eq!(sensitivity(c(0, 0), c(0, 0)), Sensitivity::FlakyBase(c(0, 0)));
+        assert_eq!(l(c(8, 10), c(5, 10)), Label::Sensitive);
+        assert_eq!(l(c(7, 10), c(0, 10)), Label::Flaky);
+        assert_eq!(l(c(10, 10), c(6, 10)), Label::Undetected);
+        assert_eq!(l(c(5, 6), c(3, 6)), Label::Sensitive);
+        assert_eq!(l(c(4, 6), c(0, 6)), Label::Flaky);
+        assert_eq!(l(c(5, 5), c(3, 5)), Label::Undetected);
+        assert_eq!(l(c(4, 5), c(2, 5)), Label::Sensitive);
         // 3 <= n <= 5: base >= n-1, without fails >= 2.
-        assert_eq!(sensitivity(c(3, 3), c(0, 3)), Sensitivity::Sensitive);
-        assert_eq!(sensitivity(c(2, 3), c(1, 3)), Sensitivity::Sensitive);
-        assert_eq!(sensitivity(c(1, 3), c(0, 3)), Sensitivity::FlakyBase(c(1, 3)));
-        assert_eq!(sensitivity(c(3, 3), c(2, 3)), Sensitivity::Undetected(c(2, 3)));
-        assert_eq!(sensitivity(c(4, 5), c(3, 5)), Sensitivity::Undetected(c(3, 5)));
+        assert_eq!(l(c(3, 3), c(0, 3)), Label::Sensitive);
+        assert_eq!(l(c(2, 3), c(1, 3)), Label::Sensitive);
+        assert_eq!(l(c(1, 3), c(0, 3)), Label::Flaky);
+        assert_eq!(l(c(3, 3), c(2, 3)), Label::Undetected);
+        assert_eq!(l(c(4, 5), c(3, 5)), Label::Undetected);
         // n < 3: all or nothing.
-        assert_eq!(sensitivity(c(2, 2), c(0, 2)), Sensitivity::Sensitive);
-        assert_eq!(sensitivity(c(1, 2), c(0, 2)), Sensitivity::FlakyBase(c(1, 2)));
-        assert_eq!(sensitivity(c(2, 2), c(1, 2)), Sensitivity::Undetected(c(1, 2)));
-        assert_eq!(sensitivity(c(1, 1), c(0, 1)), Sensitivity::Sensitive);
+        assert_eq!(l(c(2, 2), c(0, 2)), Label::Sensitive);
+        assert_eq!(l(c(1, 2), c(0, 2)), Label::Flaky);
+        assert_eq!(l(c(2, 2), c(1, 2)), Label::Undetected);
+        assert_eq!(l(c(1, 1), c(0, 1)), Label::Sensitive);
+        // Never passing as-is is a broken test, not a flaky one.
+        assert_eq!(l(c(0, 2), c(0, 2)), Label::FailingAsIs);
+        assert_eq!(l(c(0, 10), c(0, 10)), Label::FailingAsIs);
+        // Incomplete arms are unknown.
+        assert_eq!(assertion_label(None, None), Label::Unknown);
+        assert_eq!(assertion_label(Some(c(0, 0)), None), Label::Unknown);
+        assert_eq!(assertion_label(Some(c(2, 2)), None), Label::Unknown);
+        assert_eq!(assertion_label(Some(c(0, 2)), None), Label::FailingAsIs);
     }
 
     #[test]
@@ -1727,48 +2358,93 @@ mod tests {
     #[test]
     fn verdicts() {
         let t = tref("tests/a.yaml");
+        let j = |t: &TestRef, b: &[RunRecord], w: &[RunRecord], v: &[RunRecord]| {
+            judge(t, b, Some(w), Some(v), &no_overlap, false)
+        };
         // Needed.
-        let o = judge(&t, &recs(3, 3), Some(&recs(0, 3)), Some(&recs(0, 3)));
+        let o = j(&t, &recs(3, 3), &recs(0, 3), &recs(0, 3));
         assert_eq!(o.status, TestStatus::Regressed);
         match decide(&[o], 3) {
             Verdict::Needed { test, regressed } => {
                 assert_eq!(test, PathBuf::from("tests/a.yaml"));
-                assert_eq!(regressed, vec![Regression { assertion: "a".into(), base: c(3, 3), variant: c(0, 3) }]);
+                assert_eq!(regressed, vec![AssertionCounts { assertion: "a".into(), base: c(3, 3), variant: c(0, 3) }]);
             }
             v => panic!("{v:?}"),
         }
-        // No change, worded correctly.
-        let o = judge(&t, &recs(3, 3), Some(&recs(0, 3)), Some(&recs(3, 3)));
+        // No change, worded as measured.
+        let o = j(&t, &recs(3, 3), &recs(0, 3), &recs(3, 3));
         let v = decide(std::slice::from_ref(&o), 3);
-        let nc = |t: &str, b, v| NoChange { test: t.into(), base: b, variant: v };
-        assert_eq!(v, Verdict::NoChangeDetected { tests: vec![nc("tests/a.yaml", c(3, 3), c(3, 3))], runs: 3 });
-        assert_eq!(v.summary(), "no change detected: variant passed 3/3 (as-is 3/3) across 1 test");
+        assert_eq!(v.summary(), "no change detected in sensitive assertions (a): variant 3/3 vs as-is 3/3");
         assert!(!v.summary().contains("not needed"));
-        // The summary reports the measured variant passes, never more.
-        let o2 = judge(&tref("tests/c.yaml"), &recs(2, 3), Some(&recs(0, 3)), Some(&recs(1, 3)));
-        assert_eq!(o2.status, TestStatus::NoChange);
-        let v = decide(&[o.clone(), o2], 3);
+        // Two sensitive assertions with the same counts share one phrase.
+        let o2 = j(&t, &recs2(2, 2, 2), &recs2(0, 0, 2), &recs2(2, 2, 2));
+        assert_eq!(
+            decide(&[o2], 2).summary(),
+            "no change detected in sensitive assertions (a, b): variant 2/2 vs as-is 2/2"
+        );
+        // Different counts are listed per assertion; several tests are listed per test.
+        let o3 = j(&tref("tests/c.yaml"), &recs(2, 3), &recs(0, 3), &recs(1, 3));
+        assert_eq!(o3.status, TestStatus::NoChange);
+        let v = decide(&[o.clone(), o3], 3);
         assert_eq!(
             v.summary(),
-            "no change detected across 2 tests: tests/a.yaml variant passed 3/3 (as-is 3/3); \
-             tests/c.yaml variant passed 1/3 (as-is 2/3)"
+            "no change detected in sensitive assertions of 2 tests: tests/a.yaml (a): variant 3/3 vs as-is 3/3; \
+             tests/c.yaml (a): variant 1/3 vs as-is 2/3"
         );
         // A regressing test wins over a no-change one.
-        let r = judge(&tref("tests/b.yaml"), &recs(3, 3), Some(&recs(0, 3)), Some(&recs(1, 3)));
+        let r = j(&tref("tests/b.yaml"), &recs(3, 3), &recs(0, 3), &recs(1, 3));
         assert!(matches!(decide(&[o, r], 3), Verdict::Needed { .. }));
+    }
+
+    #[test]
+    fn per_assertion_sensitivity() {
+        let t = tref("tests/a.yaml");
+        // `b` always fails as-is: excluded and reported, but `a` still vouches.
+        let o = judge(&t, &recs2(2, 0, 2), Some(&recs2(0, 0, 2)), Some(&recs2(2, 0, 2)), &no_overlap, false);
+        assert_eq!(o.status, TestStatus::NoChange, "{o:?}");
+        let labels: Vec<Label> = o.assertions.iter().map(|r| r.label).collect();
+        assert_eq!(labels, [Label::NoChange, Label::FailingAsIs]);
+        assert_eq!(o.assertions[1].exclusion().unwrap(), "assertion b fails as-is 0/2 (fix the test)");
+        assert_eq!(decide(&[o], 2).summary(), "no change detected in sensitive assertions (a): variant 2/2 vs as-is 2/2");
+
+        // `b` regresses only in its own row; `a` (undetected) does not count.
+        let o = judge(&t, &recs2(2, 2, 2), Some(&recs2(2, 0, 2)), Some(&recs2(2, 0, 2)), &no_overlap, false);
+        assert_eq!(o.status, TestStatus::Regressed);
+        assert_eq!(o.assertions[0].label, Label::Undetected);
+        assert_eq!(o.assertions[1].label, Label::Regressed);
+
+        // Only failing assertions: the test cannot vouch, and says which and why.
+        let o = judge(&t, &recs2(0, 1, 2), None, None, &no_overlap, false);
+        let TestStatus::CannotVouch { reason } = &o.status else { panic!("{o:?}") };
+        assert_eq!(
+            reason,
+            "cannot vouch: assertion a fails as-is 0/2 (fix the test); assertion b is flaky: passes 1/2 as-is"
+        );
+        let Verdict::Unverified { reason } = decide(&[o], 2) else { panic!() };
+        assert!(reason.starts_with("tests/a.yaml: cannot vouch: assertion a fails as-is 0/2 (fix the test)"), "{reason}");
+
+        // With overlap required, a sensitive assertion that checks nothing the item names
+        // does not vouch, and the overlapping one's state is given.
+        let ov = |id: &str| if id == "b" { vec!["pnpm".to_string()] } else { vec![] };
+        let o = judge(&t, &recs2(2, 2, 2), Some(&recs2(0, 2, 2)), None, &ov, true);
+        let TestStatus::CannotVouch { reason } = &o.status else { panic!("{o:?}") };
+        assert!(
+            reason.contains("no sensitive assertion checks anything the item names (sensitive: a; assertion b passes 2/2 without context"),
+            "{reason}"
+        );
     }
 
     #[test]
     fn unverified_reasons() {
         let t = tref("tests/a.yaml");
         // Flaky base.
-        let flaky = judge(&t, &recs(1, 3), None, None);
+        let flaky = judge(&t, &recs(1, 3), None, None, &no_overlap, false);
         let Verdict::Unverified { reason } = decide(&[flaky], 3) else { panic!() };
-        assert!(reason.contains("flaky: passed 1/3"), "{reason}");
+        assert!(reason.contains("assertion a is flaky: passes 1/3 as-is"), "{reason}");
         // Does not detect its steering.
-        let blind = judge(&t, &recs(3, 3), Some(&recs(3, 3)), None);
+        let blind = judge(&t, &recs(3, 3), Some(&recs(3, 3)), None, &no_overlap, false);
         let Verdict::Unverified { reason } = decide(&[blind], 3) else { panic!() };
-        assert!(reason.contains("does not detect its steering: passed 3/3"), "{reason}");
+        assert!(reason.contains("no assertion detects its steering (assertion a passes 3/3 without context"), "{reason}");
         // No covering test.
         assert!(matches!(decide(&[], 3), Verdict::Unverified { .. }));
     }
@@ -1813,16 +2489,15 @@ mod tests {
         }
     }
 
-    /// A tiny repo: CLAUDE.md, one test copying it in, optionally a second test that does not.
+    const TEST_A: &str = "name: A\nprompt: p\nfixture: fixture\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\nassertions: []\n";
+
+    /// A tiny repo: CLAUDE.md, one test copying it in, optionally a second test.
     fn repo(extra_test: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
         write(&r.join("CLAUDE.md"), CLAUDE_MD);
         write(&r.join("tests/a/fixture/package.json"), "{}");
-        write(
-            &r.join("tests/a/t.aptitude.yaml"),
-            "name: A\nprompt: p\nfixture: fixture\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\nassertions: []\n",
-        );
+        write(&r.join("tests/a/t.aptitude.yaml"), TEST_A);
         if let Some(y) = extra_test {
             write(&r.join("tests/b/fixture/x"), "x");
             write(&r.join("tests/b/t.aptitude.yaml"), y);
@@ -1830,18 +2505,24 @@ mod tests {
         dir
     }
 
-    /// Stub runner: the workspace "uses pnpm" unless the pnpm rule is absent.
+    /// Stub runner: assertion `uses-pnpm` passes unless the pnpm rule is absent; `extra`
+    /// assertions report fixed results in every arm.
     struct Stub {
         calls: AtomicUsize,
         kinds: Mutex<Vec<RunKind>>,
         /// Base / without results.
         base_pass: bool,
         without_pass: bool,
+        extra: Vec<(&'static str, bool)>,
     }
 
     impl Stub {
         fn new(base_pass: bool, without_pass: bool) -> Self {
-            Stub { calls: AtomicUsize::new(0), kinds: Mutex::new(vec![]), base_pass, without_pass }
+            Stub { calls: AtomicUsize::new(0), kinds: Mutex::new(vec![]), base_pass, without_pass, extra: vec![] }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
         }
     }
 
@@ -1857,21 +2538,29 @@ mod tests {
                     t => panic!("{t:?}"),
                 },
             };
-            Ok(TestReport {
-                name: "A".into(),
-                assertions: vec![AssertionReport {
-                    id: "uses-pnpm".into(),
-                    description: "d".into(),
-                    passed,
-                    message: None,
-                }],
-                ..Default::default()
-            })
+            let mut assertions =
+                vec![AssertionReport { id: "uses-pnpm".into(), description: "d".into(), passed, message: None }];
+            for (id, p) in &self.extra {
+                assertions.push(AssertionReport { id: id.to_string(), description: "d".into(), passed: *p, message: None });
+            }
+            Ok(TestReport { name: "A".into(), assertions, ..Default::default() })
         }
     }
 
-    fn opts(runs: u32, cache: Option<PathBuf>) -> PruneOptions {
-        PruneOptions { runs, model: Some("haiku".into()), config: Config::default(), cache_path: cache }
+    /// In-memory, every covering test.
+    fn opts(runs: u32) -> PruneOptions {
+        PruneOptions {
+            runs,
+            model: Some("haiku".into()),
+            config: Config::default(),
+            persist: false,
+            selection: Selection::All,
+        }
+    }
+
+    /// Ledger-backed, with `selection`.
+    fn opts_with(runs: u32, selection: Selection) -> PruneOptions {
+        PruneOptions { persist: true, selection, ..opts(runs) }
     }
 
     #[test]
@@ -1879,37 +2568,51 @@ mod tests {
         let dir = repo(None);
         let m = model(dir.path());
         let stub = Stub::new(true, false);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &opts(3, None), &stub, &|_| {}).unwrap();
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &opts(3), &stub, &|_| {}).unwrap();
         assert!(matches!(r.verdict, Verdict::Needed { .. }), "{r:?}");
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 9);
+        assert_eq!(stub.calls(), 9);
         assert_eq!(r.savings, Savings { tokens: 5, per: SavingsUnit::Session });
 
         let stub = Stub::new(true, false);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(3, None), &stub, &|_| {}).unwrap();
-        let want = NoChange { test: "tests/a/t.aptitude.yaml".into(), base: c(3, 3), variant: c(3, 3) };
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(3), &stub, &|_| {}).unwrap();
+        let want = NoChange {
+            test: "tests/a/t.aptitude.yaml".into(),
+            assertions: vec![AssertionCounts { assertion: "uses-pnpm".into(), base: c(3, 3), variant: c(3, 3) }],
+        };
         assert_eq!(r.verdict, Verdict::NoChangeDetected { tests: vec![want], runs: 3 });
         let text = render_text(&r);
-        assert!(text.contains("no change detected: variant passed 3/3 (as-is 3/3) across 1 test"), "{text}");
+        assert!(text.contains("no change detected in sensitive assertions (uses-pnpm): variant 3/3 vs as-is 3/3"), "{text}");
         assert!(text.contains("CLAUDE.md:4  - Write clean code."), "{text}");
+        assert!(text.contains("      uses-pnpm"), "{text}");
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["verdict"], "no_change_detected");
         assert_eq!(json["tests"][0]["status"], "no_change");
+        assert_eq!(json["tests"][0]["assertions"][0]["label"], "no_change");
     }
 
     #[test]
     fn prune_skips_runs_for_insensitive_tests() {
         let dir = repo(None);
         let m = model(dir.path());
-        // Flaky base: only the base arm runs.
+        // Failing as-is: only the base arm runs, and the report says to fix the test.
         let stub = Stub::new(false, false);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2, None), &stub, &|_| {}).unwrap();
-        assert!(matches!(&r.verdict, Verdict::Unverified { reason } if reason.contains("flaky")), "{r:?}");
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2), &stub, &|_| {}).unwrap();
+        let Verdict::Unverified { reason } = &r.verdict else { panic!("{r:?}") };
+        assert!(reason.contains("cannot vouch: assertion uses-pnpm fails as-is 0/2 (fix the test)"), "{reason}");
+        assert!(!reason.contains("flaky"), "{reason}");
         assert_eq!(*stub.kinds.lock().unwrap(), vec![RunKind::Base; 2]);
         // Steering not detected: base and without run, variant does not.
         let stub = Stub::new(true, true);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2, None), &stub, &|_| {}).unwrap();
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2), &stub, &|_| {}).unwrap();
         assert!(matches!(&r.verdict, Verdict::Unverified { reason } if reason.contains("does not detect")), "{r:?}");
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(stub.calls(), 4);
+        // One always-failing assertion no longer blocks the test.
+        let mut stub = Stub::new(true, false);
+        stub.extra = vec![("broken", false)];
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2), &stub, &|_| {}).unwrap();
+        assert!(matches!(r.verdict, Verdict::NoChangeDetected { .. }), "{r:?}");
+        let text = render_text(&r);
+        assert!(text.contains("broken") && text.contains("failing as-is"), "{text}");
     }
 
     #[test]
@@ -1919,10 +2622,10 @@ mod tests {
         write(&dir.path().join("CLAUDE.md"), CLAUDE_MD);
         let m = model(dir.path());
         let stub = Stub::new(true, false);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &opts(2, None), &stub, &|_| {}).unwrap();
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &opts(2), &stub, &|_| {}).unwrap();
         assert_eq!(r.verdict, Verdict::Unverified { reason: "no aptitude test covers CLAUDE.md".into() });
         assert!(render_text(&r).contains("from: <relative path to CLAUDE.md>"));
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stub.calls(), 0);
 
         // Covered, but the test has no fixture, so it cannot run without its steering.
         let dir = tempfile::tempdir().unwrap();
@@ -1933,49 +2636,168 @@ mod tests {
             "name: A\nprompt: p\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\nassertions: []\n",
         );
         let m = model(r0);
-        let r = prune(&m, r0, "CLAUDE.md#slugkit/pnpm", &opts(2, None), &stub, &|_| {}).unwrap();
+        let r = prune(&m, r0, "CLAUDE.md#slugkit/pnpm", &opts(2), &stub, &|_| {}).unwrap();
         let Verdict::Unverified { reason } = &r.verdict else { panic!("{r:?}") };
         assert!(reason.contains("has no `fixture:`"), "{reason}");
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stub.calls(), 0);
     }
 
     #[test]
-    fn cache_hit_and_extend() {
+    fn ledger_reuse_and_extend() {
         let dir = repo(None);
-        let m = model(dir.path());
-        let cache = dir.path().join(CACHE_PATH);
+        let root = dir.path().canonicalize().unwrap();
+        let m = model(&root);
+        let all = |n| opts_with(n, Selection::All);
         let stub = Stub::new(true, false);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2, Some(cache.clone())), &stub, &|_| {})
-            .unwrap();
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 6);
-        assert_eq!(r.stats, RunStats { new_runs: 6, cached_runs: 0, tokens_used: 0 });
-        assert!(cache.exists());
+        let r = prune(&m, &root, "CLAUDE.md#slugkit/filler", &all(2), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 6);
+        assert_eq!((r.stats.new_runs, r.stats.reused_runs), (6, 0));
+        let led = ledger::read(&root);
+        assert_eq!(led.len(), 6);
+        assert!(led.iter().all(|r| r.source == "prune" && r.model.as_deref() == Some("haiku")));
+        assert_eq!(led[0].arm, Arm::AsIs);
+        assert_eq!(led[0].assertions, vec![AssertionResult { id: "uses-pnpm".into(), passed: true }]);
+        assert_eq!(led[5].arm, Arm::Variant { item_id: "CLAUDE.md#slugkit/filler".into() });
 
-        // Rerun: everything cached.
+        // Rerun: everything reused.
         let stub = Stub::new(true, false);
-        let r2 = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(2, Some(cache.clone())), &stub, &|_| {})
-            .unwrap();
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
+        let r2 = prune(&m, &root, "CLAUDE.md#slugkit/filler", &all(2), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 0);
         assert_eq!(r2.verdict, r.verdict);
-        assert_eq!(r2.stats.cached_runs, 6);
+        assert_eq!(r2.stats.reused_by_source, BTreeMap::from([("prune".to_string(), 6)]));
+        assert!(render_text(&r2).contains("runs: 0 new, 6 reused from the ledger (6 from prune)"));
 
         // --runs 3: one extra run per arm.
         let stub = Stub::new(true, false);
-        let r3 = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(3, Some(cache.clone())), &stub, &|_| {})
-            .unwrap();
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 3);
-        assert_eq!(r3.stats, RunStats { new_runs: 3, cached_runs: 6, tokens_used: 0 });
+        let r3 = prune(&m, &root, "CLAUDE.md#slugkit/filler", &all(3), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 3);
+        assert_eq!((r3.stats.new_runs, r3.stats.reused_runs), (3, 6));
 
-        // A different item reuses base/without, runs only its variant.
+        // A different item reuses as-is/without, runs only its variant.
         let stub = Stub::new(true, false);
-        prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &opts(3, Some(cache.clone())), &stub, &|_| {}).unwrap();
+        prune(&m, &root, "CLAUDE.md#slugkit/pnpm", &all(3), &stub, &|_| {}).unwrap();
         assert_eq!(*stub.kinds.lock().unwrap(), vec![RunKind::Variant; 3]);
 
-        // Editing the steering invalidates every arm.
-        write(&dir.path().join("CLAUDE.md"), &format!("{CLAUDE_MD}- More.\n"));
+        // An `aptitude run` record of the same experiment counts too.
+        let mut from_run = ledger::read(&root)[0].clone();
+        from_run.source = "run".into();
+        ledger::append(&root, &from_run).unwrap();
         let stub = Stub::new(true, false);
-        prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1, Some(cache)), &stub, &|_| {}).unwrap();
-        assert_eq!(stub.calls.load(Ordering::SeqCst), 3);
+        let r4 = prune(&m, &root, "CLAUDE.md#slugkit/filler", &all(3), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 0);
+        assert_eq!(r4.stats.reused_by_source.get("run"), Some(&1));
+
+        // Other model: nothing reused.
+        let stub = Stub::new(true, false);
+        let o = PruneOptions { model: Some("sonnet".into()), ..all(1) };
+        prune(&m, &root, "CLAUDE.md#slugkit/filler", &o, &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 3);
+
+        // Editing the steering invalidates every arm.
+        write(&root.join("CLAUDE.md"), &format!("{CLAUDE_MD}- More.\n"));
+        let stub = Stub::new(true, false);
+        prune(&m, &root, "CLAUDE.md#slugkit/filler", &all(1), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 3);
+    }
+
+    #[test]
+    fn old_cache_is_migrated_into_the_ledger() {
+        let dir = repo(None);
+        let root = dir.path().canonicalize().unwrap();
+        let m = model(&root);
+        let o = opts_with(2, Selection::All);
+        // Work out the old keys of this test's arms.
+        let item = m.item("CLAUDE.md#slugkit/filler").unwrap();
+        let t = tref("tests/a/t.aptitude.yaml");
+        let s = setup_test(&m, &root, item, &t, &[], &o).unwrap().unwrap();
+        let run = |p| RunRecord { passed: p, assertions: vec![AssertionResult { id: "uses-pnpm".into(), passed: p }], tokens: Some(7) };
+        let mut cache = Cache { version: 1, entries: BTreeMap::new() };
+        for (k, p) in [(0, true), (1, false)] {
+            cache.entries.insert(
+                s.keys[k].legacy_key.clone(),
+                CacheEntry { test: t.test_path.clone(), kind: "x".into(), runs: vec![run(p), run(p)] },
+            );
+        }
+        cache.entries.insert("ffffffff".into(), CacheEntry::default());
+        write(&root.join(CACHE_PATH), &serde_json::to_string(&cache).unwrap());
+
+        // A dry run counts them without moving anything.
+        let p = plan(&m, &root, &item.id, &o).unwrap();
+        assert_eq!((p.reused_runs, p.planned_runs), (4, 2));
+        assert!(ledger::read(&root).is_empty());
+
+        let stub = Stub::new(true, false);
+        let r = prune(&m, &root, &item.id, &o, &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 2);
+        assert_eq!((r.stats.new_runs, r.stats.reused_runs), (2, 4));
+        let led = ledger::read(&root);
+        assert_eq!(led.len(), 6);
+        assert_eq!(led.iter().filter(|r| r.session_log.is_none() && r.tokens == Some(7)).count(), 4);
+        // Migrated entries are gone from the old file; the unrelated one stays.
+        let left: Cache = serde_json::from_str(&std::fs::read_to_string(root.join(CACHE_PATH)).unwrap()).unwrap();
+        assert_eq!(left.entries.keys().collect::<Vec<_>>(), ["ffffffff"]);
+    }
+
+    #[test]
+    fn selection_by_overlap_all_and_explicit() {
+        let checks_pnpm = "name: B\nprompt: p\nfixture: fixture\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\n\
+             assertions:\n  - id: uses-pnpm\n    tool: Bash\n    params: { command: \"^pnpm install\" }\n";
+        let dir = repo(Some(checks_pnpm));
+        let root = dir.path().canonicalize().unwrap();
+        write(&root.join("CLAUDE.md"), "# slugkit\n\n- Use `pnpm`.\n- Write clean code.\n");
+        let mut m = model(&root);
+        m.items[1].text = "- Use `pnpm`.".into();
+
+        // Default: only tests/b (its assertion names `pnpm`) runs; tests/a is skipped.
+        let stub = Stub::new(true, false);
+        let r = prune(&m, &root, "CLAUDE.md#slugkit/pnpm", &opts_with(1, Selection::Overlap), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 3);
+        assert_eq!(r.tests.len(), 1);
+        assert_eq!(r.tests[0].test, PathBuf::from("tests/b/t.aptitude.yaml"));
+        assert_eq!(r.tests[0].assertions[0].overlap, ["pnpm"]);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].reason, "no assertion checks anything the item names");
+        assert!(matches!(r.verdict, Verdict::Needed { .. }), "{r:?}");
+
+        // Nothing overlaps: say so and stop before running.
+        let stub = Stub::new(true, false);
+        let r = prune(&m, &root, "CLAUDE.md#slugkit/filler", &opts_with(1, Selection::Overlap), &stub, &|_| {}).unwrap();
+        assert_eq!(stub.calls(), 0);
+        let Verdict::Unverified { reason } = &r.verdict else { panic!("{r:?}") };
+        assert!(reason.contains("nothing was run (--all-tests runs every covering test"), "{reason}");
+        let text = render_text(&r);
+        assert!(text.contains("not selected"), "{text}");
+        let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &opts_with(1, Selection::Overlap)).unwrap();
+        assert!(p.nothing_to_run.is_some() && p.planned_runs == 0, "{p:?}");
+        assert!(render_plan_text(&p).contains("nothing to run:"));
+
+        // Once the ledger shows the overlapping assertion is undetected, the test is not
+        // selected for another item that names `pnpm` either.
+        let mut blind = Stub::new(true, true);
+        blind.extra = vec![];
+        let o_b = opts_with(1, Selection::Tests(vec!["tests/b/t.aptitude.yaml".into()]));
+        prune(&m, &root, "CLAUDE.md#slugkit/pnpm", &PruneOptions { model: Some("opus".into()), ..o_b.clone() }, &blind, &|_| {})
+            .unwrap();
+        assert_eq!(blind.calls(), 2);
+        let p = plan(
+            &m,
+            &root,
+            "CLAUDE.md#slugkit/pnpm",
+            &PruneOptions { model: Some("opus".into()), ..opts_with(1, Selection::Overlap) },
+        )
+        .unwrap();
+        let b = p.tests.iter().find(|t| t.test.ends_with("b/t.aptitude.yaml")).unwrap();
+        assert!(b.not_selected.as_deref().unwrap().contains("passes 1/1 without context"), "{b:?}");
+
+        // --all-tests runs both; --test runs only the named one.
+        let stub = Stub::new(true, false);
+        let r = prune(&m, &root, "CLAUDE.md#slugkit/filler", &opts(1), &stub, &|_| {}).unwrap();
+        assert_eq!((r.tests.len(), stub.calls()), (2, 6));
+        let stub = Stub::new(true, false);
+        let o = PruneOptions { selection: Selection::Tests(vec!["tests/a/t.aptitude.yaml".into()]), ..opts(1) };
+        let r = prune(&m, &root, "CLAUDE.md#slugkit/filler", &o, &stub, &|_| {}).unwrap();
+        assert_eq!((r.tests.len(), stub.calls()), (1, 3));
+        assert_eq!(r.selection, "explicit");
     }
 
     #[test]
@@ -2088,7 +2910,9 @@ mod tests {
             },
             verdict,
             runs: 2,
+            selection: "all".into(),
             tests: vec![],
+            skipped: vec![],
             savings: Savings { tokens: 5, per: SavingsUnit::Session },
             stats: RunStats::default(),
             warnings: vec![],
@@ -2159,6 +2983,16 @@ mod tests {
         // Placeholders in code are not terms.
         let i = bullet("- Run scripts with `pnpm <script>` (e.g. `pnpm test`).", vec![]);
         assert_eq!(item_terms(&i), ["pnpm", "test"]);
+        // A quote wrapped onto the next line is one phrase (not the text between two quotes).
+        let i = bullet(
+            "**Write the prompt as an instruction.** \"Check the passport expiry date and start the\nrenewal\" is useful; \"passport reminder\" is not.",
+            vec![],
+        );
+        assert_eq!(item_terms(&i), ["check the passport expiry date and start the renewal", "passport reminder"]);
+        // A phrase also matches by a 6+ letter word an assertion names; short words do not.
+        let t = item_terms(&i);
+        assert_eq!(overlap(&t, &["local_routine\\.py[\\s\\S]*(?i)(passport|birthday)".to_string()]), t);
+        assert!(overlap(&t, &["make check".to_string()]).is_empty());
     }
 
     #[test]
@@ -2183,7 +3017,7 @@ mod tests {
         m.items[2].text = "- Pass --at to `remind add`.".into();
         write(&dir.path().join("CLAUDE.md"), "# slugkit\n\n- Use pnpm.\n- Pass --at to `remind add`.\n");
         let stub = Stub::new(true, false);
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1, None), &stub, &|_| {}).unwrap();
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1), &stub, &|_| {}).unwrap();
         assert!(matches!(r.verdict, Verdict::NoChangeDetected { .. }), "{r:?}");
         assert_eq!(r.item_terms, ["remind", "add", "--at"]);
         assert!(r.assertion_overlap.is_empty());
@@ -2204,7 +3038,7 @@ mod tests {
             &dir.path().join("tests/a/t.aptitude.yaml"),
             "name: A\nprompt: p\nfixture: fixture\ncontext: [{path: CLAUDE.md, from: ../../CLAUDE.md}]\nassertions:\n  - tool: Bash\n    params: { command: \"^remind\" }\n",
         );
-        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1, None), &stub, &|_| {}).unwrap();
+        let r = prune(&m, dir.path(), "CLAUDE.md#slugkit/filler", &opts(1), &stub, &|_| {}).unwrap();
         assert_eq!(r.assertion_overlap, ["remind"]);
         let text = render_text(&r);
         assert!(!text.contains("may not exercise"), "{text}");
@@ -2212,35 +3046,33 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_reports_cache_state_without_running() {
+    fn dry_run_reports_reuse_without_running() {
         let dir = repo(None);
-        let m = model(dir.path());
-        let cache = dir.path().join(CACHE_PATH);
-        let o = opts(2, Some(cache.clone()));
-        let p = plan(&m, dir.path(), "CLAUDE.md#slugkit/filler", &o).unwrap();
-        assert_eq!(p.planned_runs, 6);
-        assert_eq!(p.cached_runs, 0);
-        assert_eq!(p.tests[0].sensitivity, "unknown");
-        assert!(!cache.exists(), "a dry run must not write the cache");
+        let root = dir.path().canonicalize().unwrap();
+        let m = model(&root);
+        let o = opts_with(2, Selection::All);
+        let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &o).unwrap();
+        assert_eq!((p.planned_runs, p.reused_runs), (6, 0));
+        assert!(!ledger::path(&root).exists(), "a dry run must not write the ledger");
 
-        // After a real prune of another item, base and without are cached and sensitive:
-        // only the variant is left to run.
+        // After a real prune of another item, as-is and without are in the ledger and
+        // sensitive: only the variant is left to run.
         let stub = Stub::new(true, false);
-        prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &o, &stub, &|_| {}).unwrap();
-        let p = plan(&m, dir.path(), "CLAUDE.md#slugkit/filler", &o).unwrap();
-        assert_eq!((p.planned_runs, p.cached_runs), (2, 4));
-        assert_eq!(p.tests[0].sensitivity, "sensitive");
+        prune(&m, &root, "CLAUDE.md#slugkit/pnpm", &o, &stub, &|_| {}).unwrap();
+        let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &o).unwrap();
+        assert_eq!((p.planned_runs, p.reused_runs), (2, 4));
+        assert_eq!(p.tests[0].assertions[0].label, Label::Sensitive);
         assert_eq!(p.tests[0].base, Some(c(2, 2)));
         let text = render_plan_text(&p);
         assert!(text.contains("dry run: nothing was run"), "{text}");
-        assert!(text.contains("planned: up to 2 new runs (2 per arm), 4 cached"), "{text}");
+        assert!(text.contains("planned: up to 2 new runs (2 per arm), 4 reused from the ledger (4 from prune)"), "{text}");
 
-        // A flaky cached base needs no more runs.
+        // A failing as-is assertion needs no more runs.
         let stub = Stub::new(false, false);
-        let o3 = opts(2, Some(dir.path().join("other-cache.json")));
-        prune(&m, dir.path(), "CLAUDE.md#slugkit/pnpm", &o3, &stub, &|_| {}).unwrap();
-        let p = plan(&m, dir.path(), "CLAUDE.md#slugkit/filler", &o3).unwrap();
-        assert_eq!((p.tests[0].sensitivity.as_str(), p.planned_runs), ("flaky", 0));
+        let o3 = PruneOptions { model: Some("sonnet".into()), ..o.clone() };
+        prune(&m, &root, "CLAUDE.md#slugkit/pnpm", &o3, &stub, &|_| {}).unwrap();
+        let p = plan(&m, &root, "CLAUDE.md#slugkit/filler", &o3).unwrap();
+        assert_eq!((p.tests[0].assertions[0].label, p.planned_runs), (Label::FailingAsIs, 0));
 
         // No covering test: the add-a-test hint.
         let empty = tempfile::tempdir().unwrap();
@@ -2299,7 +3131,10 @@ mod tests {
             assert!(matches!(o, ApplyOutcome::NotApplicable(_)), "{o:?}");
         }
         let nc = report_with(Verdict::NoChangeDetected {
-            tests: vec![NoChange { test: "t".into(), base: c(2, 2), variant: c(2, 2) }],
+            tests: vec![NoChange {
+                test: "t".into(),
+                assertions: vec![AssertionCounts { assertion: "a".into(), base: c(2, 2), variant: c(2, 2) }],
+            }],
             runs: 2,
         });
         let o = apply(&nc, &m, root, false, &mut &b"y\n"[..], &mut out).unwrap();
@@ -2355,7 +3190,8 @@ mod tests {
             runs: cfg.prune.runs,
             model: Some("haiku".into()),
             config: Config::default(),
-            cache_path: Some(root.join(CACHE_PATH)),
+            persist: true,
+            selection: Selection::All,
         };
         let runner = LiveRunner { config: Config::default() };
         for id in [filler, pnpm] {

@@ -135,7 +135,7 @@ Check the steering itself: CLAUDE.md files, `.claude/rules`, skills and their fi
 aptitude model [path] [--files] [--json]       # what steering exists, when it loads, what it costs
 aptitude lint [paths] [--format text|json|sarif] [--max-warnings N] [--rule R]
 aptitude hook install                          # lint steering as the agent edits it
-aptitude prune <file:line | item-id> [--runs N] [--apply]   # does removing it change behavior?
+aptitude prune <file:line | item-id> [--runs N] [--apply] [--all-tests | --test <path>]   # does removing it change behavior?
 aptitude prune <file:line> --dry-run | --suggest-test        # plan / test skeleton, no runs
 aptitude trigger <skill> [--generate | --from-logs] [--runs N] [--with-siblings]
 aptitude check [--changed[=<base>]] [--no-run] [--json]      # CI / pre-push
@@ -154,12 +154,20 @@ aptitude check [--changed[=<base>]] [--no-run] [--json]      # CI / pre-push
   whenever the hook reports findings, and with `note_always: true` it is also sent alone
   after any steering edit with no findings. aptitude adds no such text by default.
 - `prune` removes one item, runs the tests that cover it with and without it, and reports
-  what changed. It never claims more than it measured. Before any run it also reports the
-  *assertion overlap*: which terms the item names (code spans, flags, commands, paths,
-  quoted strings) appear in the covering tests' assertions. "No change detected" with no
-  overlap means the tests may not exercise the item at all. `--dry-run` prints coverage,
-  cached sensitivity, overlap and the planned run count; `--suggest-test` prints a test
-  skeleton with assertion stubs for the item's terms.
+  what changed. It never claims more than it measured. Sensitivity is per assertion: an
+  assertion vouches only if it passes as-is and fails with `--without-context`; one that
+  never passes as-is is reported as *failing as-is* (fix the test), one under the bar as
+  *flaky*, and neither blocks the test's other assertions. The result lists every
+  assertion's as-is / without / variant counts, e.g. `no change detected in sensitive
+  assertions (a, b): variant 2/2 vs as-is 2/2`. By default it only runs covering tests with
+  an assertion that is sensitive (or not measured yet) and checks something the item names
+  (code spans, flags, commands, paths, quoted strings: the *assertion overlap*); when none
+  does it says so and runs nothing. `--all-tests` runs every covering test, `--test <path>`
+  (repeatable) the ones you name. Runs are recorded in `.aptitude/runs.jsonl` and reused:
+  earlier `run`, `check` or `prune` results for the same test, steering and model count
+  toward `--runs` (an old `.aptitude/cache/prune.json` is moved into it on use). `--dry-run`
+  prints selection, per-assertion state, overlap, reusable and planned runs;
+  `--suggest-test` prints a test skeleton with assertion stubs for the item's terms.
 - `trigger` measures how often a skill fires for prompts that should and shouldn't use it.
   Prompts live with your tests, not in the skill (which would ship them with every install):
   `tests/<skill>/triggers.yaml` by default, set by `trigger: { prompts: "tests/{skill}/triggers.yaml" }`

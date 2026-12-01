@@ -311,3 +311,260 @@ fn installed_attributes_symlinked_skills_and_keeps_no_text() {
     let (_, named) = collect::installed(projects.path(), &root, &skills, None, true, 4.0);
     assert_eq!(named.project_names, [cwd]);
 }
+
+// ---- pprof ----
+
+/// A decoded pprof sample: root-first `(function name, filename, line)` frames and values.
+type Frames = Vec<(String, String, i64)>;
+
+/// The parts of a decoded `profile.proto` the tests check.
+struct Decoded {
+    types: Vec<String>,
+    default_type: String,
+    samples: Vec<(Frames, Vec<i64>)>,
+}
+
+type Field = (u64, Result<u64, Vec<u8>>);
+
+fn read_varint(b: &[u8], i: &mut usize) -> u64 {
+    let mut v = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = b[*i];
+        *i += 1;
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return v;
+        }
+        shift += 7;
+    }
+}
+
+/// `(field, varint value or bytes)` of a message.
+fn fields(b: &[u8]) -> Vec<Field> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let key = read_varint(b, &mut i);
+        match key & 7 {
+            0 => out.push((key >> 3, Ok(read_varint(b, &mut i)))),
+            2 => {
+                let n = read_varint(b, &mut i) as usize;
+                out.push((key >> 3, Err(b[i..i + n].to_vec())));
+                i += n;
+            }
+            w => panic!("wire type {w}"),
+        }
+    }
+    out
+}
+
+fn packed(b: &[u8]) -> Vec<u64> {
+    let mut i = 0;
+    let mut v = Vec::new();
+    while i < b.len() {
+        v.push(read_varint(b, &mut i));
+    }
+    v
+}
+
+fn num(fs: &[Field], f: u64) -> u64 {
+    fs.iter().find(|(k, _)| *k == f).and_then(|(_, v)| v.as_ref().ok().copied()).unwrap_or(0)
+}
+
+fn bytes_of(fs: &[Field], f: u64) -> Vec<u8> {
+    fs.iter().find(|(k, _)| *k == f).and_then(|(_, v)| v.as_ref().err().cloned()).unwrap_or_default()
+}
+
+fn decode(gz: &[u8]) -> Decoded {
+    use std::io::Read;
+    assert_eq!(&gz[..2], &[0x1f, 0x8b], "gzip header");
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).unwrap();
+    let top = fields(&raw);
+    let msgs = |f: u64| -> Vec<Vec<Field>> {
+        top.iter().filter(|(k, _)| *k == f).map(|(_, v)| fields(v.as_ref().unwrap_err())).collect()
+    };
+    let strings: Vec<String> = top
+        .iter()
+        .filter(|(f, _)| *f == 6)
+        .map(|(_, v)| String::from_utf8(v.clone().unwrap_err()).unwrap())
+        .collect();
+    let types: Vec<String> = msgs(1).iter().map(|fs| strings[num(fs, 1) as usize].clone()).collect();
+    let mut funcs = std::collections::HashMap::new();
+    for fs in msgs(5) {
+        funcs.insert(num(&fs, 1), (strings[num(&fs, 2) as usize].clone(), strings[num(&fs, 4) as usize].clone()));
+    }
+    let mut locs = std::collections::HashMap::new();
+    for fs in msgs(4) {
+        let line = fields(&bytes_of(&fs, 4));
+        let (name, file) = funcs[&num(&line, 1)].clone();
+        locs.insert(num(&fs, 1), (name, file, num(&line, 2) as i64));
+    }
+    let samples = msgs(2)
+        .iter()
+        .map(|fs| {
+            let mut frames: Frames = packed(&bytes_of(fs, 1)).iter().map(|i| locs[i].clone()).collect();
+            frames.reverse();
+            (frames, packed(&bytes_of(fs, 2)).into_iter().map(|v| v as i64).collect())
+        })
+        .collect();
+    let default_type = strings[num(&top, 14) as usize].clone();
+    Decoded { types, default_type, samples }
+}
+
+fn names(frames: &Frames) -> Vec<&str> {
+    frames.iter().map(|(n, _, _)| n.as_str()).collect()
+}
+
+/// The sample whose leaf frame is named `leaf` and has a nonzero value of type `ty`.
+fn sample<'a>(d: &'a Decoded, leaf: &str, ty: usize) -> &'a (Frames, Vec<i64>) {
+    d.samples
+        .iter()
+        .find(|(f, v)| f.last().is_some_and(|l| l.0 == leaf) && v[ty] != 0)
+        .unwrap_or_else(|| panic!("no sample with leaf {leaf}: {:?}", d.samples.iter().map(|s| names(&s.0)).collect::<Vec<_>>()))
+}
+
+fn pprof_of(root: &Path, sessions: &[super::session::Session], g: collect::Gathered) -> Decoded {
+    let model = steering::build(root, &SteeringConfig::default()).unwrap();
+    let skills = steering::discover::skills(root).unwrap();
+    let ctx = Context { root, model: &model, skills: &skills, ledger: &[] };
+    let p = measure::measure(&ctx, sessions, g);
+    decode(&super::pprof::bytes(&p, &model, &skills, 4.0).unwrap())
+}
+
+#[test]
+fn pprof_static_stacks_go_into_headings() {
+    use super::pprof::{INVOCATIONS, LOADS, OPENS, TOKENS};
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    let d = pprof_of(&root, &[], Default::default());
+    assert_eq!(d.types, ["tokens", "invocations", "opens", "loads"]);
+    assert_eq!(d.default_type, "tokens");
+
+    // SKILL.md: frontmatter is lines 1-4, `# Foo` 5, `## Run` 7, the paragraph 9.
+    let (frames, vals) = sample(&d, "Run `python3 scripts/run.py --x` first.", TOKENS);
+    assert_eq!(
+        names(frames),
+        ["skill:foo", "skills/foo/SKILL.md", "# Foo", "## Run", "Run `python3 scripts/run.py --x` first."]
+    );
+    let lines: Vec<i64> = frames.iter().map(|f| f.2).collect();
+    assert_eq!(lines, [1, 1, 5, 7, 9]);
+    assert!(frames.iter().all(|f| f.1 == "skills/foo/SKILL.md"), "{frames:?}");
+    assert!(vals[TOKENS] > 0 && vals[INVOCATIONS] == 0 && vals[OPENS] == 0 && vals[LOADS] == 0);
+    // A heading carries its own tokens on its frame; `## Unused` is a sibling of `## Run`.
+    let (frames, _) = sample(&d, "## Unused", TOKENS);
+    assert_eq!(names(frames), ["skill:foo", "skills/foo/SKILL.md", "# Foo", "## Unused"]);
+    assert_eq!(frames[3].2, 11);
+    // Static view: every file appears once (× 1), listing included, no counts.
+    assert_eq!(names(&sample(&d, "a", TOKENS).0), ["skill:foo", "skills/foo/references/a.md", "a"]);
+    assert_eq!(names(&sample(&d, "skills/foo/scripts/run.py", TOKENS).0), ["skill:foo", "skills/foo/scripts/run.py"]);
+    assert_eq!(names(&sample(&d, "(listing)", TOKENS).0), ["skill:foo", "(listing)"]);
+    let (frames, _) = sample(&d, "Use make.", TOKENS);
+    assert_eq!(names(frames), ["loaded", "CLAUDE.md", "# Proj", "Use make."]);
+    assert_eq!((frames[3].1.as_str(), frames[3].2), ("CLAUDE.md", 3));
+    assert!(d.samples.iter().all(|(_, v)| v[INVOCATIONS] == 0 && v[OPENS] == 0 && v[LOADS] == 0));
+    assert!(!d.samples.iter().any(|(f, _)| f.iter().any(|x| x.1.contains("__pycache__"))));
+}
+
+#[test]
+fn pprof_measured_counts_and_unopened_files() {
+    use super::pprof::{INVOCATIONS, LOADS, OPENS, TOKENS};
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    let projects = tempfile::tempdir().unwrap();
+    write(&projects.path().join(encode_dir(&cwd)).join("s1.jsonl"), &session_log(&cwd));
+    let (sessions, g) = collect::gather(&root, &sources(projects.path(), true, false));
+    let d = pprof_of(&root, &sessions, g);
+
+    assert_eq!(sample(&d, "skill:foo", INVOCATIONS).1[INVOCATIONS], 1);
+    assert_eq!(sample(&d, "skills/foo/SKILL.md", LOADS).1[LOADS], 1);
+    assert_eq!(sample(&d, "skills/foo/references/a.md", OPENS).1[OPENS], 1);
+    // Opened in a later turn only: not counted, but still there as a narrow marker.
+    let (frames, vals) = sample(&d, "(not opened)", TOKENS);
+    assert_eq!(names(frames), ["skill:foo", "skills/foo/references/never.md", "(not opened)"]);
+    assert_eq!(vals[TOKENS], 1);
+    // The script ran but was never read: opens, no tokens.
+    assert_eq!(sample(&d, "skills/foo/scripts/run.py", OPENS).1[OPENS], 1);
+    assert!(!d.samples.iter().any(|(f, v)| f.last().unwrap().0 == "skills/foo/scripts/run.py" && v[TOKENS] > 0));
+    // CLAUDE.md loaded twice (startup + nested): tokens are item tokens × 2.
+    assert_eq!(sample(&d, "CLAUDE.md", LOADS).1[LOADS], 2);
+    let model = steering::build(&root, &SteeringConfig::default()).unwrap();
+    let item = model.items.iter().find(|i| i.text == "Use make.").unwrap();
+    assert_eq!(sample(&d, "Use make.", TOKENS).1[TOKENS], i64::from(item.tokens) * 2);
+    // An invoked skill from outside the repo.
+    assert_eq!(sample(&d, "skill:plugin:bar", INVOCATIONS).1[INVOCATIONS], 1);
+}
+
+#[test]
+fn pprof_leaf_names_are_short() {
+    assert_eq!(super::pprof::leaf_name("- a   b\n  c"), "- a b");
+    let n = super::pprof::leaf_name(&"x".repeat(80));
+    assert_eq!(n.chars().count(), 51);
+    assert!(n.ends_with('…'));
+}
+
+fn git_in(root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn installed_attributes_plugin_cache_copies_by_history() {
+    let r = repo();
+    let root = r.path().canonicalize().unwrap();
+    git_in(&root, &["init", "-q"]);
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "-q", "-m", "one"]);
+    let old_md = std::fs::read_to_string(root.join("skills/foo/SKILL.md")).unwrap();
+    std::fs::write(root.join("skills/foo/SKILL.md"), format!("{old_md}\nMore.\n")).unwrap();
+    git_in(&root, &["commit", "-q", "-am", "two"]);
+    let first = git_in(&root, &["rev-parse", "HEAD~1"]);
+
+    // ~/.claude/{projects, plugins/cache}: a copy of the first version, and a stranger.
+    let home = tempfile::tempdir().unwrap();
+    let claude = home.path().join(".claude");
+    let projects = claude.join("projects");
+    let good = claude.join("plugins/cache/mkt/foo/1.0.0");
+    write(&good.join("SKILL.md"), &old_md);
+    write(&good.join("references/a.md"), "a\n");
+    let bad = claude.join("plugins/cache/other-mkt/foo/9.9.9");
+    write(&bad.join("SKILL.md"), "---\nname: foo\n---\nsomething else\n");
+    let good_s = good.canonicalize().unwrap().to_string_lossy().into_owned();
+    let bad_s = bad.canonicalize().unwrap().to_string_lossy().into_owned();
+    let cwd = "/elsewhere/other-proj";
+    let log = [
+        prompt("u1", "2026-11-01T00:00:01.000Z", cwd, "secret prompt"),
+        call("c1", "2026-11-01T00:00:02.000Z", "t1", "Skill", json!({"skill":"mkt:foo"})),
+        meta("m1", "2026-11-01T00:00:02.200Z", "t1", &format!("Base directory for this skill: {good_s}\n\nbody")),
+        call("c2", "2026-11-01T00:00:03.000Z", "t2", "Read", json!({"file_path":format!("{good_s}/references/a.md")})),
+        call("c3", "2026-11-01T00:00:04.000Z", "t3", "Skill", json!({"skill":"other-mkt:foo"})),
+        meta("m2", "2026-11-01T00:00:04.200Z", "t3", &format!("Base directory for this skill: {bad_s}\n\nbody")),
+    ]
+    .join("\n");
+    std::fs::create_dir_all(&projects).unwrap();
+    write(&projects.join(encode_dir(cwd)).join("s1.jsonl"), &log);
+    let skills = steering::discover::skills(&root).unwrap();
+    let (sessions, summary) = collect::installed(&projects, &root, &skills, None, false, 4.0);
+    assert_eq!((summary.sessions, summary.invocations), (1, 1), "{summary:?}");
+    assert_eq!(summary.via_cache.len(), 1);
+    assert_eq!(summary.via_cache[0].skill, "foo");
+    assert!(first.starts_with(&summary.via_cache[0].commit), "{} vs {first}", summary.via_cache[0].commit);
+    assert_eq!(summary.cache_unmatched, 1);
+
+    let g = collect::Gathered { installed: Some(summary), ..Default::default() };
+    let p = profile_of(&root, &sessions, g);
+    let files = p.skill_files.iter().find(|f| f.skill == "foo").unwrap();
+    assert_eq!(files.files.iter().find(|f| f.path == "skills/foo/references/a.md").unwrap().opened, 1);
+    let text = super::render::text(&p);
+    assert!(text.contains(&format!("foo: 1 invocation via plugin cache (matches repo@{})", &first[..12])), "{text}");
+    assert!(!text.contains("secret") && !text.contains("other-proj"), "{text}");
+}

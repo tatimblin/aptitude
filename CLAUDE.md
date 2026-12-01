@@ -55,6 +55,8 @@ cargo run -- run [test.yaml | triggers.yaml | dir/]   # default path: .
 
 # profile: what does steering cost, and what does the agent use? (static view; + session logs)
 cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files] [--json]
+#   [--installed [--show-projects]]  + this repo's skills used in other projects (symlinks, plugin cache)
+#   [--pprof <out.pb.gz>]            pprof profile: skill › file › headings › item (go tool pprof -http=:)
 
 # Analyze an existing session log against a test (no execution; workdir from the log's cwd)
 cargo run -- analyze <test.yaml> <session.jsonl> [--agent <name>]

@@ -10,6 +10,7 @@
 
 pub mod collect;
 pub mod measure;
+pub mod pprof;
 pub mod render;
 pub mod session;
 

@@ -136,6 +136,8 @@ aptitude run --changed[=<ref>]                         # only what covers steeri
 aptitude run --stats                                   # assertion discrimination from the run ledger
 aptitude run ... --list-tests                          # what would run (with --without: the plan)
 aptitude profile [path]                                # sources, load mode, cost; usage from logs
+aptitude profile --pprof profile.pb.gz                 # flame graph: skill › file › heading › item
+aptitude profile --installed                           # + this repo's skills used in other projects
 
 aptitude analyze <test.yaml> <session.jsonl>           # assert on an existing session log
 aptitude log "<prompt>" [-w DIR] [--model M]           # just print the tool calls
@@ -143,6 +145,12 @@ aptitude agents                                        # which agents are instal
 ```
 
 CI runs `aptitude lint --base main && aptitude run --changed`.
+
+`aptitude profile --pprof profile.pb.gz` writes a real pprof profile: open it with
+`go tool pprof -http=: profile.pb.gz` from the repo root and the flame graph goes from each
+skill into its files, their headings and the lines under them, weighted by tokens (or
+invocations, opens, loads). The source view shows the values on the markdown lines. See
+[docs/profile.md](docs/profile.md#pprof).
 
 ### `aptitude run`
 

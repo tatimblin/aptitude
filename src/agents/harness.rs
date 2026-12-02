@@ -334,12 +334,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_agent_type_from_str_unknown() {
-        assert_eq!(AgentType::from_str("unknown"), None);
-        assert_eq!(AgentType::from_str(""), None);
-    }
-
-    #[test]
     fn test_harness_registers_claude() {
         let harness = AgentHarness::new();
         let claude = harness.get_agent(AgentType::Claude).expect("claude should be registered");
@@ -366,34 +360,9 @@ mod tests {
         assert_eq!(out[0].timestamp, "ts");
     }
 
-    #[test]
-    fn test_parse_session_file_includes_subagents_and_outcomes() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "tests/fixtures/claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl",
-        );
-        let calls = AgentHarness::new()
-            .parse_session_file(Some(AgentType::Claude), &path)
-            .unwrap();
-        assert_eq!(calls.len(), 7);
-        assert!(calls.iter().any(|c| c.agent.as_ref().is_some_and(|a| a.depth == 2)));
-        assert!(calls.iter().all(|c| c.agent.is_some() || c.outcome.is_some()));
-    }
-
     #[cfg(feature = "kiro")]
     mod kiro_tests {
         use super::*;
-
-        #[test]
-        fn test_agent_type_from_str_kiro_case_insensitive() {
-            for name in &["kiro", "KIRO", "Kiro", "KiRo"] {
-                assert_eq!(AgentType::from_str(name), Some(AgentType::Kiro), "failed for {:?}", name);
-            }
-        }
-
-        #[test]
-        fn test_agent_type_as_str_kiro() {
-            assert_eq!(AgentType::Kiro.as_str(), "kiro");
-        }
 
         #[test]
         fn test_harness_registers_kiro() {

@@ -13,6 +13,7 @@ mod coverage;
 mod duplicate;
 mod env_undocumented;
 pub(crate) mod moved_to_reference;
+mod needs_approval;
 mod orphan_file;
 mod section_removed;
 pub(crate) mod script_src;
@@ -29,6 +30,7 @@ pub use coverage::CoverageRule;
 pub use duplicate::Duplicate;
 pub use env_undocumented::EnvUndocumented;
 pub use moved_to_reference::MovedToReference;
+pub use needs_approval::NeedsApproval;
 pub use orphan_file::OrphanFile;
 pub use section_removed::SectionRemoved;
 pub use skill_dependency::SkillDependency;
@@ -50,6 +52,7 @@ pub fn builtin() -> Vec<Box<dyn Rule>> {
         Box::new(Duplicate),
         Box::new(Budget),
         Box::new(CoverageRule),
+        Box::new(NeedsApproval),
         // Diff rules: report only with a base (`lint --base`).
         Box::new(SectionRemoved),
         Box::new(MovedToReference),
@@ -220,7 +223,7 @@ mod tests {
         let rules = builtin();
         let names: HashSet<_> = rules.iter().map(|r| r.name()).collect();
         assert_eq!(names.len(), rules.len());
-        assert_eq!(rules.len(), 11);
+        assert_eq!(rules.len(), 12);
         for r in &rules {
             assert!(!r.description().is_empty());
             assert_ne!(r.layer(), Layer::Opinion, "{}: opinions are user rules", r.name());

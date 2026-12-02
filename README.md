@@ -174,6 +174,7 @@ Three verbs, each modeled on a tool you already know:
 ```bash
 aptitude lint [paths] [--base <ref>] [--json]          # static checks on CLAUDE.md, rules, skills
 aptitude lint --install-hook [--user]                  # Claude sees new findings in files it edits
+aptitude lint --rule needs-approval                    # commands your steering prescribes that Claude Code always stops to ask about
 aptitude run [PATH]...                                 # tests and trigger files (default: .)
 aptitude run --without-context                         # the same tests with their steering removed
 aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item change the results?

@@ -13,6 +13,7 @@ pub mod load;
 pub mod markdown;
 pub mod model;
 pub mod refs;
+pub mod shell;
 
 use std::path::Path;
 

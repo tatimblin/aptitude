@@ -135,6 +135,58 @@ equivalents (input 1, cache read 0.1, 5m cache write 1.25, 1h cache write 2, out
   - Same, `--runs 3` right after (6 runs reused from the ledger, 3 new in the warm slots):
     **3,953**; a should run in a warm slot costs ~2,100.
 
+## 8. Bash commands that always ask (2.1.334, binary + logs, 2026-12-01)
+
+Sources: the 2.1.334 binary's JS (`strings $(which claude)`), read around each
+`bashMissKind`, and the `permissionDecision.reasonCode` of every denial in this machine's
+session logs (2.1.332-2.1.334; 150 denials other than `no-rule-match`). `lint`'s `needs-approval`
+(`src/steering/shell.rs`) reports only the kinds marked **always**.
+- `bashMissKind` values in 2.1.334: too-complex, semantics, multi-cd, shell-operators,
+  cd-git-compound, process-substitution, loop-later-pass, loop-network-word, cd-compound-write,
+  cd-compound-read, cd-compound-redirect, dangerous-path, flag-validation, cd-multi-positional,
+  shell-expansion, net-redirect, sed-dangerous, assigned-variable, git-untrusted-checkout,
+  no-rule-match, ask-rule, working-dir, safety-check, other-untagged. The log reason code is
+  `bashMiss:<kind>`.
+- **always** `assigned-variable`, reason "A variable set in this command can't be checked
+  before it runs". The check runs when the command was *allowed* (`k.behavior==="allow"`)
+  and a simple command `usesAssignedValue` (a variable set earlier in the command is read):
+  an allow rule does not help. Logs: 11 denials, all `SKILL_DIR=<abs>; python3
+  "$SKILL_DIR"/scripts/...` (5 on 2.1.333, 6 on 2.1.334). On 2.1.332/2.1.333 the same shape
+  was also reported as `too-complex` "A variable in this command can't be checked before it
+  runs" (`S=...; node $S/...`, `SKILL_DIR=$PWD/...`). A bare `FOO=1 cmd` that nothing reads
+  is not this check. Bash calls do not share variables, so steering that sets a variable in
+  one block and uses it in a later one makes the agent join them (the logged denials are
+  exactly that join).
+- **always** `multi-cd`, "Multiple directory changes in one command require approval for
+  clarity": two or more `cd` subcommands; returned after the per-part results, whatever they
+  were. Logs: 4 (2.1.332, 2.1.333).
+- **always** `cd-compound-write`, "Compound command contains cd with write operation - manual
+  approval required to prevent path resolution bypass": path validation, for a compound with
+  a `cd` and a path command whose class is not `read` (`mkdir`/`touch` create;
+  `rm`/`rmdir`/`mv`/`cp` write). Logs: 7 (2.1.332; the user-facing text was "This Bash
+  command contains multiple operations. The following parts require approval: ...").
+- **always** `cd-compound-redirect`, "Compound command contains cd with output redirection -
+  manual approval required to prevent path resolution bypass": a compound with `cd` and an
+  output redirect whose target is not `/dev/null`. Code only, no logged denial.
+- **always** `process-substitution`, "Process substitution requires manual approval": the
+  regex `>>\s*>\s*\(|>\s*>\s*\(|<\s*\(` over the raw command. Code only.
+- **always, not linted** `too-complex`: "<node> in this command can't be checked before it
+  runs", the node named from the parse tree ("Quoted text", "A variable", "A variable in
+  braces", "A brace pattern", ...), plus parser reasons ("Brace expansion", "Contains brace
+  with quote character (expansion obfuscation)", "Parser skipped input between top-level
+  statements"). 112 logged; e.g. `echo exit=$?`, `cd "$(mktemp -d)"`, `cd "$PWD"`,
+  `--include=*.{js,ts}`, `for f in log/*; do cat $f; done`, `"${PIPESTATUS[0]}"`. 2.1.334
+  parses more than 2.1.332 did (simple `$(...)` contents are checked), so which variable and
+  substitution uses still fall here could not be settled without running 2.1.334: not linted.
+- **rule-dependent, not linted**: compound commands (`;`, `&&`, `|`) ask only for parts no
+  allow rule or read-only class covers (`no-rule-match`; read-only commands like `head`,
+  `grep`, `cat` need no rule); reads outside the working directories (`working-dir`, allowed
+  by `Read(...)` rules or `--add-dir`); `..` after a directory segment ("Path contains '..'
+  traversal after a directory segment ..."), a path check.
+- **not settled, not linted**: `sed-dangerous` (12 logged, `sed -i`), `flag-validation`
+  (2 logged, `mkdir -p`/`cp -R` after `cd`), `semantics` (1, `export X=$(pwd)`),
+  `cd-git-compound` (1).
+
 ## Implications for implementers
 
 - The skill trigger detector should match a `tool_use` with `name=="Skill"` on `input.skill`
@@ -149,3 +201,6 @@ equivalents (input 1, cache read 0.1, 5m cache write 1.25, 1h cache write 2, out
 - Reuse a workspace path across repeat runs and set a 5m cache TTL (section 7).
 - A max-turns hit means exit code 1 plus a `max_turns_reached` attachment. That is not an agent crash.
 - Isolate test runs from the user's accounts with `--strict-mcp-config` (section 5); `--setting-sources project` is not enough.
+- A skill that wants its scripts run without prompts must not tell the agent to set a shell
+  variable (`SKILL_DIR=...`) and use it: write the path out, or a placeholder the agent fills
+  (section 8). Re-check section 8's reasons on each Claude Code upgrade.

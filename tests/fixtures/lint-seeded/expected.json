@@ -1,11 +1,12 @@
 {
   "status": "verified",
-  "note": "Written before the real parser (steering::build) was merged; line numbers assume one item per bullet/paragraph and refs on the line they appear. Only aptitude:facts rules (the default). Coverage is computed but the repo has no tests, so the coverage rule reports nothing. The budget finding is info (a user-set threshold, not a defect). The fenced `path/to/your/file.ts` and `$SKILL_DIR/scripts/run.sh` are traps that must NOT be reported.",
+  "note": "Written before the real parser (steering::build) was merged; line numbers assume one item per bullet/paragraph and refs on the line they appear. Only aptitude:facts rules (the default). Coverage is computed but the repo has no tests, so the coverage rule reports nothing. The budget finding is info (a user-set threshold, not a defect). The fenced `path/to/your/file.ts` and `$SKILL_DIR/scripts/run.sh` are traps that must NOT be reported; so is the `\"$SKILL_DIR\"` placeholder on SKILL.md:13 (needs-approval reports only the line that sets it).",
   "findings": [
     { "rule": "stale-ref", "path": "CLAUDE.md", "line": 8, "severity": "info" },
     { "rule": "duplicate", "path": "CLAUDE.md", "line": 20, "severity": "info" },
     { "rule": "budget", "path": "CLAUDE.md", "line": 0, "severity": "info" },
     { "rule": "skill-frontmatter", "path": "skills/seeded-skill/SKILL.md", "line": 2, "severity": "error" },
-    { "rule": "orphan-file", "path": "skills/seeded-skill/references/orphan.md", "line": 0, "severity": "info" }
+    { "rule": "orphan-file", "path": "skills/seeded-skill/references/orphan.md", "line": 0, "severity": "info" },
+    { "rule": "needs-approval", "path": "skills/seeded-skill/SKILL.md", "line": 14, "severity": "warning" }
   ]
 }

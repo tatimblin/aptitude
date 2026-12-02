@@ -559,7 +559,7 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
     // `--config` when given.
     let project = Config::find(&root)?;
     let config = match args.config.as_deref() {
-        Some(path) => Config::load(path)?.0,
+        Some(path) => Config::load(path)?,
         None => project.clone(),
     };
     let model = crate::steering::build(&root, &project.steering_config(&root))?;
@@ -626,12 +626,12 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
 /// Load config from explicit path or discover from directory. A config file that exists
 /// but can't be parsed is an error.
 fn load_or_discover_config(start_dir: &Path, explicit_path: Option<&Path>) -> Result<(Config, Option<PathBuf>)> {
-    match explicit_path {
-        Some(path) => Config::load(path).map(|(c, d)| (c, Some(d))),
-        None => Ok(Config::try_discover(start_dir)?
-            .map(|(c, d)| (c, Some(d)))
-            .unwrap_or_else(|| (Config::default(), None))),
-    }
+    let config = match explicit_path {
+        Some(path) => Config::load(path)?,
+        None => Config::find(start_dir)?,
+    };
+    let dir = config.dir();
+    Ok((config, dir))
 }
 
 /// The project root a test belongs to (where its runs are recorded).

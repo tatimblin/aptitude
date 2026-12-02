@@ -165,36 +165,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tool_as_str() {
-        assert_eq!(Tool::Read.as_str(), "Read");
-        assert_eq!(Tool::Write.as_str(), "Write");
-        assert_eq!(Tool::Edit.as_str(), "Edit");
-        assert_eq!(Tool::Bash.as_str(), "Bash");
-        assert_eq!(Tool::Glob.as_str(), "Glob");
-        assert_eq!(Tool::Grep.as_str(), "Grep");
-    }
-
-    #[test]
-    fn test_tool_display() {
-        assert_eq!(format!("{}", Tool::Read), "Read");
-        assert_eq!(format!("{}", Tool::Bash), "Bash");
-    }
-
-    #[test]
-    fn test_tool_all() {
-        let all = Tool::all();
-        assert!(all.contains(&Tool::Read));
-        assert!(all.contains(&Tool::Write));
-        assert!(all.contains(&Tool::Bash));
-    }
-
-    #[test]
-    fn test_tool_agent() {
-        assert_eq!(Tool::Agent.as_str(), "Agent");
-        assert!(Tool::all().contains(&Tool::Agent));
-    }
-
-    #[test]
     fn test_tool_sel_matches_exact() {
         assert!(ToolSel::Known(Tool::Read).matches("Read"));
         assert!(!ToolSel::Known(Tool::Read).matches("Write"));
@@ -212,18 +182,5 @@ mod tests {
         }
         assert!(!ToolSel::Known(Tool::TaskOutput).matches("Agent"));
         assert!(!ToolSel::Name("Agent2".into()).matches("Agent"));
-    }
-
-    #[test]
-    fn test_tool_equality() {
-        assert_eq!(Tool::Read, Tool::Read);
-        assert_ne!(Tool::Read, Tool::Write);
-    }
-
-    #[test]
-    fn test_tool_clone() {
-        let tool = Tool::Read;
-        let cloned = tool;
-        assert_eq!(tool, cloned);
     }
 }

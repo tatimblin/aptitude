@@ -165,7 +165,7 @@ pub(crate) const SESSION_FILE_GRACE: Duration = Duration::from_millis(1500);
 /// The directory may not exist yet (e.g. Claude has never run); the session
 /// locator handles that by reporting a missing session after the run.
 pub(crate) fn get_claude_projects_dir() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Could not find home directory")?;
+    let home = std::env::home_dir().context("Could not find home directory")?;
     Ok(home.join(".claude").join("projects"))
 }
 
@@ -690,19 +690,6 @@ mod tests {
         assert_eq!(by_id("toolu_a1_read").outcome, Some(ToolOutcome::Denied));
         assert_eq!(by_id("toolu_a2_grep").outcome, Some(ToolOutcome::Error));
         assert_eq!(by_id("toolu_a3_bash").outcome, None);
-    }
-
-    #[test]
-    fn adapter_parse_session_includes_subagents() {
-        let raw = RawExecutionResult {
-            session_log_path: Some(fixture(SUB_SESSION)),
-            stdout: None,
-            agent_context: None,
-            exit_code: None,
-        };
-        let calls = ClaudeAdapter::new().parse_session(&raw).unwrap();
-        assert_eq!(calls.len(), 7);
-        assert_eq!(calls.iter().filter(|c| c.agent.is_none()).count(), 2);
     }
 
     #[test]

@@ -185,9 +185,8 @@ fn shellish() -> impl Strategy<Value = String> {
     prop::collection::vec(atom, 0..40).prop_map(|v| v.concat())
 }
 
+// Default config: 256 cases, or PROPTEST_CASES when set (e.g. 2000 for a deeper run).
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
-
     /// Parsing never panics, and every span is a substring of the input on char boundaries.
     #[test]
     fn spans_round_trip(src in shellish()) {

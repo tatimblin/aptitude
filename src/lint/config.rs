@@ -2,7 +2,6 @@
 //! taken from the one [`crate::config::Config`].
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,13 +34,6 @@ impl From<&Config> for LintConfig {
     }
 }
 
-impl LintConfig {
-    /// The lint keys of the config file at `path` (see [`Config::load`]).
-    pub fn load(path: &Path) -> anyhow::Result<LintConfig> {
-        Ok(LintConfig::from(&Config::load(path)?.0))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,7 +57,7 @@ trigger: { max_runs: 10 }
         let path = dir.path().join(".aptitude.yaml");
         std::fs::write(&path, yaml).unwrap();
 
-        let c = LintConfig::load(&path).unwrap();
+        let c = LintConfig::from(&Config::load(&path).unwrap());
         assert_eq!(c.extends, vec!["aptitude:facts", "./team-style.yaml"]);
         assert_eq!(c.rules.len(), 2);
         assert_eq!(c.steering.chars_per_token, 3.5);

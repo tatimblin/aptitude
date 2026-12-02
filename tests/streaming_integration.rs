@@ -5,7 +5,6 @@
 
 use aptitude::streaming::{execute_streaming, StreamEvent};
 use aptitude::agents::ExecutionConfig;
-use aptitude::prompt;
 
 #[test]
 #[ignore]
@@ -34,17 +33,5 @@ fn test_streaming_events_arrive() {
     let result = handle.wait().expect("Failed to wait for streaming result");
 
     assert!(got_session, "Should have detected a session file");
-    assert!(result.stdout.is_some(), "Should have captured stdout");
-}
-
-#[test]
-#[ignore]
-fn test_streaming_via_prompt_builder() {
-    let handle = prompt("What is 2+2? Reply with just the number.")
-        .run_streaming()
-        .expect("Failed to start streaming execution");
-
-    let (_tool_calls, result) = handle.collect_all().expect("Failed to collect streaming results");
-
     assert!(result.stdout.is_some(), "Should have captured stdout");
 }

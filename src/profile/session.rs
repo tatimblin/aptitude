@@ -21,7 +21,7 @@ pub use crate::trace::{text_hash, LoadHow};
 /// `~/.claude/projects`, where Claude Code keeps session logs.
 pub fn default_projects_dir() -> anyhow::Result<PathBuf> {
     use anyhow::Context;
-    let home = dirs::home_dir().context("could not determine the home directory")?;
+    let home = std::env::home_dir().context("could not determine the home directory")?;
     Ok(home.join(".claude").join("projects"))
 }
 
@@ -269,16 +269,6 @@ impl Session {
         s.calls.sort_by(|a, b| a.ts.cmp(&b.ts));
         s
     }
-}
-
-/// Parse a main session log text plus subagent log texts.
-pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String], cpt: f64) -> Session {
-    let subs: Vec<crate::trace::SubagentLog> = subagents
-        .iter()
-        .enumerate()
-        .map(|(i, t)| crate::trace::SubagentLog { id: i.to_string(), text: t.clone(), ..Default::default() })
-        .collect();
-    Session::from_trace(&crate::trace::decode_claude(main, Some(&subs)), path, origin, cpt)
 }
 
 /// Read and parse a session log file and its `subagents/agent-*.jsonl`.

@@ -9,7 +9,7 @@
 //! Items are matched per source path: by item id first, then by section path (headings with
 //! their step numbers stripped) plus similar text, then by similar text alone.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -141,20 +141,6 @@ pub struct ItemDiff<'a> {
     pub removed: Vec<&'a Item>,
     /// Current items with no base counterpart.
     pub added: Vec<&'a Item>,
-}
-
-impl<'a> ItemDiff<'a> {
-    /// Matched pairs whose text changed.
-    pub fn changed(&self) -> impl Iterator<Item = &(&'a Item, &'a Item)> {
-        self.matched.iter().filter(|(b, h)| b.text != h.text)
-    }
-
-    /// Ids of current items that are new or whose text changed.
-    pub fn touched_ids(&self) -> HashSet<&'a str> {
-        let mut out: HashSet<&str> = self.added.iter().map(|i| i.id.as_str()).collect();
-        out.extend(self.changed().map(|(_, h)| h.id.as_str()));
-        out
-    }
 }
 
 /// Minimum word similarity for two items in the same (normalized) section to be the same item.
@@ -417,7 +403,7 @@ mod tests {
         assert_eq!(texts(&d.added), ["brand new words appear."]);
         // Renumbered headings and the edited paragraph under one are matched.
         assert_eq!(d.matched.len(), 5, "{:?}", d.matched.iter().map(|(a, b)| (&a.text, &b.text)).collect::<Vec<_>>());
-        assert_eq!(d.changed().count(), 3);
+        assert_eq!(d.matched.iter().filter(|(b, h)| b.text != h.text).count(), 3);
     }
 
     #[test]

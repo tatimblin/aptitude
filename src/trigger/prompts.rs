@@ -65,20 +65,6 @@ impl PromptsLocation {
     }
 }
 
-/// Load a skill's prompts file from `loc`. A missing or empty file is an error.
-pub fn load_prompts(skill: &TriggerSkill, loc: &PromptsLocation) -> anyhow::Result<TriggerPrompts> {
-    let path = loc.path(skill);
-    if !path.is_file() {
-        bail!(
-            "no prompts for skill `{}`: {} does not exist. Write it as `should: [..]` / \
-             `should_not: [..]`.",
-            skill.name,
-            path.display()
-        );
-    }
-    load_file(&path)
-}
-
 /// Load the prompts file at `path`. An empty file is an error.
 pub fn load_file(path: &Path) -> anyhow::Result<TriggerPrompts> {
     let text = std::fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
@@ -112,7 +98,7 @@ mod tests {
         let skill = super::super::skills::load_skill(&root.join(".claude/skills/demo-greeter"), &root).unwrap();
         let loc = PromptsLocation::new(&root, crate::config::DEFAULT_PROMPTS_TEMPLATE);
         assert_eq!(loc.existing(&skill), Some(root.join("tests/greeter/triggers.yaml")));
-        let p = load_prompts(&skill, &loc).unwrap();
+        let p = load_file(&loc.path(&skill)).unwrap();
         assert_eq!(p.should.len(), 2);
         assert_eq!(p.should_not, vec!["Translate \"hello\" into French"]);
 
@@ -121,15 +107,6 @@ mod tests {
         let loc = PromptsLocation::new(tmp.path(), "t/{skill}/p.yaml");
         assert_eq!(loc.path(&skill), tmp.path().join("t/greeter/p.yaml"));
         assert_eq!(loc.existing(&skill), None);
-    }
-
-    #[test]
-    fn missing_prompts_file_names_the_path() {
-        let root = fixture_root();
-        let skill = super::super::skills::load_skill(&root.join("skills/dir-named"), &root).unwrap();
-        let loc = PromptsLocation::new(&root, crate::config::DEFAULT_PROMPTS_TEMPLATE);
-        let err = load_prompts(&skill, &loc).unwrap_err().to_string();
-        assert!(err.contains("tests/dir-named/triggers.yaml"), "{err}");
     }
 
     #[test]

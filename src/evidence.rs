@@ -488,7 +488,7 @@ fn scripts_in(cmd: &str, skills: &[(&InstalledSkill, Vec<String>)]) -> Vec<(Stri
 }
 
 fn home_dir() -> Option<String> {
-    dirs::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string())
+    std::env::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string())
 }
 
 /// `path` with the home directory written as `~`.
@@ -637,15 +637,6 @@ fn short(s: &str, n: usize) -> String {
 }
 
 impl Evidence {
-    /// True when there is nothing to report.
-    pub fn is_quiet(&self) -> bool {
-        !self.skill_not_invoked
-            && self.script_errors.is_empty()
-            && self.denials.is_empty()
-            && self.outside_reads.is_empty()
-            && self.unused_allow_rules.is_empty()
-    }
-
     /// One line per fact, for text output. `passed` is the run's result.
     pub fn notes(&self, passed: bool) -> Vec<String> {
         let mut out = Vec::new();
@@ -720,14 +711,6 @@ impl Evidence {
         }
         out
     }
-}
-
-/// Unix seconds now.
-pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// `path` relative to `root` when inside it.

@@ -63,11 +63,13 @@ impl Fenced {
 pub struct LineIndex {
     /// The lines as written.
     pub lines: Vec<String>,
-    /// Per line: the line joined with its `\` continuation lines.
+    /// Per line: the line joined with its `\` continuation lines (in a fence inside a
+    /// blockquote, without the `>` markers).
     pub logical: Vec<String>,
     /// Per line: its kind.
     pub kinds: Vec<LineKind>,
-    /// The fenced blocks, in order.
+    /// The fenced blocks, in order. Fences inside blockquotes are classified in `kinds` and
+    /// `logical` but not listed: their `lines` keep the `>` markers.
     pub fences: Vec<Fenced>,
 }
 
@@ -75,11 +77,6 @@ impl LineIndex {
     /// The index of markdown `text`.
     pub fn markdown(text: &str) -> LineIndex {
         parse(text).index
-    }
-
-    /// The index as prescription reads it ([`crate::attribute`]).
-    pub fn view(&self) -> &LineIndex {
-        self
     }
 
     /// Line `i` (0-based) is a shell command line.
@@ -139,8 +136,9 @@ pub fn heredoc_delim(line: &str) -> Option<String> {
     re.captures(line).map(|c| c[1].to_string())
 }
 
-/// The [`LineIndex`] of `lines`, given its fences and `(line index, level)` headings.
-fn index(lines: &[&str], fences: Vec<Fenced>, headings: &[(usize, u8)]) -> LineIndex {
+/// The [`LineIndex`] of `lines`, given its fences and `(line index, level)` headings; lines
+/// before `start` are frontmatter.
+fn index(lines: &[&str], start: usize, fences: Vec<Fenced>, headings: &[(usize, u8)]) -> LineIndex {
     let mut kinds = vec![LineKind::Prose; lines.len()];
     for &(i, level) in headings {
         kinds[i] = LineKind::Heading(level);
@@ -150,28 +148,116 @@ fn index(lines: &[&str], fences: Vec<Fenced>, headings: &[(usize, u8)]) -> LineI
         for k in &mut kinds[f.open as usize - 1..close] {
             *k = LineKind::Code;
         }
-        if !SHELL_LANGS.contains(&f.lang.as_str()) {
-            continue;
-        }
-        let mut delim: Option<String> = None;
-        for l in f.body() {
-            let text = lines[l as usize - 1];
-            if let Some(d) = &delim {
-                if text.trim() == d {
-                    delim = None;
-                }
-                continue;
-            }
-            // A comment line documents; it runs nothing.
-            if !text.trim_start().starts_with('#') {
-                kinds[l as usize - 1] = LineKind::Shell;
-            }
-            delim = heredoc_delim(text);
+        if SHELL_LANGS.contains(&f.lang.as_str()) {
+            mark_shell(&mut kinds, f.body().map(|l| (l as usize - 1, lines[l as usize - 1])));
         }
     }
+    // Fences inside blockquotes: classified on their text without the `>` markers.
+    let mut texts: Vec<&str> = lines.to_vec();
+    for (lang, span) in quoted_fences(lines, start, &kinds) {
+        for i in span.lines() {
+            kinds[i] = LineKind::Code;
+            texts[i] = unquote(lines[i], span.depth).unwrap_or(lines[i]);
+        }
+        if SHELL_LANGS.contains(&lang.as_str()) {
+            mark_shell(&mut kinds, span.body().map(|i| (i, texts[i])));
+        }
+    }
+    let logical = logical_lines(&texts.iter().map(|l| l.to_string()).collect::<Vec<_>>());
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    let logical = logical_lines(&lines);
     LineIndex { lines, logical, kinds, fences }
+}
+
+/// Mark the command lines of a shell fence's body (`(0-based line, text)`) as
+/// [`LineKind::Shell`]: not comments, not heredoc bodies.
+fn mark_shell<'a>(kinds: &mut [LineKind], body: impl Iterator<Item = (usize, &'a str)>) {
+    let mut delim: Option<String> = None;
+    for (i, text) in body {
+        if let Some(d) = &delim {
+            if text.trim() == d {
+                delim = None;
+            }
+            continue;
+        }
+        // A comment line documents; it runs nothing.
+        if !text.trim_start().starts_with('#') {
+            kinds[i] = LineKind::Shell;
+        }
+        delim = heredoc_delim(text);
+    }
+}
+
+/// A fence inside a blockquote: 0-based lines `open..=end` (delimiters included; `closed`
+/// when `end` is a closing delimiter), quoted `depth` levels deep.
+struct QuotedSpan {
+    open: usize,
+    end: usize,
+    closed: bool,
+    depth: usize,
+}
+
+impl QuotedSpan {
+    fn lines(&self) -> std::ops::RangeInclusive<usize> {
+        self.open..=self.end
+    }
+
+    fn body(&self) -> std::ops::RangeInclusive<usize> {
+        self.open + 1..=if self.closed { self.end - 1 } else { self.end }
+    }
+}
+
+/// `l` without `depth` blockquote markers (each: up to three spaces, `>`, one optional
+/// space); `None` when it has fewer.
+fn unquote(l: &str, depth: usize) -> Option<&str> {
+    let mut t = l;
+    for _ in 0..depth {
+        if indent(t) > 3 {
+            return None;
+        }
+        let r = t.trim_start_matches(' ').strip_prefix('>')?;
+        t = r.strip_prefix(' ').unwrap_or(r);
+    }
+    Some(t)
+}
+
+/// The blockquote depth of `l` and its text inside the quotes.
+fn quote_depth(l: &str) -> (usize, &str) {
+    let mut depth = 0;
+    let mut t = l;
+    while let Some(r) = unquote(t, 1) {
+        depth += 1;
+        t = r;
+    }
+    (depth, t)
+}
+
+/// The fences that open inside a blockquote (`> ```bash`) among prose lines from `start`.
+/// The fence ends at its closing delimiter or where the quote does.
+fn quoted_fences(lines: &[&str], start: usize, kinds: &[LineKind]) -> Vec<(String, QuotedSpan)> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        let (depth, rest) = quote_depth(lines[i]);
+        let open = (depth > 0 && kinds[i] == LineKind::Prose && indent(rest) <= 3)
+            .then(|| fence_open(rest))
+            .flatten();
+        let Some((c, run, lang)) = open else {
+            i += 1;
+            continue;
+        };
+        let mut span = QuotedSpan { open: i, end: i, closed: false, depth };
+        for (j, l) in lines.iter().enumerate().skip(i + 1) {
+            let Some(r) = unquote(l, depth) else { break };
+            span.end = j;
+            if fence_close(r, c, run) {
+                span.closed = true;
+                break;
+            }
+        }
+        i = span.end + 1;
+        out.push((lang, span));
+    }
+    out
 }
 
 /// One source line of a block.
@@ -462,7 +548,7 @@ impl<'a> Parser<'a> {
             self.push_plain(ItemKind::Paragraph, i, j);
             i = j + 1;
         }
-        let index = index(&self.lines, self.fences, &self.headings);
+        let index = index(&self.lines, start, self.fences, &self.headings);
         (self.blocks, index)
     }
 
@@ -834,6 +920,21 @@ mod tests {
         assert_eq!(ix.heading_path(7), [(1, 1), (2, 3)]);
         assert_eq!(ix.heading_path(9), [(1, 1), (2, 3), (3, 9)], "a heading encloses itself");
         assert_eq!(ix.heading_path(13), [(1, 1), (2, 11)]);
+    }
+
+    #[test]
+    fn fences_inside_blockquotes() {
+        let md = "> Run:\n>\n> ```bash\n> # note\n> make x \\\n>   --fast\n> ```\n\n> > ```python\n> > print(1)\n\nafter\n";
+        let ix = LineIndex::markdown(md);
+        assert_eq!(ix.kinds, [Prose, Prose, Code, Code, Shell, Shell, Code, Prose, Code, Code, Prose, Prose]);
+        assert_eq!(ix.logical[4], "make x  --fast", "the `> ` markers are stripped");
+        assert_eq!(ix.lines[4], "> make x \\", "lines stay as written");
+        // The quote ending closes an unclosed fence; the blocks are unchanged.
+        assert!(ix.fences.is_empty());
+        assert_eq!(kinds(&parse(md)), [(ItemKind::Paragraph, 1, 7), (ItemKind::Paragraph, 9, 10), (ItemKind::Paragraph, 12, 12)]);
+        // A `>` line inside a top-level fence is code, not a quote.
+        let ix = LineIndex::markdown("```bash\n> ```bash\nmake\n```\n");
+        assert_eq!(ix.kinds, [Code, Shell, Shell, Code]);
     }
 
     /// Where the old classifiers disagreed (the former `shell::fenced_lines`, `prescribe::line_kinds`,

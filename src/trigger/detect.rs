@@ -55,12 +55,7 @@ impl RunEvidence {
     }
 }
 
-/// Analyze a run: `calls` are the parsed tool calls, `log` the raw session JSONL.
-pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
-    analyze_trace(calls, &crate::trace::decode_claude(log, Some(&[])), name)
-}
-
-/// [`analyze`] with the session already decoded.
+/// Analyze a run: `calls` are the parsed tool calls, `trace` the decoded session.
 pub fn analyze_trace(calls: &[ToolCall], trace: &crate::trace::Trace, name: &str) -> RunEvidence {
     let skill_md_suffix = format!(".claude/skills/{name}/SKILL.md");
     let mut ev = RunEvidence::default();
@@ -126,6 +121,10 @@ pub fn builtins_in(listed: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
+        analyze_trace(calls, &crate::trace::decode_claude(log, Some(&[])), name)
+    }
 
     fn fixture(rel: &str) -> String {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(rel);

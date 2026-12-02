@@ -121,18 +121,6 @@ pub fn lint_without_scripts(
     run(model, None, cfg, cfg_path, None, &[], builtins, true)
 }
 
-/// [`lint`] with an explicit set of built-in rules (for tests and embedding).
-pub fn lint_with_rules(
-    model: &SteeringModel,
-    cfg: &LintConfig,
-    cfg_path: Option<&Path>,
-    coverage: Option<&Coverage>,
-    only_rules: &[String],
-    builtins: Vec<Arc<dyn Rule>>,
-) -> anyhow::Result<LintResult> {
-    run(model, None, cfg, cfg_path, coverage, only_rules, builtins, false)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run(
     model: &SteeringModel,
@@ -703,7 +691,7 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(dir.path().join(RULES_DIR).join("bad.yaml"), "rule: bad\nmatch: \"(\"\n").unwrap();
         let c = cfg("extends: []\nrules:\n  inline-x: { match: '^x$', severity: error }\n  no-bans: info\n");
-        let res = lint_with_rules(&model(dir.path()), &c, Some(&cfg_path), None, &[], builtins()).unwrap();
+        let res = run(&model(dir.path()), None, &c, Some(&cfg_path), None, &[], builtins(), false).unwrap();
         assert_eq!(
             res.rules_run,
             [t("inline-x", ".aptitude.yaml", Severity::Error), t("no-bans", ".aptitude.yaml", Severity::Info)]
@@ -721,7 +709,7 @@ pub(crate) mod tests {
     fn lint_runs_sorts_catches_panics_and_filters() {
         let dir = tempfile::tempdir().unwrap();
         let c = cfg("rules: { crashy: error, budget: { severity: error, max: 1 } }");
-        let res = lint_with_rules(&model(dir.path()), &c, None, None, &[], builtins()).unwrap();
+        let res = run(&model(dir.path()), None, &c, None, None, &[], builtins(), false).unwrap();
         let got: Vec<_> = res.diagnostics.iter().map(|d| (d.path.to_str().unwrap(), d.line, d.rule.as_str())).collect();
         assert_eq!(
             got,
@@ -739,11 +727,11 @@ pub(crate) mod tests {
         assert_eq!(res.counts(), (3, 2, 0));
 
         // --rule: only that rule; a disabled built-in gets enabled.
-        let res = lint_with_rules(&model(dir.path()), &c, None, None, &["loner".into()], builtins()).unwrap();
+        let res = run(&model(dir.path()), None, &c, None, None, &["loner".into()], builtins(), false).unwrap();
         assert_eq!(res.rules_run, [t("loner", "--rule", Severity::Warning)]);
         assert_eq!(res.diagnostics.len(), 2);
 
-        let mut res = lint_with_rules(&model(dir.path()), &LintConfig::default(), None, None, &[], builtins()).unwrap();
+        let mut res = run(&model(dir.path()), None, &LintConfig::default(), None, None, &[], builtins(), false).unwrap();
         res.retain_paths(&["a".into()]);
         assert!(res.diagnostics.iter().all(|d| d.path.starts_with("a")));
         assert_eq!(res.diagnostics.len(), 2);
@@ -755,7 +743,7 @@ pub(crate) mod tests {
         let c = cfg(
             "extends: []\nrules:\n  my-script:\n    command: \"echo '{\\\"path\\\":\\\"CLAUDE.md\\\",\\\"line\\\":2,\\\"message\\\":\\\"hi\\\"}'\"\n",
         );
-        let res = lint_with_rules(&model(dir.path()), &c, None, None, &[], builtins()).unwrap();
+        let res = run(&model(dir.path()), None, &c, None, None, &[], builtins(), false).unwrap();
         assert_eq!(res.diagnostics.len(), 1, "{:?}", res.diagnostics);
         assert_eq!(res.diagnostics[0].message, "hi");
         assert!(res.diagnostics[0].origin.starts_with("script:echo"));

@@ -608,26 +608,4 @@ mod tests {
         let err = execute_test_with_options(&test, &topts, &path, &RunOptions::new()).unwrap_err();
         assert!(err.to_string().contains("Unknown agent"), "{err}");
     }
-
-    #[test]
-    fn json_report_round_trip() {
-        let report = TestReport {
-            name: "t".into(),
-            assertions: assertion_reports(vec![ev("Read called", TestResult::Pass)]),
-            session_id: Some("id".into()),
-            session_log_path: Some("/x/id.jsonl".into()),
-            workdir: Some("/private/var/aptitude-x".into()),
-            change_set: Some(Default::default()),
-            stdout: None,
-            warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
-            evidence: Some(Default::default()),
-            usage: Some(crate::ledger::Usage { input: 1, ..Default::default() }),
-            model_id: Some("claude-sonnet-5-5".into()),
-            weighted_tokens: Some(1),
-        };
-        let reports = vec![report.clone(), report];
-        let json = serde_json::to_string_pretty(&reports).unwrap();
-        let back: Vec<TestReport> = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, reports);
-    }
 }

@@ -256,7 +256,7 @@ impl<'a> PathMap<'a> {
             root_forms: workdir_forms(root),
             root,
             skills,
-            home: dirs::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string()),
+            home: std::env::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string()),
         }
     }
 

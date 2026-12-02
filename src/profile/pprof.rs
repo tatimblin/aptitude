@@ -243,21 +243,6 @@ impl Builder {
         field_varint(&mut out, 14, default_type as u64);
         out
     }
-
-    /// Number of samples so far.
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    /// No samples yet.
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
-
-    /// Sum of sample type `idx` over all samples.
-    pub fn total(&self, idx: usize) -> i64 {
-        self.samples.iter().map(|s| s.1[idx]).sum()
-    }
 }
 
 fn varint(out: &mut Vec<u8>, mut v: u64) {
@@ -1554,13 +1539,17 @@ mod tests {
         let line = "hot lines: 62 of 112 tool calls traced to a steering line (15 ties, 35 no match)";
         assert!(comment(&p, Some(&h)).contains(line));
         // Not in the text report: the findings carry what it measures.
-        assert!(!super::super::render::text(&p).contains("hot lines"));
+        assert!(!super::super::render::text(&p, None).contains("hot lines"));
     }
 
-    /// `go tool pprof` reads the labels and sample types (needs Go).
+    /// `go tool pprof` reads the labels and sample types. Skipped (with a note) without Go.
     #[test]
-    #[ignore]
     fn go_tool_pprof_reads_it() {
+        let go_ok = std::process::Command::new("go").arg("version").output().is_ok_and(|o| o.status.success());
+        if !go_ok {
+            eprintln!("go_tool_pprof_reads_it: skipped, `go version` does not run");
+            return;
+        }
         let f = fx();
         let mut attrib = Attribution::default();
         attrib.lines.insert(("CLAUDE.md".into(), 3, "main".into()), LineHits { reads: 5, ..Default::default() });

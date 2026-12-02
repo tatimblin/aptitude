@@ -12,6 +12,14 @@
   - a quoted path with spaces is one word.
 - `cache_ttl` for a test run comes from the run's config, which `--config` can override. A nested `.aptitude.yaml` next to a test no longer sets it.
 
+### Fixed
+- A code fence inside a blockquote (`> ```bash`) is now read as code. Its lines are classified by the fence's language, without the `>` markers, so run evidence and `profile` can trace a command to them. `lint` doesn't check these fences yet.
+- Session links in the terminal are used only where the terminal supports them (the same checks as the `supports-hyperlinks` crate; `FORCE_HYPERLINK` overrides). Elsewhere, such as Apple Terminal, the full session path is printed, so it can be copied.
+- `aptitude agents` lists agents in a fixed order: claude, then kiro.
+
+### Removed
+- Dependencies: `dirs`, replaced by `std::env::home_dir`. `serde_yaml`, which is archived, is replaced by its maintained fork `yaml_serde`. `thiserror` is now loaded only with the `yaml` feature. The minimum Rust version is 1.89.
+
 ## 0.6.0
 
 aptitude now covers agent steering (CLAUDE.md, rules, skills, settings) with three verbs:

@@ -583,7 +583,7 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
         runs: args.runs.unwrap_or(project.prune.runs),
         cli: args.settings(),
         config: config.clone(),
-        stats: crate::stats::StatsConfig::load(project.file())?,
+        stats: project.stats()?,
         persist: config.ledger,
         selection,
     };

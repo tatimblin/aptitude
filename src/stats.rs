@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{Arm, AssertionResult, RunFacts, RunRecord};
@@ -44,28 +43,16 @@ impl Default for StatsConfig {
 }
 
 impl StatsConfig {
-    /// Read `stats:` from the config file at `path` (other keys are ignored).
+    /// Read `stats:` from the config file at `path` ([`Config::load`], then
+    /// [`Config::stats`]); the defaults without a file.
+    ///
+    /// [`Config::load`]: crate::config::Config::load
+    /// [`Config::stats`]: crate::config::Config::stats
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct File {
-            stats: StatsConfig,
+        match path {
+            None => Ok(Self::default()),
+            Some(p) => crate::config::Config::load(p)?.0.stats(),
         }
-        let Some(path) = path else { return Ok(Self::default()) };
-        let text = std::fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-        if text.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        let s = serde_yaml::from_str::<File>(&text)
-            .with_context(|| format!("Failed to parse {}", path.display()))?
-            .stats;
-        if !(0.0..=1.0).contains(&s.min_gap) {
-            anyhow::bail!("{}: stats.min_gap must be between 0 and 1", path.display());
-        }
-        if !(0.0..=1.0).contains(&s.max_p) {
-            anyhow::bail!("{}: stats.max_p must be between 0 and 1", path.display());
-        }
-        Ok(s)
     }
 }
 

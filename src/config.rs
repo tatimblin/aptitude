@@ -91,6 +91,12 @@ pub struct Config {
     #[serde(default)]
     pub trigger: TriggerConfig,
 
+    /// `stats:` thresholds of the stats vocabulary (`run --stats`, `run --without`). Read
+    /// with [`Config::stats`], which checks them.
+    #[cfg(feature = "yaml")]
+    #[serde(default)]
+    pub stats: crate::stats::StatsConfig,
+
     // --- Lint side (see `crate::lint::LintConfig`) ---
     /// Presets and rule files to enable, in order: `aptitude:facts` or a path (relative to
     /// the config file). Default `["aptitude:facts"]`.
@@ -398,6 +404,20 @@ impl Config {
             anyhow::bail!("{e}");
         }
         anyhow::bail!("run.cache_ttl must be 5m, 1h or default (got {name})")
+    }
+
+    /// `stats:`, checked: `min_gap` and `max_p` must be between 0 and 1.
+    #[cfg(feature = "yaml")]
+    pub fn stats(&self) -> Result<crate::stats::StatsConfig> {
+        let s = self.stats;
+        let file = self.file.as_deref().unwrap_or(Path::new(".aptitude.yaml")).display();
+        if !(0.0..=1.0).contains(&s.min_gap) {
+            anyhow::bail!("{file}: stats.min_gap must be between 0 and 1");
+        }
+        if !(0.0..=1.0).contains(&s.max_p) {
+            anyhow::bail!("{file}: stats.max_p must be between 0 and 1");
+        }
+        Ok(s)
     }
 
     /// The steering config for the project at `root`: `steering:`, with the fixture
@@ -747,6 +767,7 @@ stats: { min_gap: 0.4 }
         );
         let t = c.trigger.thresholds().unwrap();
         assert_eq!((t.min_should, t.max_should_not), (0.7, 0.3));
+        assert_eq!(c.stats().unwrap(), crate::stats::StatsConfig { min_gap: 0.4, ..Default::default() });
     }
 
     #[test]

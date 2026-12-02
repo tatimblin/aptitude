@@ -145,7 +145,7 @@ assertions are written against canonical names regardless of which agent produce
 - **lint/** — `diagnostic.rs` (Diagnostic, Rule trait), `engine.rs` (preset/extends/rules
   resolution with origins), YAML and script rules (user rules; opinions belong there, see
   `docs/rules.md`), inline ignores, text/JSON output, `diff.rs` (`--base` tree + git helpers);
-  `rules/` holds the 11 built-ins, all facts or thresholds (`aptitude:facts`).
+  `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence.
 - **experiment/** — `coverage` (tests' `context:` → sources, fixture excludes), `edit`
   (removing one item → the workspace transform for the variant).
 - **run/** — `run`'s steering modes, each tested with stub runners: `variant.rs`

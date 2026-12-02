@@ -266,8 +266,8 @@ pub struct Evidence {
 pub struct EvidenceInput<'a> {
     /// Parsed tool calls (canonical names, with outcomes).
     pub calls: &'a [ToolCall],
-    /// The session log (subagent logs are read from `<log stem>/subagents/`).
-    pub session_log: Option<&'a Path>,
+    /// The run's decoded session log (subagent logs included); `None` without one.
+    pub trace: Option<&'a crate::trace::Trace>,
     /// The workspace the agent ran in.
     pub workdir: Option<&'a Path>,
     pub skills: &'a [InstalledSkill],
@@ -603,11 +603,14 @@ fn outside(path: &str, forms: &[String], workdir: &Path) -> Option<String> {
 
 /// Compute the evidence of one run.
 pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
-    let trace = input.session_log.and_then(|log| crate::trace::read_claude(log, std::time::Duration::ZERO).ok());
+    let trace = input.trace;
     let home = home_dir();
     let skill_scripts: Vec<(&InstalledSkill, Vec<String>)> = input.skills.iter().map(|s| (s, s.scripts())).collect();
-    let session = match (input.session_log, input.skills.is_empty()) {
-        (Some(log), false) => crate::profile::session::parse_file(log, crate::profile::session::Origin::Run, 4.0).ok(),
+    let session = match (trace, input.skills.is_empty()) {
+        (Some(t), false) => {
+            let path = t.meta.path.clone().unwrap_or_default();
+            Some(crate::profile::session::Session::from_trace(t, &path, crate::profile::session::Origin::Run, 4.0))
+        }
         _ => None,
     };
     let mut docs = SkillDocs::new(input.skills, session.as_ref());
@@ -615,7 +618,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
 
     let mut ev = Evidence {
         skills_installed: input.skills.iter().map(|s| s.name.clone()).collect(),
-        tokens: trace.as_ref().map(crate::trace::Trace::total_tokens),
+        tokens: trace.map(crate::trace::Trace::total_tokens),
         ..Default::default()
     };
     for call in input.calls {
@@ -647,7 +650,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                 let (reason, reason_code) = call
                     .id
                     .as_ref()
-                    .and_then(|id| trace.as_ref()?.outcome(id))
+                    .and_then(|id| trace?.outcome(id))
                     .map(|o| (o.text.clone(), o.reason_code.clone()))
                     .unwrap_or_default();
                 let target = target_of(call);
@@ -867,9 +870,10 @@ mod tests {
             call("Bash", json!({"command": "python3 scripts/plan.pyc"}), Some(ToolOutcome::Error), "t3"),
         ];
         let skills = [s];
+        let trace = crate::trace::read_claude(&log, std::time::Duration::ZERO).unwrap();
         let ev = analyze(EvidenceInput {
             calls: &calls,
-            session_log: Some(&log),
+            trace: Some(&trace),
             workdir: Some(&ws),
             skills: &skills,
             allowed_tools: &[],

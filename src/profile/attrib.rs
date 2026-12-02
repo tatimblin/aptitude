@@ -1978,10 +1978,11 @@ mod tests {
         let log = d.path().join("run.jsonl");
         std::fs::write(&log, l.lines.join("\n")).unwrap();
         let calls = crate::parser::parse_jsonl_file(&log).unwrap();
+        let trace = crate::trace::read_claude(&log, std::time::Duration::ZERO).unwrap();
         let skills = [crate::evidence::InstalledSkill { name: "foo".into(), source: root.join("skills/foo") }];
         let ev = crate::evidence::analyze(crate::evidence::EvidenceInput {
             calls: &calls,
-            session_log: Some(&log),
+            trace: Some(&trace),
             skills: &skills,
             ..Default::default()
         });

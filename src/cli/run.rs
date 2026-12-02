@@ -859,7 +859,9 @@ pub fn analyze_session(
     println!("Agent: {}", agent_type.as_str());
     println!();
 
-    let tool_calls = harness.parse_session_file(Some(agent_type), session_path)?;
+    // The session log, decoded once.
+    let trace = harness.parse_session_trace(Some(agent_type), session_path)?;
+    let tool_calls = trace.tool_calls()?;
     println!("Found {} tool calls", tool_calls.len());
     println!();
     for call in &tool_calls {
@@ -873,7 +875,7 @@ pub fn analyze_session(
 
     // Stdout and the change set are not available in analyze mode; the workdir comes
     // from the session's `cwd`.
-    let workdir = session_cwd(session_path);
+    let workdir = trace.cwd().map(PathBuf::from);
     let grading_agent = harness.get_agent(agent_type);
     let results =
         run_yaml_test_for_agent(&test, &tool_calls, &None, grading_agent, workdir.as_deref(), None, grading_agent.map(|a| a.as_ref()));
@@ -884,17 +886,11 @@ pub fn analyze_session(
     let allowed = test_opts.run_settings().allowed_tools.unwrap_or_default();
     let ev = crate::evidence::analyze(crate::evidence::EvidenceInput {
         calls: &tool_calls,
-        session_log: Some(session_path),
+        trace: (agent_type == AgentType::Claude).then_some(&trace),
         workdir: workdir.as_deref(),
         skills: &skills,
         allowed_tools: &allowed,
     });
     print_evidence(&ev, reports.iter().all(|r| r.passed));
     Ok(i32::from(!print_results(&reports)))
-}
-
-/// The `cwd` of the first JSONL line in a session log that has one.
-fn session_cwd(session_path: &Path) -> Option<PathBuf> {
-    let trace = crate::trace::read_claude(session_path, std::time::Duration::ZERO).ok()?;
-    trace.cwd().map(PathBuf::from)
 }

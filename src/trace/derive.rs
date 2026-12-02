@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::{decode_claude::SKILL_BASE, Event, Trace};
+use super::{Event, Trace};
 use crate::ledger::Usage;
 
 impl Trace {
@@ -90,18 +90,16 @@ impl Trace {
         self.events.iter().any(|e| matches!(e, Event::MaxTurns { file: 0 }))
     }
 
-    /// Hash of the skill text the main session loaded (the injected `Base directory for this
-    /// skill:` messages, minus that first line, which names the temp workspace, and minus
-    /// the invocation's `ARGUMENTS:`, which are the agent's); `None` when no skill was
-    /// loaded.
+    /// Hash of the skill text the main session loaded (the `Base directory for this skill:`
+    /// texts of the main log, [`Trace::skill_base_texts`], minus that first line, which
+    /// names the temp workspace, and minus the invocation's `ARGUMENTS:`, which are the
+    /// agent's); `None` when no skill was loaded. It versions ledger records before v3
+    /// (`run --stats`), so what it covers must not change: every such text counts, the
+    /// injected SKILL.md bodies and any later request that repeats one alike.
     pub fn seen_context(&self) -> Option<String> {
         let loaded: Vec<&str> = self
-            .events
+            .skill_base_texts
             .iter()
-            .filter_map(|e| match e {
-                Event::Injected { text, main: true, .. } if text.starts_with(SKILL_BASE) => Some(text.as_str()),
-                _ => None,
-            })
             .map(|t| {
                 let body = t.split_once('\n').map_or("", |(_, rest)| rest);
                 let body = body.rfind("\nARGUMENTS: ").map_or(body, |i| &body[..i]);

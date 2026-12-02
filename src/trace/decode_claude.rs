@@ -247,6 +247,15 @@ impl Decoder {
         }
         let ts = str_of("timestamp").unwrap_or_default();
         let sidechain = main && o.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        if main {
+            let texts: Vec<&str> = match o.pointer("/message/content") {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(a)) => a.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect(),
+                _ => Vec::new(),
+            };
+            let skill = texts.into_iter().filter(|t| t.starts_with(SKILL_BASE)).map(String::from);
+            self.trace.skill_base_texts.extend(skill);
+        }
         match o.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 if main && self.trace.meta.model_id.is_none() {

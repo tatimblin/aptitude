@@ -1382,4 +1382,33 @@ mod tests {
         std::fs::write(&p, "stats: { max_p: 2 }\n").unwrap();
         assert!(StatsConfig::load(Some(&p)).is_err());
     }
+
+    /// The `~` context of a v2 record (no `inputs`) hashes every main-log text that starts
+    /// with `Base directory for this skill:`: the injected SKILL.md body and a later line
+    /// repeating it (here an `api-request-blob`). `~84e76aeb` is what aptitude 0.6 printed
+    /// for this log; a different value renames the versions of existing ledgers.
+    #[test]
+    fn v2_context_hash_matches_0_6() {
+        use serde_json::json;
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("logs/s.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let body = "Base directory for this skill: /tmp/w/.claude/skills/s\n\n# S\nDo the thing.";
+        let lines = [
+            json!({"type":"user","uuid":"u1","cwd":"/tmp/w","message":{"role":"user","content":"go"}}),
+            json!({"type":"assistant","uuid":"u2","cwd":"/tmp/w","message":{"id":"m1","model":"claude-sonnet-5-5","role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"s"}}]}}),
+            json!({"type":"user","uuid":"u3","cwd":"/tmp/w","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Launching skill: s"}]}}),
+            json!({"type":"user","uuid":"u4","isMeta":true,"sourceToolUseID":"t1","cwd":"/tmp/w",
+                "message":{"role":"user","content":[{"type":"text","text":format!("{body}\n\nARGUMENTS: x")}]}}),
+            json!({"type":"api-request-blob","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"r"},{"type":"text","text":format!("{body}\n")}]}}),
+        ];
+        std::fs::write(&log, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+        let line = json!({"v":2,"ts":1,"source":"run","test_path":"tests/x.aptitude.yaml","test_name":"x","arm":{"kind":"as_is"},
+            "steering_hash":"abcd1234","model":"sonnet","session_log":log,"passed":true,"assertions":[],"skill_invoked":null,
+            "skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}});
+        let records = vec![crate::ledger::migrate(line).unwrap()];
+        let r = report(d.path(), &records, None, &lax(), By::Context);
+        assert_eq!(r.versions[0].rows[0].version, "~84e76aeb");
+    }
 }

@@ -38,6 +38,11 @@ pub struct Trace {
     /// is not one) and subagent logs that could not be read. Readers that need every call
     /// ([`Trace::tool_calls`]) fail on them; the profile skips them.
     pub errors: Vec<String>,
+    /// Every main-log text that starts with `Base directory for this skill:` (a whole
+    /// string `message.content`, or one text block of it), on any line type, repeated lines
+    /// included, in log order: what [`Trace::seen_context`] hashes, as ledger v1/v2 readers
+    /// always have.
+    pub skill_base_texts: Vec<String>,
 }
 
 /// About the session as a whole.

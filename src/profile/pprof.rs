@@ -1545,8 +1545,9 @@ mod tests {
     /// `go tool pprof` reads the labels and sample types. Skipped (with a note) without Go.
     #[test]
     fn go_tool_pprof_reads_it() {
-        if std::process::Command::new("go").arg("version").output().is_err() {
-            eprintln!("go_tool_pprof_reads_it: skipped, `go` is not on PATH");
+        let go_ok = std::process::Command::new("go").arg("version").output().is_ok_and(|o| o.status.success());
+        if !go_ok {
+            eprintln!("go_tool_pprof_reads_it: skipped, `go version` does not run");
             return;
         }
         let f = fx();

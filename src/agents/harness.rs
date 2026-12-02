@@ -251,14 +251,17 @@ impl AgentHarness {
     /// Tool calls are emitted as raw agent names through the `StreamHandle`'s
     /// receiver. Use the agent's `tool_mapping()` to normalize names when consuming.
     ///
-    /// Currently only supports the Claude agent.
+    /// Only agents whose `supports_streaming()` is true (Claude); any other is an error.
     pub fn execute_streaming(
         &self,
         agent_type: Option<AgentType>,
         prompt: &str,
         config: ExecutionConfig,
     ) -> Result<StreamHandle> {
-        self.available(agent_type)?;
+        let agent = self.available(agent_type)?;
+        if !agent.supports_streaming() {
+            anyhow::bail!("Agent '{}' does not support streaming", agent.name());
+        }
         streaming::execute_streaming(prompt, &config)
     }
 

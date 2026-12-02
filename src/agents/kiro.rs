@@ -71,7 +71,9 @@ fn data_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         std::env::home_dir().map(|h| h.join("Library/Application Support"))
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|h| h.join("AppData").join("Roaming")))
     } else {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -87,7 +89,7 @@ fn data_dir() -> Option<PathBuf> {
 /// 2. Platform data directory via [`data_dir`]:
 ///    - macOS: `~/Library/Application Support/kiro-cli/data.sqlite3`
 ///    - Linux: `$XDG_DATA_HOME/kiro-cli/data.sqlite3` (or `~/.local/share/...`)
-///    - Windows: `{FOLDERID_RoamingAppData}/kiro-cli/data.sqlite3`
+///    - Windows: `%APPDATA%/kiro-cli/data.sqlite3` (or `~/AppData/Roaming/...`)
 fn get_kiro_db_path() -> Result<PathBuf> {
     // Allow override via environment variable
     if let Ok(path) = std::env::var("KIRO_DB_PATH") {

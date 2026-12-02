@@ -362,12 +362,6 @@ impl Usage {
         )
     }
 
-    /// Usage of session JSONL text ([`crate::trace::Trace::usage`]): every `assistant`
-    /// line's `message.usage`, once per `message.id`.
-    pub fn from_log(log: &str) -> Usage {
-        crate::trace::decode_claude(log, Some(&[])).usage()
-    }
-
     /// Usage of the main log of a decoded session (its subagent logs left out).
     pub fn of_main_log(trace: &crate::trace::Trace) -> Usage {
         let events = trace.events.iter().filter(|e| matches!(e, crate::trace::Event::Api(a) if a.file == 0)).cloned().collect();
@@ -925,7 +919,7 @@ mod tests {
             r#"{"type":"user","message":{"usage":{"input_tokens":99}}}"#,
         ]
         .join("\n");
-        let u = Usage::from_log(&log);
+        let u = crate::trace::decode_claude(&log, Some(&[])).usage();
         assert_eq!(u, Usage { input: 12, cache_read: 20000, cache_write_5m: 400, cache_write_1h: 1000, output: 120 });
         assert_eq!(u.total(), 21532);
         // 12 + 2000 + 500 + 2000 + 600

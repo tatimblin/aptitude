@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::parser::{
-    merge_by_timestamp, parse_jsonl_file_with, AgentRef, ParseOptions, ToolCall,
-};
+use crate::parser::ToolCall;
 use super::{Agent, ExecutionConfig, RawExecutionResult, ToolNameMapping};
 
 /// Claude Code agent adapter.
@@ -65,11 +63,15 @@ impl Agent for ClaudeAdapter {
     }
 
     fn parse_session(&self, result: &RawExecutionResult) -> Result<Vec<ToolCall>> {
+        self.parse_trace(result)?.tool_calls()
+    }
+
+    fn parse_trace(&self, result: &RawExecutionResult) -> Result<crate::trace::Trace> {
         let path = result
             .session_log_path
             .as_ref()
             .context("Claude requires session log path")?;
-        parse_session_with_subagents(path, SUBAGENT_SETTLE_MAX)
+        crate::trace::read_claude(path, SUBAGENT_SETTLE_MAX)
     }
 
     fn tool_mapping(&self) -> &ToolNameMapping {
@@ -136,144 +138,23 @@ fn build_grader_command(prompt: &str, model: Option<&str>, cwd: &Path) -> Comman
 /// Longest time to wait for background subagent transcripts to stop growing.
 pub(crate) const SUBAGENT_SETTLE_MAX: Duration = Duration::from_secs(3);
 
-/// Interval between subagent-file size checks.
-const SUBAGENT_POLL: Duration = Duration::from_millis(250);
-
-/// Fields read from a subagent's `agent-<id>.meta.json`.
+/// Parse a Claude session log plus all of its subagent transcripts: the assertions' view
+/// ([`crate::trace::Trace::tool_calls`]) of [`crate::trace::read_claude`].
 ///
-/// Real 2.1.332 meta files always carry `agentType` and (almost always)
-/// `spawnDepth`; `toolUseId` is missing for some, `parentAgentId` is present
-/// for depth >= 2, and `finished: true` appears only on some runs.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubagentMeta {
-    agent_type: Option<String>,
-    spawn_depth: Option<u32>,
-    request_shape: Option<String>,
-    finished: Option<bool>,
-}
-
-impl SubagentMeta {
-    /// Whether the transcript is known to be complete once Claude has exited:
-    /// it says `finished: true`, or it ran in the foreground (the parent waited
-    /// for it before exiting).
-    fn is_settled(&self) -> bool {
-        self.finished == Some(true) || self.request_shape.as_deref() == Some("foreground")
-    }
-}
-
-/// One subagent transcript next to a session log.
-#[derive(Debug)]
-struct SubagentFile {
-    id: String,
-    jsonl: PathBuf,
-    meta: Option<SubagentMeta>,
-}
-
-/// `<dir>/<sessionId>.jsonl` -> `<dir>/<sessionId>/subagents`.
-pub(crate) fn subagents_dir(session_log: &Path) -> PathBuf {
-    session_log.with_extension("").join("subagents")
-}
-
-/// List `agent-<id>.jsonl` files (with their meta, if readable), sorted by id.
-fn list_subagents(dir: &Path) -> Vec<SubagentFile> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<SubagentFile> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?.to_string();
-            let meta = std::fs::read_to_string(dir.join(format!("agent-{}.meta.json", id)))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
-            Some(SubagentFile { id, jsonl: e.path(), meta })
-        })
-        .collect();
-    files.sort_by(|a, b| a.id.cmp(&b.id));
-    files
-}
-
-/// Wait (at most `max`) until every subagent transcript is settled or has
-/// stopped growing between two polls, then return the transcripts.
-///
-/// Background subagents can keep writing after `claude` exits.
-fn wait_for_subagents(dir: &Path, max: Duration) -> Vec<SubagentFile> {
-    let deadline = Instant::now() + max;
-    let mut last_sizes: Option<Vec<(String, u64)>> = None;
-    loop {
-        let files = list_subagents(dir);
-        if files
-            .iter()
-            .all(|f| f.meta.as_ref().is_some_and(SubagentMeta::is_settled))
-        {
-            return files;
-        }
-        let sizes: Vec<(String, u64)> = files
-            .iter()
-            .map(|f| {
-                let len = std::fs::metadata(&f.jsonl).map(|m| m.len()).unwrap_or(0);
-                (f.id.clone(), len)
-            })
-            .collect();
-        if last_sizes.as_ref() == Some(&sizes) || Instant::now() >= deadline {
-            return files;
-        }
-        last_sizes = Some(sizes);
-        std::thread::sleep(SUBAGENT_POLL);
-    }
-}
-
-/// Parse a Claude session log plus all of its subagent transcripts.
-///
-/// - The main file is parsed with sidechain lines skipped; each
-///   `<session>/subagents/agent-<id>.jsonl` is parsed in full.
+/// - The main file's `isSidechain: true` lines are skipped; each
+///   `<session>/subagents/agent-<id>.jsonl` is read in full.
 /// - When there is no `subagents/` directory (logs written before 2.1.332,
 ///   which interleave subagent traffic into the main file), the main file's
-///   `isSidechain: true` lines are kept as subagent calls tagged
+///   sidechain lines are kept as subagent calls tagged
 ///   `AgentRef { agent_type: "unknown", id: <agentId or "">, depth: 1 }`.
-///   With the directory present they are skipped, to avoid double counting.
-/// - Outcomes are joined within each file.
 /// - Subagent calls are tagged `AgentRef { agent_type, id, depth }` from the
 ///   meta file (`agentType`, default `"unknown"`; `spawnDepth`, default 1).
 /// - All calls are merged by timestamp; ties keep main-file order first,
 ///   then subagents by (depth, id), then file order.
 /// - Waits at most `settle` for background subagent files to stop growing.
-pub(crate) fn parse_session_with_subagents(
-    session_log: &Path,
-    settle: Duration,
-) -> Result<Vec<ToolCall>> {
-    let dir = subagents_dir(session_log);
-    let mut subagents = wait_for_subagents(&dir, settle);
-    let main_opts = if dir.is_dir() {
-        ParseOptions::main_session()
-    } else {
-        ParseOptions::legacy_main_session()
-    };
-    let main = parse_jsonl_file_with(session_log, main_opts)?;
-    subagents.sort_by_key(|f| {
-        let depth = f.meta.as_ref().and_then(|m| m.spawn_depth).unwrap_or(1);
-        (depth, f.id.clone())
-    });
-
-    let mut groups = vec![main];
-    for sub in subagents {
-        let meta = sub.meta.unwrap_or_default();
-        let agent = AgentRef {
-            agent_type: meta.agent_type.unwrap_or_else(|| "unknown".to_string()),
-            id: sub.id,
-            depth: meta.spawn_depth.unwrap_or(1),
-        };
-        let mut calls = parse_jsonl_file_with(&sub.jsonl, ParseOptions::subagent())
-            .with_context(|| format!("Failed to parse subagent log {}", sub.jsonl.display()))?;
-        for call in &mut calls {
-            call.agent = Some(agent.clone());
-        }
-        groups.push(calls);
-    }
-
-    Ok(merge_by_timestamp(groups))
+#[cfg(test)]
+pub(crate) fn parse_session_with_subagents(session_log: &Path, settle: Duration) -> Result<Vec<ToolCall>> {
+    crate::trace::read_claude(session_log, settle)?.tool_calls()
 }
 
 /// How long to keep polling for the session file after Claude exits.
@@ -894,14 +775,6 @@ mod tests {
         let ids: Vec<_> = calls.iter().map(|c| c.id.clone().unwrap()).collect();
         assert_eq!(ids, ["first", "second"]);
         assert_eq!(calls[0].agent.as_ref().unwrap().id, "b1");
-    }
-
-    #[test]
-    fn settled_metas_skip_polling() {
-        let start = Instant::now();
-        let files = wait_for_subagents(&subagents_dir(&fixture(SUB_SESSION)), Duration::from_secs(10));
-        assert_eq!(files.len(), 3);
-        assert!(start.elapsed() < SUBAGENT_POLL, "all metas are finished");
     }
 
     #[test]

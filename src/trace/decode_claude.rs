@@ -74,7 +74,7 @@ pub fn decode_claude(main: &str, subagents: Option<&[SubagentLog]>) -> Trace {
 /// read; an unreadable subagent log is a [`Trace::errors`] entry.
 pub fn read_claude(path: &Path, settle: Duration) -> anyhow::Result<Trace> {
     use anyhow::Context;
-    let main = std::fs::read_to_string(path).with_context(|| format!("Failed to read JSONL file {}", path.display()))?;
+    let main = std::fs::read_to_string(path).with_context(|| format!("Failed to open JSONL file {}", path.display()))?;
     let dir = subagents_dir(path);
     let has_dir = dir.is_dir();
     let mut files = wait_for_subagents(&dir, settle);
@@ -104,7 +104,7 @@ pub fn read_claude(path: &Path, settle: Duration) -> anyhow::Result<Trace> {
 // ---------------------------------------------------------------------------------------
 
 /// Interval between subagent-file size checks.
-const SUBAGENT_POLL: Duration = Duration::from_millis(250);
+pub(super) const SUBAGENT_POLL: Duration = Duration::from_millis(250);
 
 /// Fields read from a subagent's `agent-<id>.meta.json`.
 ///
@@ -131,14 +131,14 @@ impl SubagentMeta {
 
 /// One subagent transcript next to a session log.
 #[derive(Debug)]
-struct SubagentFile {
+pub(super) struct SubagentFile {
     id: String,
     jsonl: PathBuf,
     meta: Option<SubagentMeta>,
 }
 
 /// `<dir>/<sessionId>.jsonl` -> `<dir>/<sessionId>/subagents`.
-pub(crate) fn subagents_dir(session_log: &Path) -> PathBuf {
+pub(super) fn subagents_dir(session_log: &Path) -> PathBuf {
     session_log.with_extension("").join("subagents")
 }
 
@@ -164,7 +164,7 @@ fn list_subagents(dir: &Path) -> Vec<SubagentFile> {
 
 /// Wait (at most `max`) until every subagent transcript is settled or has
 /// stopped growing between two polls, then return the transcripts.
-fn wait_for_subagents(dir: &Path, max: Duration) -> Vec<SubagentFile> {
+pub(super) fn wait_for_subagents(dir: &Path, max: Duration) -> Vec<SubagentFile> {
     let deadline = Instant::now() + max;
     let mut last_sizes: Option<Vec<(String, u64)>> = None;
     loop {

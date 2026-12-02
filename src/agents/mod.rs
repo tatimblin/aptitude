@@ -253,6 +253,12 @@ pub trait Agent: Send + Sync {
     /// Returns tool calls in the agent's native naming convention.
     fn parse_session(&self, result: &RawExecutionResult) -> Result<Vec<ToolCall>>;
 
+    /// Decode the run's session ([`crate::trace::Trace`]), tool names native. By default a
+    /// trace of [`Agent::parse_session`]'s calls; Claude decodes its session log once.
+    fn parse_trace(&self, result: &RawExecutionResult) -> Result<crate::trace::Trace> {
+        Ok(crate::trace::Trace::from_calls(self.name(), &self.parse_session(result)?))
+    }
+
     /// Return the tool name mapping for this agent.
     ///
     /// Maps agent-specific tool names to canonical names.

@@ -32,6 +32,24 @@ fn call<'a>(t: &'a Trace, id: &str) -> &'a Call {
 }
 
 #[test]
+fn every_fixture_log_decodes() {
+    for p in all_logs() {
+        let t = read_claude(&p, Duration::ZERO).unwrap();
+        if !t.errors.is_empty() {
+            // Its malformed line is the test's point.
+            assert!(p.ends_with("trigger/usage-dedupe.jsonl"), "{}: {:?}", p.display(), t.errors);
+            continue;
+        }
+        let calls = t.tool_calls().unwrap();
+        // Every call the assertions see is a call of the trace, with the same outcome.
+        for c in &calls {
+            let id = c.id.as_deref().unwrap();
+            assert_eq!(t.outcome(id).map(|o| o.status), c.outcome, "{}: {id}", p.display());
+        }
+    }
+}
+
+#[test]
 fn outcomes_are_joined_with_who_decided_and_why() {
     let t = read("claude-2.1.332/outcomes/11111111-0000-4000-8000-000000000001.jsonl");
     assert_eq!(t.meta.agent, "claude");
@@ -223,27 +241,12 @@ fn read_results_give_the_file_text_and_its_first_line() {
     assert_eq!(read_result(&o, "1\tr", "/b.md"), Some((1, "r".into())));
 }
 
-/// The trace gives every fixture log the same answers as the readers it replaced.
-#[cfg(feature = "yaml")]
 #[test]
-fn equivalent_to_the_old_readers_on_every_fixture() {
-    for p in all_logs() {
-        let text = std::fs::read_to_string(&p).unwrap();
-        let t = read_claude(&p, Duration::ZERO).unwrap();
-        let name = p.display().to_string();
-        assert_eq!(t.model_id().map(String::from), crate::ledger::model_of_log(&text), "{name}");
-        assert_eq!(Some(t.usage()), crate::ledger::Usage::from_session(&p), "{name}");
-        assert_eq!(t.total_tokens(), crate::trigger::session_tokens(&text), "{name}");
-        let scan = crate::trigger::detect::scan_log(&text);
-        assert_eq!((t.listed(), t.max_turns_reached()), (scan.listed, scan.max_turns_reached), "{name}");
-        let old = crate::agents::AgentHarness::new().parse_session_file(Some(crate::agents::AgentType::Claude), &p);
-        match (old, t.tool_calls()) {
-            (Ok(a), Ok(b)) => assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap(), "{name}"),
-            (Err(_), Err(_)) => {}
-            (a, b) => panic!("{name}: {:?} vs {:?}", a.map(|v| v.len()), b.map(|v| v.len())),
-        }
-        if let Some(read) = crate::stats::LogRead::open(&p) {
-            assert_eq!(read.workdir.as_ref().map(|w| w.to_string_lossy().into_owned()), t.meta.cwd, "{name}");
-        }
-    }
+fn settled_metas_skip_polling() {
+    use decode_claude::{subagents_dir, wait_for_subagents, SUBAGENT_POLL};
+    let start = std::time::Instant::now();
+    let log = fixtures().join("claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl");
+    let files = wait_for_subagents(&subagents_dir(&log), Duration::from_secs(10));
+    assert_eq!(files.len(), 3);
+    assert!(start.elapsed() < SUBAGENT_POLL, "all metas are finished");
 }

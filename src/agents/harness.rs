@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::parser::ToolCall;
+use crate::trace::Trace;
 use crate::streaming::{self, StreamHandle};
 use super::claude::ClaudeAdapter;
 #[cfg(feature = "kiro")]
@@ -120,22 +121,7 @@ impl AgentHarness {
         prompt: &str,
         config: ExecutionConfig,
     ) -> Result<ExecutionOutput> {
-        let agent_type = agent_type.unwrap_or(self.default_agent);
-
-        let agent = self
-            .agents
-            .get(&agent_type)
-            .ok_or_else(|| anyhow::anyhow!("Agent not registered: {:?}", agent_type))?;
-
-        if !agent.is_available() {
-            bail!(
-                "Agent '{}' is not available on this system",
-                agent.name()
-            );
-        }
-
-        // Execute the agent
-        let raw_result = agent.execute(prompt, &config)?;
+        let (agent, raw_result) = self.start(agent_type, prompt, &config)?;
 
         // Parse and normalize tool calls
         let normalized_calls = Self::parse_and_normalize(agent.as_ref(), &raw_result)?;
@@ -149,6 +135,62 @@ impl AgentHarness {
             stdout: raw_result.stdout,
             exit_code: raw_result.exit_code,
         })
+    }
+
+    /// Like [`execute`](Self::execute), but returns the run's decoded session
+    /// ([`Trace`], tool names canonical) with the raw result, so it is read once.
+    pub fn execute_trace(
+        &self,
+        agent_type: Option<AgentType>,
+        prompt: &str,
+        config: ExecutionConfig,
+    ) -> Result<(RawExecutionResult, Trace)> {
+        let (agent, raw) = self.start(agent_type, prompt, &config)?;
+        let trace = Self::trace_of(agent.as_ref(), &raw)?;
+        Ok((raw, trace))
+    }
+
+    fn start(
+        &self,
+        agent_type: Option<AgentType>,
+        prompt: &str,
+        config: &ExecutionConfig,
+    ) -> Result<(&Arc<dyn Agent>, RawExecutionResult)> {
+        let agent = self.resolve(agent_type)?;
+        if !agent.is_available() {
+            bail!(
+                "Agent '{}' is not available on this system",
+                agent.name()
+            );
+        }
+        let raw = agent.execute(prompt, config)?;
+        Ok((agent, raw))
+    }
+
+    /// The decoded session of a finished run ([`Trace`], tool names canonical): for Claude
+    /// the main log plus every subagent transcript, read once. Like
+    /// [`collect_tool_calls`](Self::collect_tool_calls), whose calls are its
+    /// [`Trace::tool_calls`].
+    pub fn collect_trace(&self, agent_type: Option<AgentType>, raw: &RawExecutionResult) -> Result<Trace> {
+        Self::trace_of(self.resolve(agent_type)?.as_ref(), raw)
+    }
+
+    /// [`collect_trace`](Self::collect_trace) of an existing session log, for `analyze`.
+    pub fn parse_session_trace(&self, agent_type: Option<AgentType>, session_log: &Path) -> Result<Trace> {
+        let raw = RawExecutionResult {
+            session_log_path: Some(session_log.to_path_buf()),
+            stdout: None,
+            agent_context: None,
+            exit_code: None,
+        };
+        self.collect_trace(agent_type, &raw)
+    }
+
+    fn trace_of(agent: &dyn Agent, raw: &RawExecutionResult) -> Result<Trace> {
+        let mut trace = agent.parse_trace(raw)?;
+        let mapping = agent.tool_mapping();
+        trace.normalize(|name| mapping.to_canonical(name));
+        Ok(trace)
     }
 
     /// The authoritative tool calls for a finished run.

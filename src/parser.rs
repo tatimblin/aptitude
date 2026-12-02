@@ -1,9 +1,10 @@
+//! Tool calls as assertions see them: [`ToolCall`], a projection of a decoded session
+//! ([`crate::trace::Trace::tool_calls`]).
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::File;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 /// A tool call extracted from Claude Code logs
@@ -74,67 +75,6 @@ pub struct AgentRef {
     pub depth: u32,
 }
 
-/// Lightweight struct to check entry type before full parse
-#[derive(Debug, Deserialize)]
-struct EntryTypeCheck {
-    #[serde(rename = "type")]
-    entry_type: Option<String>,
-    /// `true` on lines that belong to a subagent transcript. Older Claude Code
-    /// versions interleaved these into the main session file.
-    #[serde(rename = "isSidechain", default)]
-    is_sidechain: Option<bool>,
-    /// The subagent id on sidechain lines (older interleaved logs).
-    #[serde(rename = "agentId", default)]
-    agent_id: Option<String>,
-}
-
-/// Raw log entry from JSONL (only valid for assistant messages)
-#[derive(Debug, Deserialize)]
-struct LogEntry {
-    timestamp: Option<String>,
-    message: Option<MessageContent>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MessageContent {
-    content: Option<Vec<ContentBlock>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-#[allow(dead_code)]
-enum ContentBlock {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "tool_use")]
-    ToolUse {
-        id: String,
-        name: String,
-        input: Value,
-    },
-    #[serde(rename = "tool_result")]
-    ToolResult {
-        tool_use_id: String,
-        content: Option<Value>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-/// What one session-log line contributes.
-#[derive(Debug, Clone)]
-pub(crate) enum LineRecord {
-    /// Nothing relevant: metadata lines (`attachment`, `api-request*`,
-    /// `session-owner`, `cost-state`, ...), text-only messages, or skipped
-    /// sidechain lines.
-    Skip,
-    /// An `assistant` line with one or more `tool_use` blocks.
-    Calls(Vec<ToolCall>),
-    /// A `user` line with one or more `tool_result` blocks, as
-    /// `(tool_use_id, outcome)` pairs.
-    Results(Vec<(String, ToolOutcome)>),
-}
-
 /// Options for parsing one session-log file.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParseOptions {
@@ -183,11 +123,8 @@ pub fn parse_jsonl_file(path: &Path) -> Result<Vec<ToolCall>> {
 
 /// Parse one session-log file with explicit options, joining outcomes.
 pub fn parse_jsonl_file_with(path: &Path, opts: ParseOptions) -> Result<Vec<ToolCall>> {
-    let mut file = File::open(path)
+    let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to open JSONL file {}", path.display()))?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .with_context(|| format!("Failed to read JSONL file {}", path.display()))?;
     parse_jsonl_str(&content, opts)
 }
 
@@ -197,31 +134,16 @@ pub fn parse_jsonl_file_with(path: &Path, opts: ParseOptions) -> Result<Vec<Tool
 /// A final line without a trailing newline that fails to parse is ignored: it
 /// is a line the agent is still writing. Any other malformed line is an error.
 pub fn parse_jsonl_str(content: &str, opts: ParseOptions) -> Result<Vec<ToolCall>> {
-    let mut calls = Vec::new();
-    let mut outcomes: HashMap<String, ToolOutcome> = HashMap::new();
-
-    let complete = content.ends_with('\n');
-    let lines: Vec<&str> = content.lines().collect();
-    let last = lines.len().saturating_sub(1);
-
-    for (i, line) in lines.iter().enumerate() {
-        let record = match parse_line_record(line, opts) {
-            Ok(r) => r,
-            Err(_) if i == last && !complete => break,
-            Err(e) => return Err(e.context(format!("line {}", i + 1))),
-        };
-        match record {
-            LineRecord::Skip => {}
-            LineRecord::Calls(c) => calls.extend(c),
-            LineRecord::Results(results) => {
-                for (id, outcome) in results {
-                    outcomes.entry(id).or_insert(outcome);
-                }
-            }
+    // A subagent transcript: every line is a sidechain line, and none is tagged.
+    let subagent = opts.include_sidechain && !opts.tag_sidechain;
+    let legacy = opts.include_sidechain || opts.tag_sidechain;
+    let trace = crate::trace::decode_claude(content, if legacy { None } else { Some(&[]) });
+    let mut calls = trace.tool_calls()?;
+    if subagent {
+        for c in &mut calls {
+            c.agent = None;
         }
     }
-
-    join_outcomes(&mut calls, &outcomes);
     Ok(calls)
 }
 
@@ -263,122 +185,8 @@ pub fn merge_by_timestamp(groups: Vec<Vec<ToolCall>>) -> Vec<ToolCall> {
 /// Sidechain lines are skipped. Outcomes are never set; they need the whole
 /// file (see [`parse_jsonl_str`]).
 pub(crate) fn parse_line_internal(line: &str) -> Result<Option<Vec<ToolCall>>> {
-    match parse_line_record(line, ParseOptions::main_session())? {
-        LineRecord::Calls(calls) => Ok(Some(calls)),
-        _ => Ok(None),
-    }
-}
-
-/// Classify one line: tool calls, tool results, or nothing.
-pub(crate) fn parse_line_record(line: &str, opts: ParseOptions) -> Result<LineRecord> {
-    if line.trim().is_empty() {
-        return Ok(LineRecord::Skip);
-    }
-
-    // Lightweight parse first: most lines are neither assistant nor user.
-    let header: EntryTypeCheck =
-        serde_json::from_str(line).context("Failed to parse JSON line")?;
-
-    let sidechain = header.is_sidechain == Some(true);
-    if sidechain && !(opts.include_sidechain || opts.tag_sidechain) {
-        return Ok(LineRecord::Skip);
-    }
-
-    match header.entry_type.as_deref() {
-        Some("assistant") => {
-            let entry: LogEntry =
-                serde_json::from_str(line).context("Failed to parse assistant message")?;
-            let Some(mut calls) = extract_tool_calls(&entry) else {
-                return Ok(LineRecord::Skip);
-            };
-            if sidechain && opts.tag_sidechain {
-                let agent = AgentRef {
-                    agent_type: "unknown".to_string(),
-                    id: header.agent_id.unwrap_or_default(),
-                    depth: 1,
-                };
-                for call in &mut calls {
-                    call.agent = Some(agent.clone());
-                }
-            }
-            Ok(LineRecord::Calls(calls))
-        }
-        Some("user") => {
-            let entry: Value =
-                serde_json::from_str(line).context("Failed to parse user message")?;
-            let results = extract_tool_results(&entry);
-            if results.is_empty() {
-                Ok(LineRecord::Skip)
-            } else {
-                Ok(LineRecord::Results(results))
-            }
-        }
-        _ => Ok(LineRecord::Skip),
-    }
-}
-
-/// Extract `(tool_use_id, outcome)` for each `tool_result` block on a user line.
-///
-/// In Claude Code 2.1.332 the denial markers are top-level fields of the user
-/// line (not of `toolUseResult`): `permissionDecision: {decision: "reject", ..}`
-/// and `toolDenialKind: "user-rejected"`. Each result line carries one
-/// `tool_result`, so a line-level denial applies to every result on the line.
-fn extract_tool_results(entry: &Value) -> Vec<(String, ToolOutcome)> {
-    let Some(blocks) = entry
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-
-    let rejected = entry
-        .get("permissionDecision")
-        .and_then(|p| p.get("decision"))
-        .and_then(Value::as_str)
-        == Some("reject");
-    let denial_kind = entry.get("toolDenialKind").is_some_and(|v| !v.is_null());
-    let denied = rejected || denial_kind;
-
-    blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-        .filter_map(|b| {
-            let id = b.get("tool_use_id")?.as_str()?.to_string();
-            let outcome = if denied {
-                ToolOutcome::Denied
-            } else if b.get("is_error").and_then(Value::as_bool) == Some(true) {
-                ToolOutcome::Error
-            } else {
-                ToolOutcome::Success
-            };
-            Some((id, outcome))
-        })
-        .collect()
-}
-
-fn extract_tool_calls(entry: &LogEntry) -> Option<Vec<ToolCall>> {
-    let timestamp = entry.timestamp.clone().unwrap_or_default();
-
-    let message = entry.message.as_ref()?;
-    let content = message.content.as_ref()?;
-
-    let calls: Vec<ToolCall> = content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolUse { id, name, input } => Some(ToolCall {
-                id: Some(id.clone()),
-                ..ToolCall::new(name.clone(), input.clone(), timestamp.clone())
-            }),
-            _ => None,
-        })
-        .collect();
-
-    if calls.is_empty() {
-        None
-    } else {
-        Some(calls)
-    }
+    let calls = parse_jsonl_str(&format!("{line}\n"), ParseOptions::main_session())?;
+    Ok((!calls.is_empty()).then_some(calls))
 }
 
 #[cfg(test)]
@@ -526,10 +334,7 @@ mod tests {
             r#"{"type":"api-request-blob","message":{"content":[{"type":"tool_use","id":"1","name":"Read","input":{}}]}}"#,
             r#"{"type":"cost-state","totalCostUSD":0.1}"#,
         ] {
-            assert!(
-                matches!(parse_line_record(line, ParseOptions::main_session()).unwrap(), LineRecord::Skip),
-                "{line}"
-            );
+            assert!(parse_line_internal(line).unwrap().is_none(), "{line}");
         }
     }
 

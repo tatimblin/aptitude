@@ -299,8 +299,8 @@ impl Trace {
     /// The calls as [`ToolCall`]s, for assertions: the main log's calls (its sidechain lines
     /// only when there is no `subagents/` directory, tagged as subagent calls) and every
     /// subagent log's, merged by timestamp ([`crate::parser::merge_by_timestamp`]: ties keep
-    /// the main log first, then the subagent logs by (depth, id)). Fails on an undecodable
-    /// line.
+    /// the main log first, then the subagent logs by (depth, id)). Other agents' calls
+    /// ([`Trace::from_calls`]) keep their order. Fails on an undecodable line.
     pub fn tool_calls(&self) -> anyhow::Result<Vec<ToolCall>> {
         if let Some(e) = self.errors.first() {
             anyhow::bail!("{e}");
@@ -321,6 +321,9 @@ impl Trace {
                 outcome: c.outcome.as_ref().map(|o| o.status),
                 agent: c.actor.clone(),
             });
+        }
+        if self.meta.agent != "claude" {
+            return Ok(groups.into_iter().flatten().collect());
         }
         if let Some((_, subs)) = groups.split_first_mut() {
             subs.sort_by_key(|g| g.first().and_then(|c| c.agent.as_ref()).map(|a| (a.depth, a.id.clone())));

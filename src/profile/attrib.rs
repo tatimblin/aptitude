@@ -17,7 +17,7 @@
 //!
 //! Versions: a session's line numbers belong to the text it saw. When that differs from the
 //! working tree, calls are matched against the text the session saw (see
-//! [`super::versions`] for where it comes from) and each hit is mapped onto the current file
+//! [`crate::attribute::versions`] for where it comes from) and each hit is mapped onto the current file
 //! through a line diff. An unchanged line lands on its current line; a changed or deleted one
 //! lands under its nearest surviving enclosing heading as removed (`off_lines`,
 //! [`Spot::Removed`]), never on a current line; with no text for the version, under the
@@ -34,7 +34,7 @@
 //! unlabeled), outside heredoc bodies, plus inline code spans of two or more words outside
 //! fences. YAML/JSON/other fences and heredoc bodies are data, in a doc and in a command.
 //!
-//! - **Bash.** [`crate::steering::prescribe`], the one function run evidence uses too: the
+//! - **Bash.** [`crate::attribute::command`], the one function run evidence uses too: the
 //!   command (heredoc bodies dropped) is split into its simple commands (parts); each lands
 //!   on its own unique best line. One that mentions a script (a file of an in-context skill,
 //!   or a `script`/`path` reference of an in-context line) matches the lines mentioning
@@ -63,10 +63,10 @@ use serde_json::Value;
 
 use super::measure::{is_build_artifact, Context, PathMap};
 use super::session::{skill_body, text_hash, Call, Session};
-use super::versions::{epoch, line_map, skill_version, History, Via};
+use crate::attribute::versions::{epoch, line_map, skill_version, History, Via};
 use crate::steering::markdown::LineIndex;
 use crate::command::Script;
-use crate::steering::prescribe::{mentions_script, prescribe, DocRef};
+use crate::attribute::command::{mentions_script, prescribe};
 use crate::steering::shell::Ask;
 use crate::parser::ToolOutcome;
 use crate::steering::{RefKind, SourceKind};
@@ -324,7 +324,7 @@ struct Src {
 
 impl Src {
     /// The lines as [`prescribe`] reads them.
-    fn doc(&self) -> DocRef<'_> {
+    fn doc(&self) -> &LineIndex {
         &self.idx
     }
 }
@@ -769,12 +769,12 @@ impl<'a> Index<'a> {
     }
 
     /// The `needs-approval` finding that predicted Bash call `c` landing on `lines`
-    /// ([`crate::steering::prescribe::predicted_ask`], as run evidence names it), named from
+    /// ([`crate::attribute::ask::predicted_ask`], as run evidence names it), named from
     /// the primary line's file: on that line, `lint: needs-approval`; a variable set on
     /// another, `variable set at :53 (lint: needs-approval)` or `variable set at old line 76,
     /// removed since`.
     fn lint_note(&self, c: &Call, lines: &[(usize, u32)]) -> Option<String> {
-        use crate::steering::prescribe::{exhibited, predicted_ask};
+        use crate::attribute::ask::{exhibited, predicted_ask};
         use crate::steering::shell::AskKind;
         let cmd = c.input.get("command").and_then(Value::as_str)?;
         let ex = exhibited(cmd, c.reason.as_deref().unwrap_or(""));
@@ -877,7 +877,7 @@ fn script_names(ix: &Index, active: &[usize], cmd: &str) -> Vec<String> {
 /// first primary.
 fn bash_match(ix: &Index, active: &[usize], cmd: &str) -> Match {
     let names = script_names(ix, active, cmd);
-    let docs: Vec<DocRef> = active.iter().map(|&a| ix.srcs[a].doc()).collect();
+    let docs: Vec<&LineIndex> = active.iter().map(|&a| ix.srcs[a].doc()).collect();
     let p = prescribe(&docs, cmd, &names);
     let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
     if !lines.is_empty() {

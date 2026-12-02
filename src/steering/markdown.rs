@@ -77,7 +77,7 @@ impl LineIndex {
         parse(text).index
     }
 
-    /// The index as prescription reads it ([`super::prescribe::DocRef`]).
+    /// The index as prescription reads it ([`crate::attribute`]).
     pub fn view(&self) -> &LineIndex {
         self
     }

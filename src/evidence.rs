@@ -7,7 +7,7 @@
 //!   in an error, even when every assertion passed.
 //! - `denials`: denied tool calls with the reason Claude Code gave; for a Bash call, the
 //!   line of an installed skill's docs (`SKILL.md`, `references/**/*.md`) that prescribed
-//!   it, by [`crate::steering::prescribe`] (the function `profile` attributes with, so the two
+//!   it, by [`crate::attribute`] (the function `profile` attributes with, so the two
 //!   never disagree): each simple command of a compound call on its own line, the first
 //!   primary; and the `needs-approval` lint finding that predicted the denial, only when the
 //!   call exhibits its construct (for a variable, where the docs set it).
@@ -28,11 +28,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::parser::{ToolCall, ToolOutcome};
-use crate::steering::prescribe::{self, Doc};
-pub(crate) use crate::steering::prescribe::{mentions, mentions_script};
+use crate::attribute::{ask, command as prescribe, versions};
+pub(crate) use crate::attribute::command::{mentions, mentions_script};
+use crate::steering::markdown::LineIndex;
 use crate::steering::shell::{self, uses_shell_vars};
 #[cfg(test)]
-use crate::steering::prescribe::subcommand_after;
+use crate::attribute::command::subcommand_after;
 #[cfg(test)]
 use crate::steering::shell::wildcard;
 
@@ -303,11 +304,11 @@ struct DocEntry {
     dir: String,
     /// Index of the working tree's version of this doc.
     base: usize,
-    doc: Doc,
+    doc: LineIndex,
     /// Its `needs-approval` constructs ([`shell::doc_asks`]).
     asks: Vec<(usize, shell::Ask)>,
     /// For a version the session saw that differs from the working tree's: per line
-    /// (0-based), the current line it is unchanged as ([`crate::profile::versions::line_map`]).
+    /// (0-based), the current line it is unchanged as ([`versions::line_map`]).
     map: Option<Vec<Option<u32>>>,
 }
 
@@ -344,7 +345,7 @@ impl SkillDocs {
                     rel,
                     dir: dir.clone(),
                     base,
-                    doc: Doc::markdown(&text),
+                    doc: LineIndex::markdown(&text),
                     asks: shell::doc_asks(&text),
                     map: None,
                 });
@@ -369,7 +370,7 @@ impl SkillDocs {
 
     /// The version of doc `base` that `text` (from line `start`) is: the working tree's when
     /// it agrees with it there, else a new version mapped onto it through a line diff. A
-    /// SKILL.md body is numbered as a file ([`crate::profile::versions::skill_version`]).
+    /// SKILL.md body is numbered as a file ([`versions::skill_version`]).
     fn version(&mut self, base: usize, start: u32, hash: u64, text: &str, body: bool) -> usize {
         use crate::profile::session::{skill_body, text_hash};
         let cur = &self.docs[base].doc.lines;
@@ -379,8 +380,8 @@ impl SkillDocs {
                 return base;
             }
             let src = self.sources.get(&self.docs[base].dir).cloned().unwrap_or_default();
-            let mut history = crate::profile::versions::History::new(&src);
-            crate::profile::versions::skill_version(&mut history, "./SKILL.md", hash, text, &current)
+            let mut history = versions::History::new(&src);
+            versions::skill_version(&mut history, "./SKILL.md", hash, text, &current)
         } else {
             let off = start.max(1) as usize - 1;
             if text.lines().enumerate().all(|(k, l)| cur.get(off + k).is_some_and(|c| c.trim_end() == l.trim_end())) {
@@ -392,14 +393,14 @@ impl SkillDocs {
         let old: Vec<&str> = text.lines().collect();
         let cur: Vec<&str> = cur.iter().map(String::as_str).collect();
         let mut map = vec![None; start as usize - 1];
-        map.extend(crate::profile::versions::line_map(&old, &cur));
+        map.extend(versions::line_map(&old, &cur));
         let b = &self.docs[base];
         let entry = DocEntry {
             skill: b.skill.clone(),
             rel: b.rel.clone(),
             dir: b.dir.clone(),
             base,
-            doc: Doc::markdown(&full),
+            doc: LineIndex::markdown(&full),
             asks: shell::doc_asks(&full),
             map: Some(map),
         };
@@ -474,7 +475,7 @@ impl SkillDocs {
     /// code) among the `active` docs, per [`prescribe::prescribe`]; None when no part lands
     /// on a line.
     fn prescribed(&self, active: &[usize], cmd: &str, reason: &str) -> (Option<Prescribed>, Vec<String>) {
-        let views: Vec<prescribe::DocRef> = active.iter().map(|&i| self.docs[i].doc.view()).collect();
+        let views: Vec<&LineIndex> = active.iter().map(|&i| &self.docs[i].doc).collect();
         let p = prescribe::prescribe(&views, cmd, &self.scripts);
         let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
         let Some(&(d0, l0)) = lines.first() else {
@@ -490,7 +491,7 @@ impl SkillDocs {
         let also = lines[1..].iter().map(|&(d, l)| self.name(d, l, &e0.skill)).collect();
         let others = p.primary_others().into_iter().map(|(d, l)| self.name(active[d], l, &e0.skill)).collect();
         // The lint finding that predicted it: only for a construct the call exhibits.
-        let ex = prescribe::exhibited(cmd, reason);
+        let ex = ask::exhibited(cmd, reason);
         let mut needs_approval = None;
         let mut needs_approval_at = None;
         if !ex.is_empty() {
@@ -501,7 +502,7 @@ impl SkillDocs {
                 }
                 seen.push(d);
                 let ls: Vec<u32> = lines.iter().filter(|x| x.0 == d).map(|x| x.1).collect();
-                if let Some((at, ask)) = prescribe::predicted_ask(&ex, &self.docs[d].asks, &ls) {
+                if let Some((at, ask)) = ask::predicted_ask(&ex, &self.docs[d].asks, &ls) {
                     needs_approval = Some(ask.kind.code().to_string());
                     if (d, *at as u32) != (d0, l0) {
                         needs_approval_at = Some(self.name(d, *at as u32, &e0.skill));

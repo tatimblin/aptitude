@@ -15,24 +15,16 @@
 //! - [`Prescription::lines`]: the call's lines, one per part that landed, in part order. A
 //!   compound call is attributed per part but is ONE call: its first line is primary, the
 //!   rest are "also" lines; counts count the call once, on the primary line.
-//! - [`predicted_ask`]: the `needs-approval` lint finding that predicted a denial: only when
-//!   the call itself exhibits the construct (it sets a variable it uses, two `cd`s, ...), so
-//!   a call written without the construct never inherits a finding of its line.
 
 use std::collections::HashSet;
 
-use super::markdown::LineIndex;
-use super::shell::{self, Ask, AskKind};
+use super::{unique_best, Line, Match};
 use crate::command::{basename, Script, Simple};
+use crate::steering::markdown::LineIndex;
+use crate::steering::shell;
 
 /// Shell builtins that never identify a prescribing line.
 const TRIVIAL: &[&str] = &["cd", "echo", "printf", "export", "set", "true", "false", "sleep", "test", "[", "exit", "source", "."];
-
-/// A doc's lines as prescription sees them.
-pub type DocRef<'a> = &'a LineIndex;
-
-/// An owned [`DocRef`], built from markdown text ([`LineIndex::markdown`]).
-pub type Doc = LineIndex;
 
 /// The parts of a command: its simple commands in order ([`Script::parts`]: heredoc bodies
 /// dropped, `\` continuations joined, subshells and `{ ...; }` groups opened, and the
@@ -131,7 +123,7 @@ pub fn code_spans(line: &str) -> Vec<&str> {
 /// How much line `l` (0-based) of `doc` reads as a command for `needle`: 2 on a shell
 /// command line, 1 when `needle` sits in an inline code span outside fences, else 0 (prose,
 /// other fences, heredoc bodies).
-fn code_tier(doc: &DocRef, l: usize, needle: &str) -> u8 {
+fn code_tier(doc: &LineIndex, l: usize, needle: &str) -> u8 {
     if doc.is_shell(l) {
         2
     } else if !doc.is_code(l) && code_spans(&doc.lines[l]).iter().any(|s| mentions_script(s, needle)) {
@@ -172,42 +164,19 @@ fn doc_commands(text: &str) -> Vec<(String, Option<String>, Vec<String>)> {
     Script::parse(text).parts.iter().filter_map(parse_simple).collect()
 }
 
-/// Where one part landed: `(doc index, 1-based line)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Found {
-    /// No line matches.
-    None,
-    /// Two or more lines tie for the best match.
-    Tie(Vec<(usize, u32)>),
-    /// The unique best line.
-    Line(usize, u32),
-}
-
 /// The other candidate lines of a part, best first, without the line it landed on.
-fn runners_up(cands: &[(u32, usize, u32)], found: &Found) -> Vec<(usize, u32)> {
-    let Found::Line(d0, l0) = *found else { return Vec::new() };
-    let mut rest: Vec<&(u32, usize, u32)> = cands.iter().filter(|c| (c.1, c.2) != (d0, l0)).collect();
-    rest.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-    rest.into_iter().map(|c| (c.1, c.2)).collect()
-}
-
-/// The unique best of `(score, doc, line)` candidates.
-pub fn unique_best(mut cands: Vec<(u32, usize, u32)>) -> Found {
-    cands.sort();
-    cands.dedup();
-    let Some(&(best, d, l)) = cands.last() else { return Found::None };
-    if cands.iter().filter(|c| c.0 == best).count() > 1 {
-        Found::Tie(cands.iter().filter(|c| c.0 == best).map(|c| (c.1, c.2)).collect())
-    } else {
-        Found::Line(d, l)
-    }
+fn runners_up(cands: &[(u32, Line)], found: &Match<Line>) -> Vec<Line> {
+    let Match::One(at) = *found else { return Vec::new() };
+    let mut rest: Vec<&(u32, Line)> = cands.iter().filter(|c| c.1 != at).collect();
+    rest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    rest.into_iter().map(|c| c.1).collect()
 }
 
 /// One part that runs a known script, against the lines mentioning it; with the other lines
 /// that run the same subcommand (or, for a part without one, mention the script).
-fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> (Found, Vec<(usize, u32)>) {
-    let mut cands: Vec<(u32, usize, u32)> = Vec::new();
-    let mut same_sub: Vec<(usize, u32)> = Vec::new();
+fn script_match(docs: &[&LineIndex], part: &str, names: &[String]) -> (Match<Line>, Vec<Line>) {
+    let mut cands: Vec<(u32, Line)> = Vec::new();
+    let mut same_sub: Vec<Line> = Vec::new();
     for name in names {
         let mut found: Vec<(usize, usize)> = Vec::new();
         for (d, doc) in docs.iter().enumerate() {
@@ -236,9 +205,9 @@ fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> (Found, Vec<(u
             let extra = flags_after(logical(d, l), name).difference(&ours).count().min(99) as u32;
             let score = prescription_score(part, name, logical(d, l)).0 * 100 + (99 - extra);
             let line = l as u32 + 1;
-            match cands.iter_mut().find(|c| c.1 == d && c.2 == line) {
+            match cands.iter_mut().find(|c| c.1 == (d, line)) {
                 Some(c) => c.0 = c.0.max(score),
-                None => cands.push((score, d, line)),
+                None => cands.push((score, (d, line))),
             }
         }
     }
@@ -249,8 +218,8 @@ fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> (Found, Vec<(u
 
 /// One plain part against shell command lines and inline code spans: same command word and
 /// subcommand, scored by shared flags; with the other lines that matched.
-fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Vec<String>)) -> (Found, Vec<(usize, u32)>) {
-    let mut cands: Vec<(u32, usize, u32)> = Vec::new();
+fn plain_match(docs: &[&LineIndex], (word, sub, flags): &(String, Option<String>, Vec<String>)) -> (Match<Line>, Vec<Line>) {
+    let mut cands: Vec<(u32, Line)> = Vec::new();
     for (d, doc) in docs.iter().enumerate() {
         for (l, text) in doc.lines.iter().enumerate() {
             let segs: Vec<&str> = if doc.is_shell(l) {
@@ -270,7 +239,7 @@ fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Ve
                 .map(|(_, s, f)| 2 + if s.is_some() { 4 } else { 0 } + f.iter().filter(|x| flags.contains(x)).count() as u32)
                 .max();
             if let Some(score) = best {
-                cands.push((score, d, l as u32 + 1));
+                cands.push((score, (d, l as u32 + 1)));
             }
         }
     }
@@ -284,13 +253,13 @@ fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Ve
 pub struct PartMatch {
     /// The simple command.
     pub part: String,
-    pub found: Found,
+    pub found: Match<Line>,
     /// For a part that runs a known script and landed: what the match rests on (see
     /// [`prescription_score`]); for a plain command, `command`.
     pub basis: Vec<String>,
     /// For a part that landed: the other lines it matched less well (same subcommand), best
     /// first. Shown so a reader can see what the line was chosen over.
-    pub others: Vec<(usize, u32)>,
+    pub others: Vec<Line>,
 }
 
 /// Every part of a command against `docs`.
@@ -302,12 +271,12 @@ pub struct Prescription {
 impl Prescription {
     /// The call's lines, one per part that landed (deduplicated), in part order: the first
     /// is primary.
-    pub fn lines(&self) -> Vec<(usize, u32)> {
+    pub fn lines(&self) -> Vec<Line> {
         let mut out = Vec::new();
         for p in &self.parts {
-            if let Found::Line(d, l) = p.found {
-                if !out.contains(&(d, l)) {
-                    out.push((d, l));
+            if let Match::One(at) = p.found {
+                if !out.contains(&at) {
+                    out.push(at);
                 }
             }
         }
@@ -316,38 +285,38 @@ impl Prescription {
 
     /// No part landed and at least one tied.
     pub fn tied(&self) -> bool {
-        self.lines().is_empty() && self.parts.iter().any(|p| matches!(p.found, Found::Tie(_)))
+        self.lines().is_empty() && self.parts.iter().any(|p| matches!(p.found, Match::Tie(_)))
     }
 
     /// The lines the first tied part tied between, when no part landed.
-    pub fn tied_lines(&self) -> Vec<(usize, u32)> {
+    pub fn tied_lines(&self) -> Vec<Line> {
         if !self.lines().is_empty() {
             return Vec::new();
         }
         self.parts
             .iter()
             .find_map(|p| match &p.found {
-                Found::Tie(v) => Some(v.clone()),
+                Match::Tie(v) => Some(v.clone()),
                 _ => None,
             })
             .unwrap_or_default()
     }
 
     /// The other lines the primary part matched less well ([`PartMatch::others`]).
-    pub fn primary_others(&self) -> Vec<(usize, u32)> {
-        self.parts.iter().find(|p| matches!(p.found, Found::Line(..))).map(|p| p.others.clone()).unwrap_or_default()
+    pub fn primary_others(&self) -> Vec<Line> {
+        self.parts.iter().find(|p| matches!(p.found, Match::One(_))).map(|p| p.others.clone()).unwrap_or_default()
     }
 
     /// The basis of the part that landed on the primary line.
     pub fn primary_basis(&self) -> Vec<String> {
-        self.parts.iter().find(|p| matches!(p.found, Found::Line(..))).map(|p| p.basis.clone()).unwrap_or_default()
+        self.parts.iter().find(|p| matches!(p.found, Match::One(_))).map(|p| p.basis.clone()).unwrap_or_default()
     }
 }
 
 /// Each part of `cmd` against the lines of `docs`. `scripts` are the script names
 /// (`scripts/x.py`, a path with a `/`) the steering knows: a part mentioning one is matched
 /// as a script command, any other as a plain command.
-pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription {
+pub fn prescribe(docs: &[&LineIndex], cmd: &str, scripts: &[String]) -> Prescription {
     let mut out = Prescription::default();
     for simple in Script::parse(cmd).parts {
         let part = simple.text.clone();
@@ -355,7 +324,7 @@ pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription
         let (found, basis, others) = if !names.is_empty() {
             let (found, others) = script_match(docs, &part, &names);
             let basis = match &found {
-                Found::Line(d, l) => names
+                Match::One((d, l)) => names
                     .iter()
                     .filter(|n| mentions_script(&docs[*d].logical[*l as usize - 1], n))
                     .map(|n| prescription_score(&part, n, &docs[*d].logical[*l as usize - 1]))
@@ -369,7 +338,7 @@ pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription
             match parse_simple(&simple) {
                 Some(simple) => {
                     let (found, others) = plain_match(docs, &simple);
-                    let basis = if matches!(found, Found::Line(..)) { vec!["command".to_string()] } else { Vec::new() };
+                    let basis = if matches!(found, Match::One(_)) { vec!["command".to_string()] } else { Vec::new() };
                     (found, basis, others)
                 }
                 None => continue,
@@ -380,49 +349,14 @@ pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription
     out
 }
 
-/// The constructs a call exhibits that make Claude Code always ask: [`shell::always_asks`]
-/// of the command, plus any kind whose reason text or code (`assigned-variable`) appears in
-/// `reason` (the denial message, the reason code).
-pub fn exhibited(cmd: &str, reason: &str) -> Vec<Ask> {
-    let mut out = shell::always_asks(cmd);
-    for kind in [
-        AskKind::AssignedVariable,
-        AskKind::MultiCd,
-        AskKind::CdCompoundWrite,
-        AskKind::CdCompoundRedirect,
-        AskKind::ProcessSubstitution,
-    ] {
-        if !out.iter().any(|a| a.kind == kind) && (reason.contains(kind.reason()) || reason.contains(kind.code())) {
-            out.push(Ask { kind, subject: String::new(), used_on: Vec::new() });
-        }
-    }
-    out
-}
-
-/// The `needs-approval` finding of a doc (`doc_asks`, as [`shell::doc_asks`] gives them)
-/// that predicted a call's denial: one of the call's `exhibited` constructs, of the same
-/// kind, on one of the call's `lines` in that doc, or (a variable) set on another line and
-/// used on one of them, or set under the same name the call sets. As `(line, ask)`: the line
-/// the finding is on (for a variable, where it is set). None when the call shows no such
-/// construct: a call written without it never inherits its line's finding.
-pub fn predicted_ask<'a>(exhibited: &[Ask], doc_asks: &'a [(usize, Ask)], lines: &[u32]) -> Option<&'a (usize, Ask)> {
-    let on_line = |(l, a): &(usize, Ask)| lines.contains(&(*l as u32)) || a.used_on.iter().any(|u| lines.contains(&(*u as u32)));
-    let same_var = |(_, a): &(usize, Ask)| {
-        a.kind == AskKind::AssignedVariable && exhibited.iter().any(|e| e.kind == a.kind && !e.subject.is_empty() && e.subject == a.subject)
-    };
-    let kinds: Vec<AskKind> = exhibited.iter().map(|e| e.kind).collect();
-    let cands = doc_asks.iter().filter(|x| kinds.contains(&x.1.kind));
-    // A finding tied to the call's lines first, then a variable of the same name.
-    let cands: Vec<&(usize, Ask)> = cands.collect();
-    cands.iter().copied().find(|x| on_line(x)).or_else(|| cands.iter().copied().find(|x| same_var(x)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attribute::ask::{exhibited, predicted_ask};
+    use crate::steering::shell::AskKind;
 
-    fn doc(md: &str) -> Doc {
-        Doc::markdown(md)
+    fn doc(md: &str) -> LineIndex {
+        LineIndex::markdown(md)
     }
 
     fn lines_of(p: &Prescription) -> Vec<u32> {

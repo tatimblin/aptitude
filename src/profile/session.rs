@@ -127,7 +127,7 @@ pub struct Session {
     pub steering_hash: Option<String>,
     /// Steering text the session saw, by [`text_hash`]: the content of each load, each
     /// injected SKILL.md body, each markdown `Read` result. What maps its line numbers onto
-    /// the working tree's ([`super::versions`]).
+    /// the working tree's ([`crate::attribute::versions`]).
     pub texts: HashMap<u64, String>,
 }
 

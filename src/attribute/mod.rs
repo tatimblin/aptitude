@@ -15,6 +15,30 @@
 //!
 //! Facts only: a call lands on a line only when that line is the unique best match; a tie
 //! lands nowhere ([`Match::Tie`]), never guessed.
+//!
+//! Which lines can match a call: those of the steering in context when the call was made
+//! ([`InContext`]). For `profile`: files from the session's `loads` (at their attachment's
+//! timestamp), a skill's `SKILL.md` after its `Skill` call, and a skill file after a read of
+//! it that ran; for run evidence, the installed skills' docs the same way. Each in the
+//! version the session saw ([`TextStore`]).
+//!
+//! Command lines are those inside a shell fence (`bash`, `sh`, `zsh`, `shell`, `console` or
+//! unlabeled), outside heredoc bodies, plus inline code spans of two or more words outside
+//! fences. YAML/JSON/other fences and heredoc bodies are data, in a doc and in a command.
+//!
+//! - **Bash.** [`command::prescribe`]: the command (heredoc bodies dropped) is split into
+//!   its simple commands (parts); each lands on its own unique best line. One that mentions
+//!   a script (a file of an in-context skill, or a `script`/`path` reference of an
+//!   in-context line; run evidence: a file of an installed skill) matches the lines
+//!   mentioning that script, command lines first, then inline code, then the rest, scored
+//!   by subcommand 4, each shared `--flag` 1, same shape 1, then fewer flags the line has
+//!   and the command lacks; flag values never count; a line continued with `\` is scored
+//!   as one. A subcommand that no candidate shares matches nothing. Any other part matches
+//!   command lines that run the same command word and subcommand, scored by shared flags.
+//! - **Read / Edit / Write / NotebookEdit / Glob / Grep.** [`paths::path_match`] of the
+//!   target path against the in-context refs.
+//! - **Skill.** Skipped: an invocation, not an action a line prescribes.
+//! - **Other tools.** Not considered.
 
 pub mod ask;
 pub mod command;

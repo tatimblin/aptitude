@@ -154,7 +154,7 @@ assertions are written against canonical names regardless of which agent produce
   JSON `{score, reasoning}` response, and evaluates against a threshold. CLI invocation is
   delegated to a grader agent passed in by the caller.
 
-### Steering (`src/steering/`, `src/lint/`, `src/experiment/`, `src/run/`, `src/trigger/`, `src/profile/`, `src/cli/`)
+### Steering (`src/steering/`, `src/attribute/`, `src/lint/`, `src/experiment/`, `src/run/`, `src/trigger/`, `src/profile/`, `src/cli/`)
 
 - **steering/** — the steering model: discovers sources (CLAUDE.md, rules, skills, settings),
   parses markdown into items with stable IDs (`<path>#<heading-slugs>/<fnv8>[.n]`), extracts
@@ -162,8 +162,14 @@ assertions are written against canonical names regardless of which agent produce
 - **lint/** — `diagnostic.rs` (Diagnostic, Rule trait), `engine.rs` (preset/extends/rules
   resolution with origins), YAML and script rules (user rules; opinions belong there, see
   `docs/rules.md`), inline ignores, text/JSON output, `diff.rs` (`--base` tree + git helpers);
-  `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence. `steering/prescribe.rs` is the one
-  "which steering line prescribed this command" function, used by run evidence and profile alike.
+  `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence.
+- **attribute/** — the one answer to "which steering line does this call / read / edge belong
+  to", used by run evidence and profile alike: `Match<T>` (`None`/`Tie`/`One`), `command.rs`
+  (a Bash command per part: basis, runners-up, ties), `ask.rs` (the `needs-approval` finding
+  that predicted a denial), `paths.rs` (refs, path/template matching, Bash reads, static edges),
+  `store.rs` (`TextStore`: every doc version a session saw, placed on the working tree),
+  `versions.rs` (logged text, else git; line diff), and `Attributor` + `InContext` (call,
+  path, edge, prediction; which docs are in context at a call).
 - **experiment/** — `coverage` (tests' `context:` → sources, fixture excludes), `edit`
   (removing one item → the workspace transform for the variant).
 - **run/** — `run`'s steering modes, each tested with stub runners: `store.rs` (ledger
@@ -177,8 +183,8 @@ assertions are written against canonical names regardless of which agent produce
   `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
   `trigger.min_should` / `trigger.max_should_not` breaches.
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
-  logs (skills listed/invoked, skill files opened); `session.rs` is the profile's view of a `Trace`; `versions.rs`
-  maps a session's line numbers onto the working tree (logged text, else git; line diff); `pprof.rs` writes
+  logs (skills listed/invoked, skill files opened); `session.rs` is the profile's view of a `Trace`; `attrib.rs`
+  tallies `attribute/`'s answers into rows (hot lines, reads, residency, edges, findings); `pprof.rs` writes
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
   names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report

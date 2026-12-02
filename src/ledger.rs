@@ -292,61 +292,13 @@ pub fn call_shape(call: &crate::parser::ToolCall) -> String {
     t.rsplit('/').next().unwrap_or(t).chars().take(60).collect()
 }
 
-const SCRIPT_EXTS: [&str; 8] = [".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".pl", ".bash"];
 
 /// The shape of a shell command, never its arguments: the first script it runs (by file
 /// name) plus its subcommand when the next word is one (`local_routine.py add`), else the
 /// first command word (`grep`). `, variable set` is appended when a statement assigns a
 /// shell variable.
 pub fn command_shape(cmd: &str) -> String {
-    fn unquote(t: &str) -> String {
-        t.chars().filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '`')).collect()
-    }
-    fn is_assign(t: &str) -> bool {
-        let Some((name, _)) = t.split_once('=') else { return false };
-        name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    }
-    fn base(w: &str) -> String {
-        w.rsplit('/').next().unwrap_or(w).to_string()
-    }
-    let statements: Vec<Vec<String>> = cmd
-        .split(['\n', ';', '|', '&'])
-        .map(|seg| seg.split_whitespace().map(unquote).filter(|w| !w.is_empty()).collect::<Vec<_>>())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let assigns = statements.iter().any(|w| {
-        let first = if w[0] == "export" { w.get(1).map(String::as_str).unwrap_or("") } else { w[0].as_str() };
-        is_assign(first)
-    });
-    let script = statements.iter().find_map(|words| {
-        words.iter().enumerate().find_map(|(i, w)| {
-            let b = base(w);
-            if is_assign(w) || !SCRIPT_EXTS.iter().any(|e| b.ends_with(e)) {
-                return None;
-            }
-            let sub = words.get(i + 1).filter(|n| {
-                n.starts_with(|c: char| c.is_ascii_lowercase())
-                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            });
-            Some(match sub {
-                Some(s) => format!("{b} {s}"),
-                None => b,
-            })
-        })
-    });
-    let mut shape = script.unwrap_or_else(|| {
-        statements
-            .iter()
-            .flatten()
-            .find(|w| !is_assign(w) && w.as_str() != "export")
-            .map(|w| base(w))
-            .unwrap_or_default()
-    });
-    if assigns {
-        shape.push_str(", variable set");
-    }
-    shape
+    crate::command::Script::parse(cmd).shape()
 }
 
 /// Token usage of one run, by kind, summed over API calls (deduplicated by message id),

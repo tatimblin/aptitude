@@ -127,6 +127,10 @@ assertions are written against canonical names regardless of which agent produce
   reasons::code), text }`. `derive.rs` holds what readers take from it (`usage`,
   `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, ...);
   `Trace::tool_calls` is the assertions' view. Kiro gets `Trace::from_calls` (no outcomes).
+- **command/** — The one shell lexer: `Script::parse(cmd)` (quotes, escapes, heredoc bodies
+  as data, `\` continuations, `;` `&&` `||` `|` `&`, subshells, `{ ...; }` groups, `$(...)` and
+  backticks, redirects) gives `Simple` commands with spans; `shape()` is the ledger's denial
+  shape. Prescription, `needs-approval`, refs, `shell_reads`, profile's reads/execs use it.
 - **parser.rs** — `ToolCall { name, params, timestamp, id, outcome, agent }` (`ToolOutcome`
   `Success`/`Error`/`Denied`, `AgentRef`), a projection of the `Trace`; `parse_jsonl_*` and
   `parse_line_internal` (streaming) decode through `trace/`.
@@ -162,7 +166,8 @@ assertions are written against canonical names regardless of which agent produce
   "which steering line prescribed this command" function, used by run evidence and profile alike.
 - **experiment/** — `coverage` (tests' `context:` → sources, fixture excludes), `edit`
   (removing one item → the workspace transform for the variant).
-- **run/** — `run`'s steering modes, each tested with stub runners: `variant.rs`
+- **run/** — `run`'s steering modes, each tested with stub runners: `store.rs` (ledger
+  reuse: `Store`, `Steering`, `inputs`), `variant.rs`
   (`--without`: three arms, labels from `stats::measured_label`, ledger reuse with model
   resolution and partial top-up, `--list-tests` plan, assertion overlap as information),
   `triggers.rs` (trigger files as a test kind, `TriggerConfig` thresholds/siblings,

@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(ix.heading_path(13), [(1, 1), (2, 11)]);
     }
 
-    /// Where the old classifiers disagreed (`shell::fenced_lines`, `prescribe::line_kinds`,
+    /// Where the old classifiers disagreed (the former `shell::fenced_lines`, `prescribe::line_kinds`,
     /// `attrib::heading_path`, `prescribe::Doc`'s top-level-only `code`), the index keeps
     /// the markdown parser's view.
     #[test]

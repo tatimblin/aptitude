@@ -2,8 +2,9 @@
 //! by `lint` (the `needs-approval` rule: commands steering tells the agent to run) and run
 //! evidence (commands the agent ran and was denied).
 //!
-//! - [`fenced_lines`] / [`shell_blocks`]: the commands in a markdown file's fenced shell
-//!   blocks (comments, heredoc bodies and `console` output skipped, `\` continuations joined).
+//! - [`shell_blocks`]: the commands in a markdown file's fenced shell blocks (fences per
+//!   [`LineIndex`]; comments, heredoc bodies and `console` output skipped, `\` continuations
+//!   joined).
 //! - [`simple_commands`]: a command split at `;`, `&&`, `||`, `|`, `&` and newlines, outside
 //!   quotes and parentheses.
 //! - [`always_asks`] / [`block_asks`]: the constructs Claude Code asks approval for whatever
@@ -18,62 +19,10 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::parser::ToolCall;
+use crate::steering::markdown::{LineIndex, SHELL_LANGS};
 
 /// The Claude Code version the [`AskKind`] reasons were read from.
 pub const CLAUDE_VERSION: &str = "2.1.334";
-
-/// One line inside a fenced code block of a markdown file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FencedLine {
-    /// 1-based line in the file.
-    pub line: usize,
-    /// The fence's info string, first word, lower-cased (`""` when unlabeled).
-    pub lang: String,
-    /// Index of the block in the file (0-based).
-    pub block: usize,
-    /// The line as written.
-    pub text: String,
-}
-
-/// Every line inside a fenced code block (```` ``` ```` or `~~~`, three or more; a fence
-/// closes on a line of the same marker, at least as long, and nothing else).
-pub fn fenced_lines(text: &str) -> Vec<FencedLine> {
-    let mut out = Vec::new();
-    let mut fence: Option<(String, String)> = None;
-    let mut block = 0;
-    for (i, line) in text.lines().enumerate() {
-        let t = line.trim_start();
-        let marker: String = t.chars().take_while(|c| *c == '`' || *c == '~').collect();
-        if marker.len() >= 3 {
-            match &fence {
-                None => {
-                    let lang = t[marker.len()..]
-                        .split(|c: char| c.is_whitespace() || c == '{' || c == ',')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    fence = Some((marker, lang));
-                    continue;
-                }
-                Some((open, _)) if marker.starts_with(open.as_str()) && t.trim() == marker => {
-                    fence = None;
-                    block += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some((_, lang)) = &fence {
-            out.push(FencedLine { line: i + 1, lang: lang.clone(), block, text: line.to_string() });
-        }
-    }
-    out
-}
-
-/// Fence labels whose lines are shell commands (unlabeled blocks too).
-pub fn is_shell_lang(lang: &str) -> bool {
-    matches!(lang, "" | "bash" | "sh" | "zsh" | "shell" | "console" | "shellsession" | "shell-session")
-}
 
 /// A command a fenced shell block tells the agent to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,39 +36,37 @@ pub struct BlockCommand {
 /// The commands of each fenced shell block of a markdown file, in order. Skipped: comment
 /// lines, heredoc bodies, `console` lines without a `$ ` prompt (output), directory trees.
 pub fn shell_blocks(text: &str) -> Vec<Vec<BlockCommand>> {
-    let lines = fenced_lines(text);
+    let ix = LineIndex::markdown(text);
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let block = lines[i].block;
-        let end = lines[i..].iter().position(|l| l.block != block).map_or(lines.len(), |p| i + p);
-        let group = &lines[i..end];
-        i = end;
-        if !is_shell_lang(&group[0].lang) {
+    for f in ix.fences.iter().filter(|f| SHELL_LANGS.contains(&f.lang.as_str())) {
+        let group: Vec<(usize, &str)> = f.body().map(|l| (l as usize, ix.lines[l as usize - 1].as_str())).collect();
+        if group.is_empty() {
             continue;
         }
-        let joined: Vec<&str> = group.iter().map(|l| l.text.as_str()).collect();
+        let joined: Vec<&str> = group.iter().map(|l| l.1).collect();
         if crate::steering::is_layout_tree(&joined.join("\n")) {
             continue;
         }
-        out.push(block_commands(group));
+        out.push(block_commands(&f.lang, &group));
     }
     out
 }
 
-fn block_commands(group: &[FencedLine]) -> Vec<BlockCommand> {
-    let console = matches!(group[0].lang.as_str(), "console" | "shellsession" | "shell-session");
+/// The commands of one shell fence's body, `(1-based line, text)` per line.
+fn block_commands(lang: &str, group: &[(usize, &str)]) -> Vec<BlockCommand> {
+    // A transcript: lines without a `$ ` prompt are output.
+    let console = matches!(lang, "console" | "shellsession" | "shell-session" | "terminal");
     let mut out = Vec::new();
     let mut heredoc: Option<String> = None;
     let mut pending: Option<BlockCommand> = None;
-    for l in group {
+    for &(line, text) in group {
         if let Some(delim) = &heredoc {
-            if l.text.trim() == delim {
+            if text.trim() == delim {
                 heredoc = None;
             }
             continue;
         }
-        let mut t = l.text.trim();
+        let mut t = text.trim();
         if pending.is_none() {
             match t.strip_prefix("$ ") {
                 Some(rest) => t = rest.trim_start(),
@@ -141,7 +88,7 @@ fn block_commands(group: &[FencedLine]) -> Vec<BlockCommand> {
                 p.text.push_str(code);
                 p
             }
-            None => BlockCommand { line: l.line, text: code.to_string() },
+            None => BlockCommand { line, text: code.to_string() },
         };
         if cont {
             pending = Some(cmd);
@@ -634,6 +581,16 @@ mod tests {
         let md = "```bash\nSKILL_DIR=/abs/path   # this skill's directory\n```\n\ntext\n\n```bash\npython3 \"$SKILL_DIR\"/x.py\n```\n";
         let asks = doc_asks(md);
         assert_eq!((asks[0].0, asks[0].1.used_on.as_slice()), (2, &[8][..]));
+    }
+
+    #[test]
+    fn terminal_fences_are_transcripts_and_info_strings_stop_at_braces() {
+        // `terminal` is shell (prescription always had it): `$ ` lines run, the rest is output.
+        let asks = doc_asks("```terminal\n$ cd a && cd b\ncd c && cd d\n```\n");
+        assert_eq!(asks.iter().map(|(l, a)| (*l, a.kind.code())).collect::<Vec<_>>(), [(2, "multi-cd")]);
+        let blocks = shell_blocks("```bash{1}\nmake\n```\n\n```\n```\n");
+        assert_eq!(blocks.len(), 1, "an empty fence holds no block");
+        assert_eq!((blocks[0][0].line, blocks[0][0].text.as_str()), (2, "make"));
     }
 
     #[test]

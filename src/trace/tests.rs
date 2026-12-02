@@ -104,8 +104,8 @@ fn listing_injection_and_max_turns() {
 #[test]
 fn usage_once_per_message() {
     let t = read("trigger/usage-dedupe.jsonl");
-    assert_eq!(t.total_tokens(), 1112 + 2008);
-    assert_eq!(read("claude-2.1.332/load/usage.jsonl").total_tokens(), 23342);
+    assert_eq!(t.usage().total(), 1112 + 2008);
+    assert_eq!(read("claude-2.1.332/load/usage.jsonl").usage().total(), 23342);
 }
 
 #[test]
@@ -142,9 +142,9 @@ fn a_message_repeated_in_a_subagent_log() {
     };
     let sub = SubagentLog { id: "s".into(), text: msg("m1") + &msg("m2"), ..Default::default() };
     let t = decode_claude(&(msg("m1") + &msg("m1")), Some(&[sub]));
-    // Usage counts it once per log, tokens and API calls once.
+    // Usage counts it once per log, API calls once.
     assert_eq!(t.usage().input, 30);
-    assert_eq!(t.total_tokens(), 30);
+    assert_eq!(t.usage().total(), 45);
     assert_eq!(t.api_calls(), 2);
 }
 

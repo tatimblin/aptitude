@@ -42,7 +42,7 @@ pub struct RunEvidence {
     pub skills_invoked: Vec<String>,
     /// Skill names from the `skill_listing` attachments, in order, deduplicated.
     pub listed: Vec<String>,
-    /// Tokens used (input + cache creation + cache read + output), deduplicated by message id.
+    /// Raw tokens of the main session log ([`crate::ledger::Usage::total`]).
     pub tokens: u64,
     /// The run hit `--max-turns` (a normal stop, not a failure).
     pub max_turns_reached: bool,
@@ -98,12 +98,7 @@ pub(crate) struct LogScan {
 /// are skipped.
 pub(crate) fn scan_log(log: &str) -> LogScan {
     let t = crate::trace::decode_claude(log, Some(&[]));
-    LogScan { listed: t.listed(), tokens: t.total_tokens(), max_turns_reached: t.max_turns_reached() }
-}
-
-/// Total tokens of a session log, deduplicated by `message.id`.
-pub fn session_tokens(log: &str) -> u64 {
-    scan_log(log).tokens
+    LogScan { listed: t.listed(), tokens: t.usage().total(), max_turns_reached: t.max_turns_reached() }
 }
 
 /// The listed names that are Claude Code built-ins.
@@ -209,8 +204,8 @@ mod tests {
     #[test]
     fn tokens_dedupe_by_message_id() {
         // msg_A (repeated): 2+100+1000+10; msg_B: 3+0+2000+5.
-        assert_eq!(session_tokens(&fixture("trigger/usage-dedupe.jsonl")), 1112 + 2008);
+        assert_eq!(scan_log(&fixture("trigger/usage-dedupe.jsonl")).tokens, 1112 + 2008);
         // usage.jsonl: one line, 2 + 11782 + 11416 + 142.
-        assert_eq!(session_tokens(&fixture("claude-2.1.332/load/usage.jsonl")), 23342);
+        assert_eq!(scan_log(&fixture("claude-2.1.332/load/usage.jsonl")).tokens, 23342);
     }
 }

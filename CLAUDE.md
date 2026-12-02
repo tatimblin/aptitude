@@ -125,7 +125,7 @@ assertions are written against canonical names regardless of which agent produce
   `Trace { meta, events, texts }`: `Event::{Call, Load, Listing, Api, Prompt, Compaction,
   Injected, MaxTurns}`, calls with `Outcome { status, decided_by, reason_code (refined by
   reasons::code), text }`. `derive.rs` holds what readers take from it (`usage`,
-  `total_tokens`, `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, ...);
+  `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, ...);
   `Trace::tool_calls` is the assertions' view. Kiro gets `Trace::from_calls` (no outcomes).
 - **parser.rs** — `ToolCall { name, params, timestamp, id, outcome, agent }` (`ToolOutcome`
   `Success`/`Error`/`Denied`, `AgentRef`), a projection of the `Trace`; `parse_jsonl_*` and

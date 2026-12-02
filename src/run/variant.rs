@@ -128,7 +128,7 @@ pub struct RunRecord {
     /// Every assertion passed.
     pub passed: bool,
     pub assertions: Vec<AssertionResult>,
-    /// Session tokens (deduplicated by message id), when the log was readable.
+    /// Raw tokens of the main session log ([`ledger::Usage::total`]), when it was readable.
     pub tokens: Option<u64>,
     /// Whether an installed skill was invoked (`None`: not recorded or not applicable).
     #[serde(default)]
@@ -138,7 +138,7 @@ pub struct RunRecord {
 impl RunRecord {
     /// Summarize a report (reads its session log for the token count).
     pub fn from_report(report: &TestReport) -> Self {
-        let tokens = read_log(report).map(|log| crate::trigger::session_tokens(&log));
+        let tokens = read_log(report).map(|log| ledger::Usage::from_log(&log).total());
         RunRecord {
             passed: report.passed(),
             assertions: report

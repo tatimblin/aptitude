@@ -257,7 +257,7 @@ pub struct Evidence {
     /// Of `unused_allow_rules`, the ones that matched only denied calls.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_rules_only_denied: Vec<String>,
-    /// Total tokens, deduplicated by message id (main session and subagents).
+    /// Raw tokens ([`crate::ledger::Usage::total`], main session and subagents).
     pub tokens: Option<u64>,
 }
 
@@ -618,7 +618,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
 
     let mut ev = Evidence {
         skills_installed: input.skills.iter().map(|s| s.name.clone()).collect(),
-        tokens: trace.map(crate::trace::Trace::total_tokens),
+        tokens: trace.map(|t| t.usage().total()),
         ..Default::default()
     };
     for call in input.calls {

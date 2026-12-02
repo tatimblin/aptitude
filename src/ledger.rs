@@ -346,7 +346,7 @@ impl Usage {
     }
 
     /// Raw sum of every kind (the v1 `tokens` value).
-    pub fn raw(&self) -> u64 {
+    pub fn total(&self) -> u64 {
         self.parts().iter().sum()
     }
 
@@ -905,7 +905,7 @@ mod tests {
         .join("\n");
         let u = Usage::from_log(&log);
         assert_eq!(u, Usage { input: 12, cache_read: 20000, cache_write_5m: 400, cache_write_1h: 1000, output: 120 });
-        assert_eq!(u.raw(), 21532);
+        assert_eq!(u.total(), 21532);
         // 12 + 2000 + 500 + 2000 + 600
         assert_eq!(u.weighted(None), 5112);
         assert_eq!(

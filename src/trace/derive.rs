@@ -21,20 +21,6 @@ impl Trace {
         out
     }
 
-    /// Input (cached or not), cache-write and output tokens of the API calls, once per
-    /// message (in the first log file that has its usage).
-    pub fn total_tokens(&self) -> u64 {
-        let mut seen = std::collections::HashSet::new();
-        self.events
-            .iter()
-            .filter_map(|e| match e {
-                Event::Api(a) => a.usage.as_ref().filter(|_| a.msg_id.as_ref().is_none_or(|id| seen.insert(id))),
-                _ => None,
-            })
-            .map(|u| u.input + u.cache_write + u.cache_read + u.output)
-            .sum()
-    }
-
     fn api_usage(&self) -> impl Iterator<Item = &super::TokenCounts> {
         self.events.iter().filter_map(|e| match e {
             Event::Api(a) => a.usage.as_ref(),

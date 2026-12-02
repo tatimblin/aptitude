@@ -64,10 +64,11 @@ use serde_json::Value;
 use super::measure::{is_build_artifact, Context, PathMap};
 use super::session::{skill_body, text_hash, Call, Session};
 use super::versions::{epoch, line_map, skill_version, History, Via};
-use crate::steering::prescribe::{line_kinds, logical_lines, mentions_script, prescribe, split_commands, strip_heredocs, DocRef};
+use crate::steering::markdown::LineIndex;
+use crate::steering::prescribe::{mentions_script, prescribe, split_commands, strip_heredocs, DocRef};
 use crate::steering::shell::Ask;
 use crate::parser::ToolOutcome;
-use crate::steering::{ItemKind, RefKind, SourceKind};
+use crate::steering::{RefKind, SourceKind};
 use crate::trigger::detect::skill_matches;
 
 /// Labels shared by every sample of one session (pprof string labels).
@@ -304,17 +305,8 @@ struct Src {
     tokens: u32,
     /// Repo-relative directory of the owning skill.
     skill_dir: Option<PathBuf>,
-    /// The file's lines (empty if unreadable).
-    lines: Vec<String>,
-    /// Per line: inside a code block.
-    code: Vec<bool>,
-    /// Per line: a command line, inside a shell fence (`bash`, `sh`, `zsh`, `shell`,
-    /// `console` or unlabeled) and not in a heredoc body.
-    shell: Vec<bool>,
-    /// Per line: a markdown heading.
-    heading: Vec<bool>,
-    /// Per line: the line joined with its `\\` continuation lines.
-    logical: Vec<String>,
+    /// The file's lines, classified (empty if unreadable).
+    idx: LineIndex,
     /// `(line, repo-relative candidate paths)` of each `path`/`script` ref.
     refs: Vec<(u32, Vec<String>)>,
     /// Per entry of `refs`: the candidates that are templates (`rules/YYYY-MM-DD.xml`,
@@ -332,7 +324,7 @@ struct Src {
 impl Src {
     /// The lines as [`prescribe`] reads them.
     fn doc(&self) -> DocRef<'_> {
-        DocRef { lines: &self.lines, logical: &self.logical, shell: &self.shell, code: &self.code }
+        &self.idx
     }
 }
 
@@ -361,21 +353,11 @@ fn make_src(
     text: &str,
     items: &[&crate::steering::Item],
 ) -> Src {
-    let lines: Vec<String> = text.lines().map(String::from).collect();
-    let mut code = vec![false; lines.len()];
-    let (shell, heading) = line_kinds(text, lines.len());
-    let logical = logical_lines(&lines);
+    let idx = LineIndex::markdown(text);
     let mut refs = Vec::new();
     let mut templates = Vec::new();
     let mut dir_ref = Vec::new();
     for it in items {
-        if it.kind == ItemKind::Code {
-            for l in it.lines.0..=it.lines.1 {
-                if let Some(c) = code.get_mut(l as usize - 1) {
-                    *c = true;
-                }
-            }
-        }
         for r in it.refs.iter().filter(|r| matches!(r.kind, RefKind::Path | RefKind::Script)) {
             let v = r.value.trim_start_matches("./");
             let mut cands = Vec::new();
@@ -413,11 +395,7 @@ fn make_src(
         kind,
         tokens,
         skill_dir,
-        lines,
-        code,
-        shell,
-        heading,
-        logical,
+        idx,
         refs,
         templates,
         dir_ref,
@@ -642,7 +620,7 @@ impl<'a> Index<'a> {
         let item_refs: Vec<&crate::steering::Item> = items.iter().collect();
         let mut src = make_src(self.ctx, &rel, b.kind, b.tokens, b.skill_dir.clone(), &full, &item_refs);
         let old: Vec<&str> = text.lines().collect();
-        let cur: Vec<&str> = b.lines.iter().map(String::as_str).collect();
+        let cur: Vec<&str> = b.idx.lines.iter().map(String::as_str).collect();
         let mut to_current = vec![None; start as usize - 1];
         to_current.extend(line_map(&old, &cur));
         let known = start..=(start + old.len() as u32).saturating_sub(1);
@@ -693,7 +671,7 @@ impl<'a> Index<'a> {
             if !skill {
                 return self.variant(base, t, 1, Via::Logged);
             }
-            let current = self.srcs[base].lines.join("\n");
+            let current = self.srcs[base].idx.lines.join("\n");
             let (text, start) = skill_version(&mut self.history, &key, hash, t, &current);
             return self.variant(base, &text, start, Via::Logged);
         }
@@ -712,7 +690,7 @@ impl<'a> Index<'a> {
         let agrees = |v: usize| {
             let src = &self.srcs[v];
             !matches!(src.version, Version::Unknown)
-                && text.lines().enumerate().all(|(k, l)| src.lines.get(off + k).is_some_and(|c| c.trim_end() == l.trim_end()))
+                && text.lines().enumerate().all(|(k, l)| src.idx.lines.get(off + k).is_some_and(|c| c.trim_end() == l.trim_end()))
         };
         if let Some(v) = known.filter(|&v| agrees(v)) {
             return v;
@@ -758,13 +736,13 @@ impl<'a> Index<'a> {
                     Some(c) => Place::Line(c, Some(*via)),
                     None => {
                         let base = &self.srcs[src.base];
-                        let heading = heading_path(src, l)
+                        let heading = src.idx.heading_path(l)
                             .iter()
                             .rev()
                             .filter(|&&(_, h)| h != l)
                             .find_map(|&(_, h)| at(h))
-                            .map(|c| (c, base.lines.get(c as usize - 1).map_or("", |t| t.trim()).to_string()));
-                        let text = src.lines.get(l as usize - 1).map_or("", |t| t.trim()).to_string();
+                            .map(|c| (c, base.idx.lines.get(c as usize - 1).map_or("", |t| t.trim()).to_string()));
+                        let text = src.idx.lines.get(l as usize - 1).map_or("", |t| t.trim()).to_string();
                         Place::Removed { heading, text, via: *via }
                     }
                 }
@@ -943,7 +921,7 @@ fn path_match(ix: &Index, active: &[usize], target: &str, s: &Session) -> Match 
     for &a in active {
         let src = &ix.srcs[a];
         for (k, (line, paths)) in src.refs.iter().enumerate() {
-            if src.dir_ref[k] && src.heading.get(*line as usize - 1).copied().unwrap_or(false) {
+            if src.dir_ref[k] && src.idx.is_heading(*line as usize - 1) {
                 continue;
             }
             let score = if paths.iter().any(|p| p == form) {
@@ -966,30 +944,13 @@ fn path_match(ix: &Index, active: &[usize], target: &str, s: &Session) -> Match 
 /// section holds none or several of them.
 fn section_pick(ix: &Index, hot: (usize, u32), tied: &[(usize, u32)]) -> Option<(usize, u32)> {
     let (a, l) = hot;
-    let &(level, head) = heading_path(&ix.srcs[a], l).last()?;
+    let &(level, head) = ix.srcs[a].idx.heading_path(l).last()?;
     let inside: Vec<(usize, u32)> =
-        tied.iter().copied().filter(|&(b, t)| b == a && heading_path(&ix.srcs[a], t).contains(&(level, head))).collect();
+        tied.iter().copied().filter(|&(b, t)| b == a && ix.srcs[a].idx.heading_path(t).contains(&(level, head))).collect();
     match inside[..] {
         [one] => Some(one),
         _ => None,
     }
-}
-
-/// The enclosing markdown headings of line `l` (1-based) in `src`: `(level, line)`, outermost
-/// first. Lines inside code blocks are never headings.
-fn heading_path(src: &Src, l: u32) -> Vec<(usize, u32)> {
-    let mut path: Vec<(usize, u32)> = Vec::new();
-    for (i, text) in src.lines.iter().enumerate().take(l as usize) {
-        if src.code.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let level = text.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&level) && text[level..].starts_with(' ') {
-            path.retain(|&(lv, _)| lv < level);
-            path.push((level, i as u32 + 1));
-        }
-    }
-    path
 }
 
 /// For lines tied in one source: the line of the deepest heading enclosing them all, if any.
@@ -999,9 +960,9 @@ fn common_heading(ix: &Index, tied: &[(usize, u32)]) -> Option<(usize, u32)> {
     if rest.iter().any(|&(b, _)| b != a) {
         return None;
     }
-    let mut common = heading_path(&ix.srcs[a], first);
+    let mut common = ix.srcs[a].idx.heading_path(first);
     for &(_, l) in rest {
-        let p = heading_path(&ix.srcs[a], l);
+        let p = ix.srcs[a].idx.heading_path(l);
         let n = common.iter().zip(&p).take_while(|(x, y)| x == y).count();
         common.truncate(n);
     }
@@ -1124,11 +1085,11 @@ impl Walk<'_> {
             }
         }
         if !c.subagent {
-            let covered = u64::from(range.end().saturating_sub(*range.start()) + 1).min(src.lines.len() as u64);
-            let tokens = if src.lines.is_empty() {
+            let covered = u64::from(range.end().saturating_sub(*range.start()) + 1).min(src.idx.lines.len() as u64);
+            let tokens = if src.idx.lines.is_empty() {
                 u64::from(src.tokens)
             } else {
-                u64::from(src.tokens) * covered / src.lines.len() as u64
+                u64::from(src.tokens) * covered / src.idx.lines.len() as u64
             };
             add_residency(out, &src.key, tokens, calls_resident(self.s, &c.ts));
         }
@@ -1248,7 +1209,7 @@ fn attribute_one(ix: &mut Index, s: &Session, out: &mut Attribution) {
                             }
                             None => w.view_of(ix, base),
                         };
-                        let range = read_range(c, ix.srcs[i].lines.len());
+                        let range = read_range(c, ix.srcs[i].idx.lines.len());
                         w.read(ix, out, c, i, range, &t);
                     }
                 }
@@ -1258,7 +1219,7 @@ fn attribute_one(ix: &mut Index, s: &Session, out: &mut Attribution) {
                     let t = abs(&p);
                     if let Some(base) = ix.source_of(&t, s) {
                         let i = w.view_of(ix, base);
-                        let range = line_range(off, lim, ix.srcs[i].lines.len());
+                        let range = line_range(off, lim, ix.srcs[i].idx.lines.len());
                         w.read(ix, out, c, i, range, &t);
                     }
                 }

@@ -167,6 +167,45 @@ impl Attributor {
         p
     }
 
+    /// Version `v` of doc `base`, which a session logged with content hash `hash` (`texts`:
+    /// its logged texts), enters context `cx` ([`TextStore::logged`]). Returns the version.
+    pub fn load(&mut self, cx: &mut InContext, base: usize, hash: u64, texts: &HashMap<u64, String>) -> usize {
+        let v = self.store.logged(base, hash, texts);
+        cx.set_view(&self.store, base, v);
+        cx.activate(v);
+        v
+    }
+
+    /// The version of `base` the session of `cx` (begun at `start`, an ISO timestamp) has,
+    /// found from git when it logged none ([`TextStore::untold`]).
+    pub fn view_of(&mut self, cx: &mut InContext, base: usize, start: Option<&str>) -> usize {
+        if let Some(&v) = cx.view.get(&base) {
+            return v;
+        }
+        let v = match start.and_then(versions::epoch) {
+            Some(start) => {
+                let file = self.root.join(&self.store.docs[base].key);
+                self.store.untold(base, start, &file)
+            }
+            None => base,
+        };
+        cx.view.insert(base, v);
+        v
+    }
+
+    /// The version of `base` a successful Read showed: `shown` (`(first line, text)`) when
+    /// the log has the text ([`TextStore::read_version`]), else [`Self::view_of`].
+    pub fn read_view(&mut self, cx: &mut InContext, base: usize, shown: Option<(u32, &str)>, start: Option<&str>) -> usize {
+        match shown {
+            Some((first, text)) => {
+                let v = self.store.read_version(base, cx.view.get(&base).copied(), first, text);
+                cx.set_view(&self.store, base, v);
+                v
+            }
+            None => self.view_of(cx, base, start),
+        }
+    }
+
     /// A path tool's target (`form`, repo-relative) against the refs of the `active` docs
     /// ([`paths::path_match`]).
     pub fn path(&self, active: &[usize], form: &str) -> Match<Line> {

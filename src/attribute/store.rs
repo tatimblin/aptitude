@@ -16,7 +16,7 @@ use super::versions::{line_map, skill_version, History, Via};
 use crate::profile::session::{skill_body, text_hash};
 use crate::steering::markdown::LineIndex;
 use crate::steering::shell::Ask;
-use crate::steering::SourceKind;
+use crate::steering::{SkillDir, SourceKind, SteeringModel};
 
 /// Which version of a doc a [`Doc`] is.
 #[derive(Debug, Clone)]
@@ -112,6 +112,38 @@ impl TextStore {
     /// An empty store whose versions' refs resolve in the repo at `root` (`profile`).
     pub fn with_refs(root: &Path, resolver: crate::steering::refs::Resolver) -> Self {
         TextStore { refs: Some(RefsCx { root: root.to_path_buf(), resolver }), ..Self::default() }
+    }
+
+    /// The steering of the repo at `root`: `model`'s sources but those `skip` drops, with
+    /// their refs, each skill's files on its SKILL.md, and git history at `root`.
+    pub fn steering(root: &Path, model: &SteeringModel, skills: &[SkillDir], skip: impl Fn(&Path) -> bool) -> Self {
+        let resolver = crate::steering::refs::Resolver::new(
+            root,
+            skills.iter().map(|d| d.name.clone()).collect(),
+            skills.iter().map(|d| d.dir.clone()).collect(),
+        );
+        let mut store = TextStore::with_refs(root, resolver);
+        for s in model.sources.iter().filter(|s| !skip(&s.path)) {
+            let skill_dir = skills.iter().find(|d| s.path.starts_with(&d.dir)).map(|d| d.dir.clone());
+            let text = std::fs::read_to_string(root.join(&s.path)).unwrap_or_default();
+            let items: Vec<&crate::steering::Item> = model.items.iter().filter(|i| i.source == s.path).collect();
+            let refs = Refs::of(root, &s.path, skill_dir.as_deref(), &items);
+            let key = s.path.to_string_lossy().into_owned();
+            let git = (root.to_path_buf(), key.clone());
+            store.add(DocSpec { key, kind: s.kind, tokens: s.tokens, skill_dir, git }, &text, refs);
+        }
+        // Skill files, relative to the skill dir, on each skill's SKILL.md.
+        let all: Vec<(String, Option<PathBuf>)> = store.docs.iter().map(|d| (d.key.clone(), d.skill_dir.clone())).collect();
+        for d in store.docs.iter_mut().filter(|d| d.kind == SourceKind::Skill) {
+            let Some(sd) = d.skill_dir.clone() else { continue };
+            d.skill_files = all
+                .iter()
+                .filter(|(_, dir)| dir.as_ref() == Some(&sd))
+                .filter_map(|(k, _)| Path::new(k).strip_prefix(&sd).ok().map(|p| p.to_string_lossy().into_owned()))
+                .filter(|r| r != "SKILL.md")
+                .collect();
+        }
+        store
     }
 
     /// Add the working tree's version of a doc: `text`, with `refs`. Returns its index.

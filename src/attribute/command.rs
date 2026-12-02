@@ -187,8 +187,8 @@ fn script_match(docs: &[&LineIndex], part: &str, names: &[String]) -> (Match<Lin
             }
         }
         // Prescriptions first: shell command lines, then inline code, then the rest.
-        let top = found.iter().map(|&(d, l)| code_tier(&docs[d], l, name)).max().unwrap_or(0);
-        found.retain(|&(d, l)| code_tier(&docs[d], l, name) == top);
+        let top = found.iter().map(|&(d, l)| code_tier(docs[d], l, name)).max().unwrap_or(0);
+        found.retain(|&(d, l)| code_tier(docs[d], l, name) == top);
         let logical = |d: usize, l: usize| docs[d].logical[l].as_str();
         if let Some(sub) = subcommand_after(part, name) {
             if !found.iter().any(|&(d, l)| subcommand_after(logical(d, l), name).as_ref() == Some(&sub)) {

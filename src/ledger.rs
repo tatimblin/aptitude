@@ -529,13 +529,7 @@ pub fn price_label(model_id: Option<&str>) -> String {
 /// The model id of a session JSONL text: the first assistant `message.model` that is not a
 /// placeholder (`<synthetic>`).
 pub fn model_of_log(text: &str) -> Option<String> {
-    text.lines().filter(|l| l.contains("\"assistant\"")).find_map(|l| {
-        let v: serde_json::Value = serde_json::from_str(l).ok()?;
-        if v.get("type")?.as_str()? != "assistant" {
-            return None;
-        }
-        v.pointer("/message/model")?.as_str().filter(|m| !m.starts_with('<')).map(str::to_string)
-    })
+    crate::trace::decode_claude(text, Some(&[])).meta.model_id
 }
 
 /// `<root>/.aptitude/runs.jsonl`.

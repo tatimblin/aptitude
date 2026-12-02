@@ -18,12 +18,12 @@ path = "src/main.rs"
 
 [features]
 default = ["yaml", "kiro"]
-yaml = ["dep:serde_yaml"]
+yaml = ["dep:serde_yaml", "dep:flate2"]
 kiro = ["dep:rusqlite"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = { version = "0.9", optional = true }
 thiserror = "1"
 clap = { version = "4", features = ["derive"] }
@@ -32,12 +32,10 @@ regex = "1"
 dirs = "5"
 anyhow = "1"
 walkdir = "2"
-tokio = { version = "1", features = ["process", "rt-multi-thread", "macros", "io-util"] }
-futures = "0.3"
-async-trait = "0.1"
 rusqlite = { version = "0.31", features = ["bundled"], optional = true }
 uuid = { version = "1.29.3", features = ["v4"] }
 tempfile = "3"
+flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 proptest = "1"

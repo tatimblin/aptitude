@@ -33,14 +33,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use async_trait::async_trait;
 
 use crate::parser::ToolCall;
 
-pub use harness::{AgentHarness, AgentType, ExecutionOutput, NormalizedResult};
+pub use harness::{parse_agent_type, AgentHarness, AgentType, ExecutionOutput, NormalizedResult};
 
 // Re-export Claude session helpers for streaming module
 pub(crate) use claude::{build_claude_command, SessionLocator, SESSION_FILE_GRACE};
+pub use claude::claude_version;
 
 // =========================================================================
 // Agent trait and execution types
@@ -58,6 +58,72 @@ pub struct ExecutionConfig {
     /// Each adapter maps these onto its own CLI flags; `options.extra_args`
     /// are appended after `extra_args`.
     pub options: AgentOptions,
+    /// Environment variables set on the agent process (in addition to the inherited ones).
+    pub env: Vec<(String, String)>,
+}
+
+/// Prompt-cache TTL for agent runs: `run.cache_ttl` in `.aptitude.yaml`.
+///
+/// Claude Code 2.1.333 writes its prompt cache with the 1-hour TTL by default (FACTS.md
+/// section 7), which costs 2× input per written token against 1.25× for 5 minutes. Test and
+/// trigger runs repeat within minutes, so the default here is `5m`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum CacheTtl {
+    /// `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` and `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`.
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    /// Both set to `1h`.
+    #[serde(rename = "1h")]
+    OneHour,
+    /// Set nothing: Claude Code's own default.
+    #[serde(rename = "default")]
+    AgentDefault,
+}
+
+/// The Claude Code env vars that set the prompt-cache TTL (names checked against the
+/// 2.1.333 binary).
+pub const CACHE_TTL_VARS: [&str; 2] = ["CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL"];
+
+impl CacheTtl {
+    /// The env vars to set. A variable already set in aptitude's own environment is left
+    /// alone, so an exported value wins.
+    pub fn env(self) -> Vec<(String, String)> {
+        let value = match self {
+            CacheTtl::FiveMinutes => "5m",
+            CacheTtl::OneHour => "1h",
+            CacheTtl::AgentDefault => return Vec::new(),
+        };
+        CACHE_TTL_VARS
+            .iter()
+            .filter(|k| std::env::var_os(k).is_none())
+            .map(|k| (k.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// `run.cache_ttl` from the `.aptitude.yaml` found from `start` upward; the default when
+    /// there is no file or no key. A bad value is an error.
+    #[cfg(feature = "yaml")]
+    pub fn discover(start: &std::path::Path) -> Result<CacheTtl> {
+        #[derive(serde::Deserialize, Default)]
+        struct File {
+            #[serde(default)]
+            run: Option<Run>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct Run {
+            #[serde(default)]
+            cache_ttl: Option<CacheTtl>,
+        }
+        let Some(path) = crate::config::find_config_file(start) else { return Ok(CacheTtl::default()) };
+        let text = std::fs::read_to_string(&path)?;
+        if text.trim().is_empty() {
+            return Ok(CacheTtl::default());
+        }
+        let f: File = serde_yaml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("{}: run.cache_ttl must be 5m, 1h or default: {e}", path.display()))?;
+        Ok(f.run.and_then(|r| r.cache_ttl).unwrap_or_default())
+    }
 }
 
 /// Agent run options resolved from CLI, test file, and config.
@@ -76,6 +142,11 @@ pub struct AgentOptions {
     pub model: Option<String>,
     /// Extra raw arguments for the agent CLI.
     pub extra_args: Vec<String>,
+    /// Keep the user's own MCP servers (claude.ai connectors, user-scope servers) out of
+    /// the run. The Claude adapter passes `--strict-mcp-config`, plus `--mcp-config
+    /// <workdir>/.mcp.json` when the workdir has one. Other agents ignore it. Off by
+    /// default here; test runs (`run`, `prune`, `trigger`) turn it on unless `mcp: allow`.
+    pub isolate_mcp: bool,
 }
 
 impl ExecutionConfig {
@@ -91,6 +162,12 @@ impl ExecutionConfig {
     /// Set all agent run options at once.
     pub fn with_options(mut self, options: AgentOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Add environment variables for the agent process.
+    pub fn with_env(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.env.extend(env);
         self
     }
 
@@ -157,6 +234,8 @@ pub struct RawExecutionResult {
     /// Each agent can store its own session-recovery data here (e.g., database
     /// query parameters) without polluting the shared struct with agent-specific fields.
     pub agent_context: Option<Box<dyn Any + Send>>,
+    /// The agent process's exit code, when it ran and exited normally.
+    pub exit_code: Option<i32>,
 }
 
 impl std::fmt::Debug for RawExecutionResult {
@@ -165,6 +244,7 @@ impl std::fmt::Debug for RawExecutionResult {
             .field("session_log_path", &self.session_log_path)
             .field("stdout", &self.stdout)
             .field("agent_context", &self.agent_context.as_ref().map(|_| "..."))
+            .field("exit_code", &self.exit_code)
             .finish()
     }
 }
@@ -173,7 +253,6 @@ impl std::fmt::Debug for RawExecutionResult {
 ///
 /// Each agent (Claude Code, Aider, Cursor, etc.) implements this trait
 /// to provide a unified interface for execution and parsing.
-#[async_trait]
 pub trait Agent: Send + Sync {
     /// Unique identifier for this agent (e.g., "claude", "aider", "cursor").
     fn name(&self) -> &'static str;
@@ -220,20 +299,6 @@ pub trait Agent: Send + Sync {
     /// Accepts an optional model override passed as `--model` to the CLI.
     fn grade(&self, prompt: &str, model: Option<&str>) -> Result<String>;
 
-    /// Async version of grade for parallel processing.
-    ///
-    /// Default implementation wraps the synchronous grade method in spawn_blocking.
-    /// Agents can override this for better async performance (e.g., native async subprocess calls).
-    async fn grade_async(&self, prompt: &str, model: Option<&str>) -> Result<String> {
-        // Clone data for the blocking task since we can't move self
-        let prompt = prompt.to_string();
-        let model = model.map(|s| s.to_string());
-
-        // For the default implementation, we need a way to call the sync grade method
-        // This is a limitation - agents should override this method for better performance
-        let sync_grade_result = self.grade(&prompt, model.as_deref());
-        sync_grade_result
-    }
 }
 
 // =========================================================================
@@ -284,5 +349,26 @@ mod tests {
         assert_eq!(mapping.to_canonical("execute"), "Bash");
         // Unmapped names pass through unchanged
         assert_eq!(mapping.to_canonical("Unknown"), "Unknown");
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn cache_ttl_config() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::FiveMinutes);
+        let cfg = d.path().join(".aptitude.yaml");
+        std::fs::write(&cfg, "ledger: true\n").unwrap();
+        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::FiveMinutes);
+        std::fs::write(&cfg, "run: { cache_ttl: 1h, max_runs: 5 }\n").unwrap();
+        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::OneHour);
+        std::fs::write(&cfg, "run: { cache_ttl: default }\n").unwrap();
+        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::AgentDefault);
+        assert!(CacheTtl::AgentDefault.env().is_empty());
+        std::fs::write(&cfg, "run: { cache_ttl: 10m }\n").unwrap();
+        assert!(CacheTtl::discover(d.path()).unwrap_err().to_string().contains("5m, 1h or default"));
+        // Only names the binary knows; values only when not already exported.
+        for (k, v) in CacheTtl::FiveMinutes.env() {
+            assert!(CACHE_TTL_VARS.contains(&k.as_str()) && v == "5m");
+        }
     }
 }

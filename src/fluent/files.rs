@@ -3,8 +3,11 @@
 //!
 //! Change-set assertions check the workspace [`ChangeSet`] (so they catch
 //! edits made through Bash too). Read assertions check Read / Grep / Glob /
-//! NotebookRead calls only. Content assertions read the final file from the
-//! workdir.
+//! NotebookRead calls, and Bash commands that read a file with a known reader
+//! (`cat`, `head`, `tail`, `less`, `more`, `bat`, `sed`, `awk`, `grep`, `rg`; see
+//! [`super::shell_reads`]). A Bash read counts only its exact file operands, in
+//! both forms: `grep -r pat dir/` counts `dir/`, not the files under it.
+//! Content assertions read the final file from the workdir.
 //!
 //! # Read assertions are deliberately asymmetric
 //!
@@ -23,6 +26,10 @@
 //!   `glob` param narrows it to. So `Grep{pattern: "zzz", path: <workdir>}`
 //!   does not satisfy `file_read: STYLE.md`, and neither does
 //!   `Glob{pattern: "*.md"}`.
+//!
+//! A denied call read nothing, so it never satisfies `file_read`; `file_not_read` still
+//! counts it (the agent attempted the read). A call that ran and ended in an error
+//! counts for both (`grep` exits 1 after reading).
 //!
 //! Paths are lexically normalized (`.` / `..`) before matching.
 
@@ -206,7 +213,7 @@ impl FileAssertion {
                 let hit = self.first_read_matching(&pattern, mode);
                 match (&self.check, hit) {
                     (FileCheck::Read(_), None) => Some(format!(
-                        "no Read/Grep/Glob/NotebookRead call touched a path matching '{glob}'"
+                        "no Read/Grep/Glob/NotebookRead call or Bash read (not denied) touched a path matching '{glob}'"
                     )),
                     (FileCheck::NotRead(_), Some((i, path))) => Some(format!(
                         "'{path}' was read by {} (call #{})",
@@ -250,14 +257,20 @@ impl FileAssertion {
             .unwrap_or_default();
         let scope = self.effective_scope();
         for (i, call) in self.tool_calls.iter().enumerate() {
-            if !scope.matches(call.agent.as_ref()) {
+            if !scope.matches(call.agent.as_ref()) || (mode == ReadMode::Strict && call.is_denied()) {
                 continue;
             }
-            let Some(&(_, key)) = READ_TOOLS.iter().find(|(name, _)| *name == call.name) else {
-                continue;
+            let candidates = if call.name == "Bash" {
+                let cmd = call.params.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                super::shell_reads::bash_reads(cmd)
+            } else {
+                let Some(&(_, key)) = READ_TOOLS.iter().find(|(name, _)| *name == call.name) else {
+                    continue;
+                };
+                let value = call.params.get(key).and_then(|v| v.as_str());
+                self.read_candidates(&call.name, value, &call.params, &forms, mode)
             };
-            let value = call.params.get(key).and_then(|v| v.as_str());
-            for candidate in self.read_candidates(&call.name, value, &call.params, &forms, mode) {
+            for candidate in candidates {
                 let normalized = paths::normalize_lexical(&candidate);
                 if candidate == ANY_FILE
                     || glob_matches(pattern, &candidate)

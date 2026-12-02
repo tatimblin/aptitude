@@ -1,0 +1,89 @@
+# Changelog
+
+## 0.6.0
+
+aptitude now covers agent steering (CLAUDE.md, rules, skills, settings) with three verbs:
+
+| Command | Like | Answers |
+|---|---|---|
+| `aptitude lint` | ESLint | Is my steering broken? Static, free and instant. |
+| `aptitude run` | jest | Does it work, and what did it cost? Tests, trigger files, A/B arms and a run ledger. |
+| `aptitude profile` | pprof | What does steering cost, and which parts does the agent use? |
+
+In CI: `aptitude lint --base main && aptitude run --changed`
+
+aptitude reports facts and measurements. It doesn't judge what good steering is: thresholds
+are config, and opinions belong in your own rules.
+
+### New
+
+**`lint`** (`docs/rules.md`)
+- 12 built-in rules, each a fact or a threshold:
+  - `stale-ref`, `orphan-file`, `skill-frontmatter`, `skill-dependency`
+  - `env-undocumented`, `duplicate`, `budget`, `coverage`
+  - `needs-approval`: shell constructs Claude Code always asks about, such as setting a variable
+    the same command then reads, or two `cd`s in one command
+  - with `--base <ref>`, which reports only findings new since that ref: `section-removed`,
+    `moved-to-reference`, `steps-reordered`
+- Your own rules, written in YAML (`match` / `match_ref` / `require`) or as scripts.
+- `--install-hook` adds a PostToolUse hook, so new findings in a file Claude just edited reach
+  Claude straight away.
+
+**`run`**
+- Run evidence on every run: skill not invoked, script errors, and denied calls. Each denied
+  call shows:
+  - Claude Code's reason, in plain text;
+  - the steering line that prescribed the command;
+  - when no single line wins, the lines that tie;
+  - the other lines it was chosen over.
+- A run ledger in `.aptitude/runs.jsonl`. It records the input hashes, calls, denials, API calls
+  and tokens for each run. Set `ledger: false` to turn it off.
+- `--stats` reads the ledger, with no agent runs. It shows:
+  - pass rates, calls, denials, API calls and weighted tokens per steering version;
+  - which denials are new, still there, or gone;
+  - how well each assertion tells the as-is arm from the without-context arm.
+
+  `--by context` pools tests that share their steering.
+- Weighted tokens are priced per model (Sonnet 5.5 and Opus 5.5 cache reads ×0.05, and so on).
+- `--without <file:line | item-id>` runs three arms (as-is, without context, without that one
+  item) to measure whether one instruction matters.
+- Trigger files (`tests/<skill>/triggers.yaml`) measure how often a skill fires on prompts that
+  should and shouldn't trigger it.
+- `--changed[=ref]` runs only the tests and trigger files that cover steering changed since
+  `ref`.
+- `--list-tests` prints the plan: new runs, runs reused from the ledger, and estimated tokens.
+- A spend cap: `run.max_runs` (default 60) and an optional `run.max_tokens`. Over a cap, `run`
+  prints the plan, runs nothing and exits 2.
+- Test files:
+  - `template:` renders dates (`{{today-3d}}`) in prompts and fixtures;
+  - `context: {from}` copies steering in from outside the fixture;
+  - `mcp: allow`.
+
+**`profile`** (`docs/profile.md`)
+- A static view of every steering source: how it loads and how many tokens it costs.
+- From session logs (`--runs`, `--sessions`, `--since`), how each source was used: skills
+  invoked, files opened, and failed calls and approval prompts traced to the line that
+  prescribed them.
+- Line numbers from old sessions are mapped onto the current files through git.
+- `--pprof out.pb.gz` writes a profile with frames skill › file › heading › line. Open it with
+  `go tool pprof -http=: out.pb.gz`.
+  - Sample types: tokens, invocations, opens, loads, actions, denials, errors, reads,
+    weighted_cost, effect and prompts.
+  - Labels for `-tagfocus`: origin, test, arm, model, steering_hash and agent.
+  - `--pprof-base <ref>` and `--pprof-split <label>` write extra profiles for `-diff_base`.
+
+**`analyze`** takes a session ID as well as a path.
+
+### Changed (upgrading from 0.5)
+
+| 0.5 | 0.6 | What to do |
+|---|---|---|
+| `aptitude run <path>` (one path, required) | `aptitude run [PATH]...` (defaults to `.`) | Nothing. |
+| `--list-tests` listed matched files | It prints the run plan and token estimates; nothing runs | Scripts that parsed the file list should use `run --json --list-tests`. |
+| Runs inherited your user MCP servers and claude.ai connectors | They are isolated by default (`--strict-mcp-config`; the project's `.mcp.json` is kept) | Add `mcp: allow` to a test, or under `defaults:`, to restore the old behaviour. |
+| `file_read` / `file_not_read` counted only Read, Grep, Glob and NotebookRead | They also count files read through Bash (`cat`, `sed`, `head`, ...) | A `file_not_read` that passed only because the agent `cat`-ed the file will now fail. That failure is a correct result. |
+| No limit on runs | Over 60 planned runs, `run` exits 2 without running | Raise `run.max_runs` in `.aptitude.yaml`, or pass `--max-runs N`. |
+| Nothing was written to the repo | Each run appends to `.aptitude/runs.jsonl` | Commit it to keep history for `--stats`, or add `.aptitude/` to `.gitignore`. Set `ledger: false` to stop writing it. |
+| Session logs printed as a bare ID when piped | When output isn't a terminal they print as the full path | Nothing; `analyze` accepts either. |
+
+The YAML test format, the assertions and the fluent Rust API are unchanged.

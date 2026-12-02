@@ -42,6 +42,20 @@ pub struct TestReport {
     pub stdout: Option<String>,
     /// Non-fatal issues found while running (e.g. the agent could read the test file).
     pub warnings: Vec<String>,
+    /// Facts about the run read from its session log (see [`crate::evidence`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg(feature = "yaml")]
+    pub evidence: Option<crate::evidence::Evidence>,
+    /// Token usage of the run by kind, from its session log; text output shows
+    /// [`crate::ledger::Usage::describe`] (weighted tokens and the split).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::ledger::Usage>,
+    /// The model id from the session log; `usage` is priced at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// [`crate::ledger::Usage::weighted`] of `usage` at `model_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted_tokens: Option<u64>,
 }
 
 impl TestReport {
@@ -51,7 +65,7 @@ impl TestReport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "yaml"))]
 mod tests {
     use super::*;
 
@@ -82,6 +96,14 @@ mod tests {
             }),
             stdout: Some("done".to_string()),
             warnings: vec!["test file is inside the workdir".to_string()],
+            evidence: Some(crate::evidence::Evidence {
+                skills_installed: vec!["x".into()],
+                skill_not_invoked: true,
+                ..Default::default()
+            }),
+            usage: None,
+            model_id: None,
+            weighted_tokens: None,
         }
     }
 
@@ -91,6 +113,11 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let back: TestReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, back);
+        // Reports written before `evidence` existed still parse.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("evidence");
+        let old: TestReport = serde_json::from_value(v).unwrap();
+        assert_eq!(old.evidence, None);
     }
 
     #[test]

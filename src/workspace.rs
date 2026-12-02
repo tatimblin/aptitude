@@ -33,9 +33,126 @@ use crate::report::ChangeSet;
 /// A prepared, isolated working directory for one test run.
 #[derive(Debug)]
 pub struct Workspace {
-    dir: Option<tempfile::TempDir>,
+    dir: Option<Holder>,
     path: PathBuf,
     keep: bool,
+}
+
+#[derive(Debug)]
+enum Holder {
+    Temp(tempfile::TempDir),
+    Slot(SlotDir),
+}
+
+/// A deterministic directory `<base>/<name>` held by one run at a time.
+///
+/// Claude Code caches prompts per working directory (the cwd is part of the system
+/// prompt), so repeat runs in the same path can read each other's cache; a fresh random
+/// temp dir per run never can. Exclusivity comes from a `<dir>.lock` file created with
+/// `create_new` and holding the owner's pid. When the path is held (by a live process, this
+/// one included), the next candidate `<name>-2`, `<name>-3`, ... is tried, so concurrent
+/// runs never share a directory. A lock whose pid is gone is stale and is taken over.
+/// The directory is emptied on acquire and removed on drop (unless kept), with its lock.
+#[derive(Debug)]
+pub struct SlotDir {
+    path: PathBuf,
+    lock: PathBuf,
+    keep: bool,
+}
+
+/// Most candidates [`SlotDir::acquire_in`] tries before giving up.
+const SLOT_CANDIDATES: usize = 64;
+
+impl SlotDir {
+    /// Acquire `<temp dir>/<name>` (or the first free `<name>-N`).
+    pub fn acquire(name: &str) -> Result<SlotDir> {
+        Self::acquire_in(&std::env::temp_dir(), name)
+    }
+
+    /// Acquire `<base>/<name>` (or the first free `<name>-N`), empty.
+    pub fn acquire_in(base: &Path, name: &str) -> Result<SlotDir> {
+        fs::create_dir_all(base).with_context(|| format!("Failed to create {}", base.display()))?;
+        let base = base.canonicalize().context("Failed to canonicalize temp dir")?;
+        for i in 1..=SLOT_CANDIDATES {
+            let dir_name = if i == 1 { name.to_string() } else { format!("{name}-{i}") };
+            let path = base.join(&dir_name);
+            let lock = base.join(format!("{dir_name}.lock"));
+            if !take_lock(&lock)? {
+                continue;
+            }
+            let slot = SlotDir { path, lock, keep: false };
+            remove_any(&slot.path).with_context(|| format!("Failed to clear {}", slot.path.display()))?;
+            fs::create_dir_all(&slot.path).with_context(|| format!("Failed to create {}", slot.path.display()))?;
+            return Ok(slot);
+        }
+        bail!("no free workspace slot for {name} under {} ({SLOT_CANDIDATES} in use)", base.display())
+    }
+
+    /// The directory (canonical).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Leave the directory in place on drop (the lock is still released).
+    pub fn set_keep(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+}
+
+impl Drop for SlotDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = remove_any(&self.path);
+        }
+        let _ = fs::remove_file(&self.lock);
+    }
+}
+
+/// Create `lock` holding our pid. False when a live process holds it; a stale lock (its
+/// pid is gone, or unreadable and older than a day) is replaced.
+fn take_lock(lock: &Path) -> Result<bool> {
+    use std::io::Write as _;
+    for _ in 0..2 {
+        match fs::OpenOptions::new().write(true).create_new(true).open(lock) {
+            Ok(mut f) => {
+                write!(f, "{}", std::process::id())?;
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let pid = fs::read_to_string(lock).ok().and_then(|s| s.trim().parse::<u32>().ok());
+                let stale = match pid {
+                    Some(pid) => !pid_alive(pid),
+                    None => fs::metadata(lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 86_400),
+                };
+                if !stale {
+                    return Ok(false);
+                }
+                let _ = fs::remove_file(lock);
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed to create {}", lock.display())),
+        }
+    }
+    Ok(false)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    if cfg!(unix) {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true)
+    } else {
+        true
+    }
 }
 
 impl Workspace {
@@ -63,11 +180,13 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            if self.keep {
+        match self.dir.take() {
+            Some(Holder::Temp(dir)) if self.keep => {
                 let _ = dir.keep();
             }
-            // Otherwise TempDir's own drop removes the directory.
+            Some(Holder::Slot(mut slot)) => slot.set_keep(self.keep),
+            // Otherwise the holder's own drop removes the directory.
+            _ => {}
         }
     }
 }
@@ -79,6 +198,25 @@ pub enum Transform {
     Remove(PathBuf),
     /// Replace (or create) the file at this path with the given contents.
     Replace(PathBuf, String),
+    /// Copy the file or directory tree at `from` (absolute, outside the
+    /// workspace) to `to` (relative to the workspace root), replacing
+    /// whatever is there. Uses the fixture copy rules: no `.git`, no test
+    /// files, symlinks resolved as for the fixture (with `from` as the root).
+    CopyIn {
+        /// Absolute source path (file or directory).
+        from: PathBuf,
+        /// Workspace-relative destination.
+        to: PathBuf,
+    },
+}
+
+/// Which workspace files to render, and against what time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateRender {
+    /// Globs relative to the workspace root; `None` = every text file.
+    pub files: Option<Vec<String>>,
+    /// The time placeholders render against (epoch seconds, UTC).
+    pub now: i64,
 }
 
 /// Options for [`prepare`].
@@ -96,9 +234,17 @@ pub struct PrepareOptions {
     pub git_init: bool,
     /// Keep the directory when the [`Workspace`] is dropped.
     pub keep: bool,
+    /// Render date placeholders (see [`crate::template`]) in the copied files, after the
+    /// transforms and before `git init`.
+    pub template: Option<TemplateRender>,
+    /// Use the deterministic [`SlotDir`] `<temp dir>/<slot>` instead of a random temp dir,
+    /// so repeat runs of one test share a cwd (and Claude Code's prompt cache). Ignored with
+    /// `keep`.
+    pub slot: Option<String>,
 }
 
-/// Copy `fixture` into a fresh temp directory and apply `transforms`.
+/// Copy `fixture` into a fresh temp directory (or the [`PrepareOptions::slot`] directory)
+/// and apply `transforms`.
 pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) -> Result<Workspace> {
     let fixture = fixture
         .canonicalize()
@@ -107,14 +253,25 @@ pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) 
         bail!("Fixture is not a directory: {}", fixture.display());
     }
 
-    let dir = tempfile::Builder::new()
-        .prefix("aptitude-")
-        .tempdir()
-        .context("Failed to create temp workspace")?;
-    let path = dir
-        .path()
-        .canonicalize()
-        .context("Failed to canonicalize temp workspace")?;
+    let (dir, path) = match &opts.slot {
+        // A kept workspace gets its own random dir: a later run would clear a slot.
+        Some(name) if !opts.keep => {
+            let slot = SlotDir::acquire(name)?;
+            let path = slot.path().to_path_buf();
+            (Holder::Slot(slot), path)
+        }
+        _ => {
+            let dir = tempfile::Builder::new()
+                .prefix("aptitude-")
+                .tempdir()
+                .context("Failed to create temp workspace")?;
+            let path = dir
+                .path()
+                .canonicalize()
+                .context("Failed to canonicalize temp workspace")?;
+            (Holder::Temp(dir), path)
+        }
+    };
     let workspace = Workspace {
         dir: Some(dir),
         path,
@@ -127,7 +284,10 @@ pub fn prepare(fixture: &Path, transforms: &[Transform], opts: &PrepareOptions) 
     };
     copy_fixture(&fixture, workspace.path(), &filter)?;
     for t in transforms {
-        apply_transform(workspace.path(), t)?;
+        apply_transform(workspace.path(), t, &filter)?;
+    }
+    if let Some(t) = &opts.template {
+        crate::template::render_tree(workspace.path(), t.files.as_deref(), t.now)?;
     }
     if opts.git_init {
         git_init(workspace.path())?;
@@ -251,9 +411,10 @@ fn in_tree_link_text(root: &Path, link: &Path, resolved: &Path) -> Option<PathBu
     Some(text)
 }
 
-/// Reject absolute paths and `..` so transforms stay inside the workspace.
+/// Reject absolute paths and `..` so transforms stay inside the workspace, and empty or
+/// `.`-only paths, which would name the workspace root itself.
 fn checked_rel(rel: &Path) -> Result<&Path> {
-    if rel.as_os_str().is_empty()
+    if !rel.components().any(|c| matches!(c, Component::Normal(_)))
         || rel
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
@@ -263,8 +424,35 @@ fn checked_rel(rel: &Path) -> Result<&Path> {
     Ok(rel)
 }
 
-fn apply_transform(root: &Path, transform: &Transform) -> Result<()> {
+/// Remove whatever is at `p` (file, symlink or directory); no-op if absent.
+fn remove_any(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p)?,
+        Ok(_) => fs::remove_file(p)?,
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn apply_transform(root: &Path, transform: &Transform, filter: &CopyFilter) -> Result<()> {
     match transform {
+        Transform::CopyIn { from, to } => {
+            let src = from
+                .canonicalize()
+                .with_context(|| format!("Context source not found: {}", from.display()))?;
+            let dst = root.join(checked_rel(to)?);
+            remove_any(&dst)?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if src.is_dir() {
+                fs::create_dir_all(&dst)?;
+                copy_fixture(&src, &dst, filter)?;
+            } else {
+                fs::copy(&src, &dst)
+                    .with_context(|| format!("Failed to copy {}", src.display()))?;
+            }
+        }
         Transform::Remove(rel) => {
             let p = root.join(checked_rel(rel)?);
             let meta = fs::symlink_metadata(&p)
@@ -556,11 +744,78 @@ mod tests {
     }
 
     #[test]
+    fn copy_in_file_and_dir_then_remove_acts_on_copy() {
+        let fx = fixture();
+        let repo = tempfile::tempdir().unwrap();
+        let r = repo.path();
+        fs::create_dir_all(r.join("skills/x/refs")).unwrap();
+        fs::write(r.join("skills/x/SKILL.md"), "real skill").unwrap();
+        fs::write(r.join("skills/x/refs/a.md"), "ref").unwrap();
+        fs::create_dir_all(r.join("skills/x/.git")).unwrap();
+        fs::write(r.join("skills/x/.git/HEAD"), "ref").unwrap();
+        fs::write(r.join("skills/x/t.aptitude.yaml"), "name: t").unwrap();
+        fs::write(r.join("ROOT.md"), "root steer").unwrap();
+
+        let ws = prepare(
+            fx.path(),
+            &[
+                Transform::CopyIn { from: r.join("skills/x"), to: ".claude/skills/x".into() },
+                Transform::CopyIn { from: r.join("ROOT.md"), to: "CLAUDE.md".into() },
+                Transform::CopyIn { from: r.join("ROOT.md"), to: "deep/new/X.md".into() },
+            ],
+            &opts(),
+        )
+        .unwrap();
+        let p = ws.path();
+        assert_eq!(fs::read_to_string(p.join(".claude/skills/x/SKILL.md")).unwrap(), "real skill");
+        assert!(p.join(".claude/skills/x/refs/a.md").is_file());
+        assert!(!p.join(".claude/skills/x/.git").exists());
+        assert!(!p.join(".claude/skills/x/t.aptitude.yaml").exists());
+        assert_eq!(fs::read_to_string(p.join("CLAUDE.md")).unwrap(), "root steer");
+        assert!(p.join("deep/new/X.md").is_file());
+
+        // Copy then remove/replace (the without-context order) acts on the copy.
+        let ws = prepare(
+            fx.path(),
+            &[
+                Transform::CopyIn { from: r.join("skills/x"), to: ".claude/skills/x".into() },
+                Transform::Replace(".claude/skills/x/SKILL.md".into(), "edited".into()),
+                Transform::Remove(".claude/skills/x/refs".into()),
+            ],
+            &opts(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(ws.path().join(".claude/skills/x/SKILL.md")).unwrap(), "edited");
+        assert!(!ws.path().join(".claude/skills/x/refs").exists());
+        // The source is untouched.
+        assert_eq!(fs::read_to_string(r.join("skills/x/SKILL.md")).unwrap(), "real skill");
+
+        assert!(prepare(
+            fx.path(),
+            &[Transform::CopyIn { from: r.join("nope"), to: "x".into() }],
+            &opts()
+        )
+        .is_err());
+        assert!(prepare(
+            fx.path(),
+            &[Transform::CopyIn { from: r.join("ROOT.md"), to: "../x".into() }],
+            &opts()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn transform_errors() {
         let fx = fixture();
         assert!(prepare(fx.path(), &[Transform::Remove("missing.md".into())], &opts()).is_err());
         assert!(prepare(fx.path(), &[Transform::Remove("../x".into())], &opts()).is_err());
         assert!(prepare(fx.path(), &[Transform::Replace("/etc/x".into(), String::new())], &opts()).is_err());
+        // `.` or empty names the workspace root: never a transform target.
+        for root_like in [".", "", "./."] {
+            let copy = Transform::CopyIn { from: fx.path().to_path_buf(), to: root_like.into() };
+            assert!(prepare(fx.path(), &[copy], &opts()).is_err(), "{root_like:?}");
+            assert!(prepare(fx.path(), &[Transform::Remove(root_like.into())], &opts()).is_err(), "{root_like:?}");
+        }
     }
 
     #[test]
@@ -585,6 +840,68 @@ mod tests {
         drop(c);
         assert!(c_path.exists());
         fs::remove_dir_all(&c_path).unwrap();
+    }
+
+    #[test]
+    fn slot_dirs_are_deterministic_exclusive_and_cleared() {
+        let base = tempfile::tempdir().unwrap();
+        let b = base.path().canonicalize().unwrap();
+        let a = SlotDir::acquire_in(&b, "s").unwrap();
+        assert_eq!(a.path(), b.join("s"));
+        fs::write(a.path().join("junk"), "x").unwrap();
+        // Held: the next candidate, never the same dir.
+        let second = SlotDir::acquire_in(&b, "s").unwrap();
+        assert_eq!(second.path(), b.join("s-2"));
+        drop(a);
+        assert!(!b.join("s").exists() && !b.join("s.lock").exists());
+        // Released: the same path again, empty.
+        fs::create_dir_all(b.join("s")).unwrap();
+        fs::write(b.join("s/stale"), "x").unwrap();
+        let again = SlotDir::acquire_in(&b, "s").unwrap();
+        assert_eq!(again.path(), b.join("s"));
+        assert!(fs::read_dir(again.path()).unwrap().next().is_none(), "slot is emptied on acquire");
+        drop(again);
+        // A lock left by a dead process is taken over.
+        fs::write(b.join("t.lock"), "999999999").unwrap();
+        assert_eq!(SlotDir::acquire_in(&b, "t").unwrap().path(), b.join("t"));
+    }
+
+    #[test]
+    fn slot_workspace_reuses_its_path() {
+        let fx = fixture();
+        let name = format!("aptitude-slot-test-{}", std::process::id());
+        let o = PrepareOptions { slot: Some(name.clone()), ..opts() };
+        let a = prepare(fx.path(), &[], &o).unwrap();
+        let a_path = a.path().to_path_buf();
+        assert!(a_path.ends_with(&name));
+        let b = prepare(fx.path(), &[], &o).unwrap();
+        assert_ne!(b.path(), a_path, "concurrent runs never share a dir");
+        drop(a);
+        drop(b);
+        assert!(!a_path.exists());
+        let c = prepare(fx.path(), &[], &o).unwrap();
+        assert_eq!(c.path(), a_path, "a repeat run gets the same cwd");
+        drop(c);
+        // keep: a random dir, so a later run cannot clear it.
+        let k = prepare(fx.path(), &[], &PrepareOptions { keep: true, ..o }).unwrap();
+        assert!(!k.path().ends_with(&name));
+        fs::remove_dir_all(k.keep()).unwrap();
+    }
+
+    #[test]
+    fn template_renders_the_copy_not_the_fixture() {
+        let fx = fixture();
+        fs::write(fx.path().join("rules.log"), "seen {{today-3d|%Y}} {{other}}").unwrap();
+        fs::write(fx.path().join("CLAUDE.md"), "as of {{today}}").unwrap();
+        let t = TemplateRender { files: Some(vec!["*.log".into()]), now: 0 };
+        let ws = prepare(fx.path(), &[], &PrepareOptions { template: Some(t), ..opts() }).unwrap();
+        assert_eq!(fs::read_to_string(ws.path().join("rules.log")).unwrap(), "seen 1969 {{other}}");
+        assert_eq!(fs::read_to_string(ws.path().join("CLAUDE.md")).unwrap(), "as of {{today}}");
+        assert!(fs::read_to_string(fx.path().join("rules.log")).unwrap().contains("{{today-3d"));
+
+        let t = TemplateRender { files: None, now: 0 };
+        let ws = prepare(fx.path(), &[], &PrepareOptions { template: Some(t), ..opts() }).unwrap();
+        assert_eq!(fs::read_to_string(ws.path().join("CLAUDE.md")).unwrap(), "as of 1970-01-01");
     }
 
     #[test]

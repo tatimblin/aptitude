@@ -3,7 +3,6 @@
 //! This adapter integrates with Claude Code CLI (`claude --print`).
 
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -34,7 +33,6 @@ impl Default for ClaudeAdapter {
     }
 }
 
-#[async_trait]
 impl Agent for ClaudeAdapter {
     fn name(&self) -> &'static str {
         "claude"
@@ -58,6 +56,7 @@ impl Agent for ClaudeAdapter {
             session_log_path: Some(session_log_path),
             stdout,
             agent_context: None,
+            exit_code: output.status.code(),
         })
     }
 
@@ -373,10 +372,48 @@ pub(crate) fn build_claude_command(
         cmd.current_dir(dir);
     }
     cmd.args(claude_option_args(&config.options))
+        .args(mcp_isolation_args(&config.options, &locator.workdir, &extra_args))
         .args(&extra_args)
-        .args(&session_args);
+        .args(&session_args)
+        .envs(config.env.iter().map(|(k, v)| (k, v)));
 
     Ok((cmd, locator))
+}
+
+/// `claude --version` (e.g. `2.1.333 (Claude Code)`), read once per process; `None` when
+/// `claude` does not run.
+pub fn claude_version() -> Option<String> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let out = Command::new("claude").arg("--version").stdin(Stdio::null()).output().ok()?;
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && !v.is_empty()).then_some(v)
+        })
+        .clone()
+}
+
+/// The flags that keep the user's own MCP servers out of a run (see
+/// [`AgentOptions::isolate_mcp`](super::AgentOptions::isolate_mcp)).
+///
+/// Verified live on Claude Code 2.1.333 (FACTS.md): under `--setting-sources project` the
+/// account's claude.ai connectors still load; `--strict-mcp-config` drops them, and also the
+/// project's `.mcp.json`, which `--mcp-config <file>` puts back.
+pub(crate) fn mcp_isolation_args(
+    options: &super::AgentOptions,
+    workdir: &Path,
+    extra_args: &[String],
+) -> Vec<String> {
+    if !options.isolate_mcp || extra_args.iter().any(|a| a == "--strict-mcp-config") {
+        return Vec::new();
+    }
+    let mut args = vec!["--strict-mcp-config".to_string()];
+    let project = workdir.join(".mcp.json");
+    if project.is_file() {
+        args.push("--mcp-config".to_string());
+        args.push(project.to_string_lossy().into_owned());
+    }
+    args
 }
 
 /// Map [`AgentOptions`](super::AgentOptions) (minus `extra_args`) onto Claude CLI flags.
@@ -515,6 +552,14 @@ mod tests {
     }
 
     #[test]
+    fn env_reaches_the_command() {
+        let config = ExecutionConfig::new().with_env([("CLAUDE_CODE_PROMPT_CACHE_TTL".to_string(), "5m".to_string())]);
+        let (cmd, _) = build_claude_command("hi", &config).unwrap();
+        let env: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        assert_eq!(env, [("CLAUDE_CODE_PROMPT_CACHE_TTL".into(), Some("5m".into()))]);
+    }
+
+    #[test]
     fn options_map_to_permission_mode_flag() {
         let config = ExecutionConfig::new().with_permission_mode("acceptEdits");
         let a = command_args(&config);
@@ -566,6 +611,29 @@ mod tests {
         // A --resume in options.extra_args is still rejected.
         let bad = ExecutionConfig::new().with_args(["--resume"]);
         assert!(build_claude_command("hi", &bad).is_err());
+    }
+
+    #[test]
+    fn mcp_isolation_adds_strict_flag_and_keeps_project_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ExecutionConfig::new().with_working_dir(dir.path().to_path_buf());
+        // Off by default at the adapter level (fluent API, `log`).
+        assert!(!command_args(&config).iter().any(|a| a.contains("mcp")));
+
+        config.options.isolate_mcp = true;
+        let a = command_args(&config);
+        assert!(a.contains(&"--strict-mcp-config".to_string()), "{a:?}");
+        assert!(!a.contains(&"--mcp-config".to_string()), "{a:?}");
+
+        std::fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let a = command_args(&config);
+        let i = a.iter().position(|x| x == "--mcp-config").expect("project config passed");
+        assert!(a[i + 1].ends_with(".mcp.json"), "{a:?}");
+
+        // A user who passes --strict-mcp-config themselves gets no duplicate.
+        config.options.extra_args = args(&["--strict-mcp-config"]);
+        let a = command_args(&config);
+        assert_eq!(a.iter().filter(|x| *x == "--strict-mcp-config").count(), 1, "{a:?}");
     }
 
     #[test]
@@ -749,6 +817,7 @@ mod tests {
             session_log_path: Some(fixture(SUB_SESSION)),
             stdout: None,
             agent_context: None,
+            exit_code: None,
         };
         let calls = ClaudeAdapter::new().parse_session(&raw).unwrap();
         assert_eq!(calls.len(), 7);

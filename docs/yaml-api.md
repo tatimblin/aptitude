@@ -57,16 +57,18 @@ Contents:
 | `assertions` | yes | List of [assertions](#assertions). |
 | `agent` | no | `claude` (default) or `kiro`. Overridden by `--agent`. |
 | `fixture` | no | Directory, relative to the test file, copied into a fresh temp workdir for each run. |
-| `context` | no | The steering under test: paths inside the fixture that `--without-context` removes or replaces. |
+| `context` | no | The steering under test: paths inside the fixture (or copied in with `from:`) that `--without-context` removes or replaces. |
 | `git` | no | `init`: run `git init` and commit the prepared workspace (needs `fixture`). |
 | `permission_mode` | no | Agent permission mode, e.g. `acceptEdits`, `dontAsk`, `plan`. |
 | `allowed_tools` | no | Tools the agent may use without prompting, e.g. `["Bash(make *)", Edit]`. Read-only Bash commands are allowed anyway (see [run options](#run-options-and-precedence)). |
 | `disallowed_tools` | no | Tools the agent may not use. |
 | `model` | no | Model override for the agent. |
 | `agent_args` | no | Extra raw arguments for the agent CLI, e.g. `["--setting-sources", "project"]`. |
+| `mcp` | no | `isolated` (default) or `allow`. See [MCP isolation](#mcp-isolation). |
+| `template` | no | `true`, or a list of fixture-relative globs: render date placeholders such as `{{today-3d}}` in the prompt and fixture files. See [Date-relative fixtures](#date-relative-fixtures-template). |
 
 Kiro supports only `model` and `agent_args`; setting any other agent option for
-a Kiro test is an error.
+a Kiro test is an error (`mcp` is ignored for Kiro).
 
 Any other top-level key is an error that names the key and lists the valid
 ones, so a typo such as `fixtrue:` or `permision_mode:` cannot silently drop a
@@ -105,7 +107,8 @@ For every run, `fixture:`:
    `context[].without` file are never copied either, whatever their names, so
    the agent cannot read the assertions or the without-arm steering. Absolute symlinks, and symlinks that
    escape the fixture, become real copies.
-2. Applies `--without-context` transforms, if requested.
+2. Copies in `context[].from` sources, then applies `--without-context`
+   transforms, if requested.
 3. Runs `git init` plus one commit when `git: init` is set.
 4. Snapshots the workspace before and after the agent runs. This is what
    `file_changed` / `file_unchanged` check.
@@ -120,6 +123,48 @@ Without `fixture:` the agent runs in `-w <dir>` or the current directory, in
 place, with no isolation. If the test file is inside that directory, the run
 prints a warning that the agent can read it.
 
+### Date-relative fixtures (`template:`)
+
+A fixture like "mail rules from the last few days of logs" goes stale as real
+time passes. With `template: true`, aptitude renders date placeholders in the
+prompt and in every UTF-8 file of the workspace copy (after `context` copies
+and transforms, before `git: init`); the fixture on disk is never changed. A
+list of globs (`template: ["logs/**", "notes.md"]`, relative to the fixture
+root) limits which files render; the prompt always renders.
+
+| Placeholder | Renders as (UTC) |
+|---|---|
+| `{{today}}` | `2026-11-30` |
+| `{{today-3d}}`, `{{today+2w}}` | the date 3 days earlier, 2 weeks later |
+| `{{now}}`, `{{now-6h}}` | `2026-11-30T16:54:07Z` |
+| `{{today-3d\|%d %b %Y}}` | `27 Nov 2026` |
+
+Offsets take `d`, `w` and `h`. Formats support `%Y %y %m %d %e %H %M %S %j %b
+%B %a %A %F %T %s %%`. Anything else in `{{…}}` (an unknown name, unit or
+directive, e.g. `{{ user.name }}` or `${{ secrets.X }}`) is left untouched.
+All placeholders in one run render against the same clock reading.
+
+```yaml
+prompt: "Graduate the mail rules that fired since {{today-7d}}."
+fixture: ./fixture        # fixture/logs/rules.log has lines like "{{today-2d}} rule=…"
+template: ["logs/**"]
+```
+
+### MCP isolation
+
+The logged-in account's claude.ai connectors (Gmail, Google Calendar, Drive,
+...) and user-scope MCP servers load in `claude -p` runs **even with
+`--setting-sources project`**, so a test could read your mail. By default
+`run` (tests and trigger files) passes `--strict-mcp-config` to Claude,
+which keeps them out, plus `--mcp-config <workspace>/.mcp.json` when the
+workspace has a `.mcp.json`, so the project's own servers still load.
+
+To let the user's servers load, set `mcp: allow` in the test, or in
+`.aptitude.yaml` under `defaults:` (the test wins over the config). Passing
+`--strict-mcp-config` yourself in `agent_args` is not duplicated. The fluent
+Rust API and `aptitude log` do not isolate unless asked
+(`AgentOptions::isolate_mcp`).
+
 ### `context:` and `--without-context`
 
 `context:` names the steering whose effect the test measures. Each entry is one of:
@@ -128,6 +173,7 @@ prints a warning that the agent can read it.
 |---|---|
 | `CLAUDE.md` (a path, file or directory, relative to the fixture root) | removes it |
 | `{path: CLAUDE.md, without: CLAUDE.without.md}` | replaces `path` with the contents of `without` (relative to the **test file**, so keep it outside `fixture/`) |
+| `{path: .claude/skills/x, from: ../../skills/x}` | removes `path` (the copy of `from`) |
 
 ```yaml
 name: "Context forms"
@@ -144,6 +190,31 @@ assertions:
 Use the `{path, without}` form when the fixture has other `CLAUDE.md` content the
 agent needs either way, so the one rule you are measuring is the **only**
 difference between the two arms.
+
+Use the `{path, from}` form to test the repo's **real** steering instead of a
+copy kept in the fixture, e.g. a skill in a skills repo:
+
+```yaml
+# skills-repo/tests/release/test.aptitude.yaml
+fixture: ./fixture
+context:
+  - { path: .claude/skills/release, from: ../../skills/release }
+  - { path: CLAUDE.md, from: ../../CLAUDE.md }
+```
+
+On **every** run, `from` (a file or a directory, relative to the **test file**)
+is copied into the workspace at `path`, replacing anything the fixture has
+there. The copy follows the fixture rules (no `.git`, no test files, symlinks
+resolved). These copies happen before the `--without-context` removals, which
+then remove `path`. Rules:
+
+- `from` must exist; the test fails to load otherwise.
+- `path` must be relative and stay inside the workspace (no `..`).
+- An entry has either `without` or `from`, not both.
+- `from:` entries need a fixture (an empty `fixture/` directory is fine).
+
+Because `from` points at the repo file itself, steering coverage
+(`aptitude lint`) can tell which tests exercise which repo steering.
 
 The A/B check: a test that discriminates passes as-is and fails with
 `--without-context`. `scripts/ab.sh <test.yaml> [N]` runs both arms N times and
@@ -206,7 +277,7 @@ Every assertion has exactly **one kind**, chosen by its key:
 | `tool` | tool calls (the default kind) |
 | `stdout` | the agent's final reply, graded by an LLM |
 | `file_changed` / `file_unchanged` | the workspace change set |
-| `file_read` / `file_not_read` | which paths Read / Grep / Glob touched |
+| `file_read` / `file_not_read` | which paths Read / Grep / Glob (or a Bash reader like `cat`) touched |
 | `file_contains` | a file's final contents |
 
 Any assertion may also carry an `id:`, a stable name used in reports and
@@ -425,8 +496,8 @@ assertions:
 |---|---|
 | `file_changed: <glob>` | some file matching the glob was added, modified or deleted |
 | `file_unchanged: <glob>` | no file matching the glob was added, modified or deleted |
-| `file_read: <glob>` | some Read / Grep / Glob call explicitly touched a matching path (strict) |
-| `file_not_read: <glob>` | no Read / Grep / Glob call possibly touched a matching path (conservative) |
+| `file_read: <glob>` | some Read / Grep / Glob call or Bash read explicitly touched a matching path (strict) |
+| `file_not_read: <glob>` | no Read / Grep / Glob call or Bash read possibly touched a matching path (conservative) |
 | `file_contains: {path, pattern}` | the file's final contents match `pattern` (regex, then glob, then exact) |
 
 Globs are relative to the workdir. `*` stays within one directory and `**`
@@ -437,10 +508,21 @@ crosses directories: `testdata/golden/**`.
   They need a snapshot, which every run with `fixture:` takes. Without a
   snapshot they report "unavailable" and fail. Paths in `exclude` (e.g. `.git`)
   are not snapshotted.
-- `file_read` / `file_not_read` look only at Read (`file_path`), NotebookRead,
-  Grep (`path`, `glob`) and Glob (`path`, and `pattern` joined onto it). A
-  `cat` in Bash is not a read here, so pair `file_not_read` with a Bash
-  `called: false` assertion when that matters.
+- `file_read` / `file_not_read` look at Read (`file_path`), NotebookRead,
+  Grep (`path`, `glob`), Glob (`path`, and `pattern` joined onto it), and
+  Bash commands that read files with `cat`, `head`, `tail`, `less`, `more`,
+  `bat`, `sed`, `awk`, `grep` (`egrep`/`fgrep`) or `rg`. The command line is
+  split on `&&`, `||`, `;`, `|`, `&` and newlines; flags (and their values)
+  are skipped, as are the script of `sed`/`awk` and the pattern of
+  `grep`/`rg` (`sed -n '1,80p' FILE` reads `FILE`; a `-f` script or pattern
+  file is a read too). Only **exact operands** count, in both forms:
+  `grep -r pat dir/` counts `dir/`, not the files under it; operands with
+  `$VAR`, `~`, globs or braces are skipped; heredoc bodies and `echo cat x`
+  are not reads. A `cd dir &&` earlier on the line applies to later relative
+  operands. Bash paths are matched like other path params (absolute or
+  workdir-relative, `/var` ↔ `/private/var`). Other commands (`python
+  script.py`, `xargs cat`, `$(cat x)`) are not recognized, so a Bash
+  `called: false` assertion is still the stronger guard for sensitive files.
 - The two forms are deliberately **asymmetric**, each resolving "a search over
   a directory may have looked at this file" in the direction that avoids a
   false pass:
@@ -601,18 +683,141 @@ aptitude agents
 | `--fixture <dir>` | Use this fixture instead of the test's `fixture:` (relative to the cwd). |
 | `--without-context` | Remove or replace the test's `context:` before running. Needs a fixture. |
 | `--keep-workdir` | Keep the temp workdir after the run. |
-| `--json` | Print the report (an array for a directory) as JSON, and nothing else. |
+| `--json` | Print the report as JSON, and nothing else: one test's report (with a `plan` key), or `{plan, tests, triggers?}` for several. |
+| `--stats` | Don't run: print the as-is runs per steering version and assertion discrimination for these tests from the run ledger (with `--json`, as JSON: `{versions, tests}`). |
+| `--by test\|context` | With `--stats`: a table per test (default), or per group of tests sharing a context hash, their runs pooled. |
 | `--permission-mode <mode>` | Agent permission mode. |
 | `--allowed-tools <t>` | Allowed tools (comma-separated or repeatable). |
 | `--disallowed-tools <t>` | Disallowed tools (comma-separated or repeatable). |
 | `-m, --model <model>` | Agent model. |
 | `--agent-arg <arg>` | Extra raw agent CLI argument (repeatable, appended). |
-| `-p, --pattern`, `-r, --root`, `--no-recursive`, `-c, --config`, `--list-tests` | Test discovery for a directory. |
+| `-p, --pattern`, `-r, --root`, `--no-recursive`, `-c, --config`, `--list-tests` | Test discovery for a directory. A directory PATH selects its tests and its trigger files; `-p` selects only tests (trigger files are skipped when it is set), and naming a `triggers.yaml` selects only that file. The plan counts both kinds: `total: 3 test run(s) + 36 trigger run(s) (triggers.yaml) = 39 new run(s) ...`. |
 
 The exit code is 1 if any assertion fails. The `--json` report has `name`,
 `assertions` (`id`, `description`, `passed`, `message`), `session_id`,
 `session_log_path`, `workdir`, `change_set` (`added`, `modified`, `deleted`),
-`stdout` and `warnings`.
+`stdout`, `warnings` and `evidence` (below).
+
+### Run evidence
+
+After each run aptitude reads the session log for facts the assertions don't show, and
+prints them above the results (`evidence` in `--json`; `analyze` prints them too):
+
+| Field | Note |
+|---|---|
+| `skill_not_invoked` | The test's `context:` installs skills (`.claude/skills/<name>`) and none was invoked: "skill not invoked — failures below may be a trigger problem, not the skill's content". |
+| `script_errors` | A Bash call running a file under an installed skill's `scripts/` ended in an error, listed even when every assertion passed. |
+| `denials` | Denied calls with Claude Code's reason. When the command runs a skill script that a fenced block in the skill's `SKILL.md` or `references/` also runs, the line is named: "the form SKILL.md:56 prescribes" when both use (or both avoid) shell variables. |
+| `outside_reads` | Read / Grep / Glob / Bash-reader paths outside the workspace (`~/.claude/settings.json`): an isolation leak. |
+| `unused_allow_rules` | `allowed_tools` entries that matched no call (approximating Claude Code's matching: `Bash(prefix:*)`, `*` wildcards, bare tool names). |
+
+### Run ledger and discrimination
+
+`run` (every test, as-is, `--without-context` or `--without <item>`, and every trigger
+prompt) appends one line per agent run to `<project root>/.aptitude/runs.jsonl` (`src/ledger.rs`): arm, steering hash,
+model, session log, per-assertion results, whether an installed skill was invoked, and
+tokens. A ledger write never fails a run; it becomes a warning. `ledger: false` in
+`.aptitude.yaml` turns recording (and `--without`'s reuse) off.
+
+Ledger v3 adds, per run:
+
+| Field | Note |
+|---|---|
+| `input_hash` | The steering version: a hash of what the agent saw. Not the assertions, not the test name. |
+| `inputs` | Its parts, 8 hex each: `prompt` (as written), `fixture` (the tree minus the `context:` paths), `context` (the `context:` sources), `settings` (agent, resolved model / permissions / tools / args, `git:`, `mcp:`, `template:`). |
+| `facts` | `calls {total, denied, errored}`, `api_calls` (distinct assistant message ids), `denials [{tool, shape, reason_code}]`, `claude_version` (the log's `version`, else `claude --version`), `model_id` (the log's `message.model`). A denial's `shape` is the script and subcommand (`local_routine.py add`) or the first command word (`grep`), plus `, variable set` when the command assigns a shell variable; never the arguments. |
+| `truncated` | Reserved (always `false`). |
+
+`steering_hash` is still written (it covers the whole test file, assertions included);
+older lines are read as they are. For them, `--stats` derives the facts and the token
+usage from the session log while it exists (the ledger file is never rewritten), and their
+version is the `steering_hash`.
+
+Reuse (`--without`, the plan's "reusable") keys on `input_hash`, so editing assertions
+keeps earlier runs: a reused run whose session log exists has the **current** assertions
+evaluated on that log (as `analyze` does). Assertions a log cannot decide (`stdout`,
+`file_changed`, `file_unchanged`, `file_contains`) keep the run's stored result. A run whose
+log is gone keeps its stored results, and is reused only while the test file is unchanged;
+the plan says how many: "5 reusable (re-evaluated on logs, 2 stored (logs gone))".
+
+Weighted tokens are input-token equivalents for the run's model: input 1, cache write 1.25
+(5m) / 2 (1h), output 5, and cache reads at the model's price (`CACHE_READ_WEIGHTS` in
+`src/ledger.rs`, Anthropic pricing checked 2026-12-01: Sonnet / Opus 5.5 0.05, Fable /
+Mythos 5.1–5.2 0.025, older models 0.1; an unknown model id, Haiku 5.5 included, 0.1). The
+model is the session log's `message.model`. Every token number uses this one weighting: the
+per-run line (`tokens: 19,035 weighted at claude-sonnet-5-5 (input 10, cache read 83,229
+×0.05, ...)`, and `model_id` / `weighted_tokens` in `--json`), trigger reports, the plan's
+estimates and `--stats`' `wtok/run`.
+
+The plan estimates a test's tokens per run from the median of, in order: its own runs
+(same steering first), runs of other tests with the same `context` hash, runs of sibling
+tests in the same directory, and else `run.default_tokens_per_run` ("no history"). Each
+row names its basis, e.g. `median of 12 ledger runs of sibling tests in tests/local-routine/`.
+
+`aptitude run --stats <path>` prints the as-is runs of each test per version, oldest first:
+
+```
+tests/local-routine/one-shot.aptitude.yaml (sonnet)
+  version   changed  runs   pass  calls  denied  errored   API  wtok/run
+  6a4b11e2  context     2    0/2    5.0     3.0      0.0   5.0  34k
+  1b7bfbae  context     3    1/3    3.7     1.7      0.0   4.7  19k  (-44%)
+  fce5094f  context     3    3/3    3.0     1.0      0.0   4.0  14k  (-29%)
+  denied, new:   2/3 runs  Bash local_routine.py list  [no allow rule matched]
+  denied, still: 3/3 runs  Bash local_routine.py add  [no allow rule matched]  (expected by test)
+  gone:          2x Bash local_routine.py status, variable set  [sets a variable]  (last in 1b7bfbae)
+```
+
+`changed` compares the `inputs` parts with the previous row (`test file` for older lines,
+whose hash covers the whole file, when the skill text they loaded did not change). `pass`
+is the current assertions on each log (`*`: stored results). Denials are grouped by tool,
+shape and reason code: `denied, new` are the latest version's denials that the previous
+version's runs did not have (with a single version, `denied:` lists them all), `denied,
+still` those the previous version had too, and `gone` earlier denials the latest version no
+longer has. The reason is Claude Code's reason code in plain words, from one table
+(`src/reasons.rs`, worded after Claude Code's own messages): `no allow rule matched`
+(`bashMiss:no-rule-match`), `sets a variable` (`bashMiss:assigned-variable`), `compound
+command part needs approval` (`subcommandResults`), `no reason recorded` (`unknown`), ...;
+a code not in the table prints as `unrecognized reason: <code>`. `--json` has both
+`reason_code` and `reason`.
+
+A denial is **expected by test** when the test denies the call on purpose: a `called: true`
+assertion targets it (same tool, matching params) with `outcome: denied`, or with
+`outcome: any` while the test's resolved `allowed_tools` (test file over `defaults:`) cover
+no part of the command. An `outcome: any` assertion on a call the test allows (say,
+`allowed_tools: ["Bash(python3 *terminus.py*)"]`) does not make its denial expected: it was
+denied for another reason (here, a shell variable). `--json`: `expected: true`. `--by context` puts tests whose
+runs share a context hash in one table, a row per context version, their runs pooled (for
+older lines the context is a hash of the skill text loaded in the session log, shown with
+a `~`).
+
+Then the discrimination table. For each test, over the runs
+of its latest steering version and model, each assertion's pass rate as-is vs without
+context gets a label (names for measurements, not verdicts):
+
+`aptitude run --without <item>` uses the same labels:
+
+| Label | Meaning |
+|---|---|
+| `discriminates` | The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`. |
+| `guard` | Passes in every run of both arms (typically `called: false`). |
+| `fails in both` | Fails in every run of both arms. |
+| `no gap` | The pass rates differ by less than `stats.min_gap`. |
+| `insufficient data` | Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`. |
+| `invocation-proxy` | Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired. |
+| `changed` | `run --without` item column: as-is vs without the item measures as `discriminates`. |
+| `unchanged` | `run --without` item column: both arms have enough runs and as-is vs without the item does not measure as `discriminates`. |
+
+Defaults: `stats.min_gap` 0.5, `stats.min_runs` 3 runs per arm, `stats.max_p` 0.2. Output
+prints a legend of the labels that appear, every measurement shows `n=<runs>/arm` (marked
+`low n` below 5) and the Fisher p, and `--json` gives each label as `{name, why}`.
+
+Each test also shows its as-is pass rate over the last `stats.last` (default 10) runs on the
+current steering, marked `FLAKY` when it is strictly between 0 and 1. Runs of earlier
+versions are in the version table and never count toward a label.
+
+```yaml
+stats: { min_gap: 0.5, min_runs: 3, max_p: 0.2, last: 10 }
+```
 
 `analyze` evaluates a test against an existing session log, with outcomes and
 subagents. It has no snapshot, so `file_changed` / `file_unchanged` report

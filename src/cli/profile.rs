@@ -1,0 +1,267 @@
+//! `aptitude profile`: what steering costs (static view) and, from session logs, what the
+//! agent actually uses.
+
+use std::path::{Path, PathBuf};
+
+use crate::lint::LintConfig;
+use crate::profile::collect::{self, Sources};
+use crate::profile::measure::{self, Context};
+use crate::profile::findings::{self, Findings};
+use crate::profile::render::{self, HotLines};
+use crate::profile::session::Session;
+use crate::profile::{attrib, attrib::Labels, collect::Gathered, pprof, Profile};
+use std::collections::BTreeMap;
+use crate::steering;
+
+/// Arguments of `aptitude profile`.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct ProfileArgs {
+    /// Repo root (default: the enclosing git repo, else the current directory)
+    pub path: Option<PathBuf>,
+
+    /// Read these session files (glob) instead of the repo's Claude Code project dirs
+    #[arg(long, value_name = "GLOB", conflicts_with = "runs")]
+    pub sessions: Option<String>,
+
+    /// Only aptitude runs (ledger, or the fallback scan)
+    #[arg(long)]
+    pub runs: bool,
+
+    /// Only logs modified within this long (e.g. 14d, 12h, 2w)
+    #[arg(long, value_name = "DURATION")]
+    pub since: Option<String>,
+
+    /// List every steering file (path, kind, load, tokens, items, and use when measured),
+    /// after the full findings
+    #[arg(long)]
+    pub files: bool,
+
+    /// Print the profile summary as JSON
+    #[arg(long)]
+    pub json: bool,
+
+    /// Also scan every other project's session logs for invocations of this repo's skills
+    /// (installed or symlinked): skill invocations and skill-file opens only, counted in
+    /// aggregate; no prompt text is kept or printed
+    #[arg(long)]
+    pub installed: bool,
+
+    /// With --installed: name the projects
+    #[arg(long, requires = "installed")]
+    pub show_projects: bool,
+
+    /// Also write a pprof profile (gzipped protobuf) to this file: skill › file › headings ›
+    /// item stacks; open with `go tool pprof -http=: FILE` from the repo root
+    #[arg(long, value_name = "FILE")]
+    pub pprof: Option<PathBuf>,
+
+    /// With --pprof: also write the static profile of the steering at git REF
+    /// (`<stem>.base.pb.gz`) and of the working tree (`<stem>.static.pb.gz`), for
+    /// `go tool pprof -diff_base`
+    #[arg(long, value_name = "REF", requires = "pprof")]
+    pub pprof_base: Option<String>,
+
+    /// With --pprof: also write one profile per value of this session label
+    /// (origin, test, arm, model, steering_hash) as `<stem>.<label>-<value>.pb.gz`
+    #[arg(long, value_name = "LABEL", requires = "pprof")]
+    pub pprof_split: Option<String>,
+
+    /// Claude Code projects dir (default: ~/.claude/projects)
+    #[arg(long, hide = true)]
+    pub projects_dir: Option<PathBuf>,
+}
+
+/// The repo root for `start`: the nearest ancestor containing `.git`, else `start` itself.
+pub fn repo_root(start: &Path) -> PathBuf {
+    let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    start.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&start).to_path_buf()
+}
+
+/// Run `aptitude profile`; returns the exit code.
+pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
+    let root = match &args.path {
+        Some(p) => p.canonicalize().unwrap_or_else(|_| p.clone()),
+        None => repo_root(&std::env::current_dir()?),
+    };
+    let (config, _) = LintConfig::discover(&root)?;
+    let scfg = super::steering_config(&root, &config.steering);
+    let model = steering::build(&root, &scfg)?;
+    let skills = steering::discover::skills(&root)?;
+    let since = args.since.as_deref().map(collect::parse_since).transpose()?;
+    // No home dir means no logs: the static view.
+    let projects = match &args.projects_dir {
+        Some(p) => Some(p.clone()),
+        None => crate::profile::session::default_projects_dir().ok(),
+    };
+    let (mut sessions, mut gathered) = match projects.clone() {
+        Some(projects) => {
+            let src = Sources {
+                projects,
+                user: !args.runs,
+                runs: args.sessions.is_none(),
+                sessions_glob: args.sessions.clone(),
+                since,
+                chars_per_token: scfg.chars_per_token,
+            };
+            collect::gather(&root, &src)
+        }
+        None => Default::default(),
+    };
+    if args.installed {
+        if let Some(projects) = &projects {
+            let (found, summary) =
+                collect::installed(projects, &root, &skills, since, args.show_projects, scfg.chars_per_token);
+            sessions.extend(found);
+            gathered.installed = Some(summary);
+        }
+    }
+    let ledger = crate::ledger::read(&root);
+    let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
+    let profile = measure::measure(&ctx, &sessions, gathered);
+    // Attribution onto steering lines (only when sessions were read): the findings, and the
+    // share of tool calls traced to a line.
+    let attribution = (!sessions.is_empty()).then(|| attrib::attribute(&ctx, &sessions));
+    let hot = attribution.as_ref().map(HotLines::of);
+    let found: Option<Findings> = attribution.as_ref().map(|a| findings::build(&ctx, &profile, a));
+    if let Some(out) = &args.pprof {
+        write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), found.as_ref(), scfg.chars_per_token, &scfg, out)?;
+    }
+    if args.json {
+        let mut v = serde_json::to_value(&profile)?;
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(h) = &hot {
+                obj.insert("hot_lines".into(), serde_json::to_value(h)?);
+            }
+            if let Some(f) = &found {
+                obj.insert("findings".into(), serde_json::to_value(f)?);
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else if args.files {
+        if let Some(f) = &found {
+            println!("{}", findings::text(f, &profile, None));
+        }
+        print!("{}", render::files(&profile, &model));
+    } else {
+        print!("{}", render::text_with(&profile, found.as_ref()));
+    }
+    Ok(0)
+}
+
+/// The sessions grouped by their labels, each measured and attributed. No sessions: one
+/// unlabeled static group.
+fn groups(ctx: &Context, sessions: &[Session], overall: &Profile) -> Vec<pprof::Group> {
+    if sessions.is_empty() {
+        return vec![pprof::Group::unlabeled(overall.clone())];
+    }
+    let mut by: BTreeMap<Labels, Vec<Session>> = BTreeMap::new();
+    for s in sessions {
+        by.entry(Labels::of(s)).or_default().push(s.clone());
+    }
+    let mut installed_summary = overall.gathered.installed.clone();
+    by.into_iter()
+        .map(|(labels, ss)| {
+            // The `--installed` summary belongs to one group only.
+            let g = Gathered {
+                installed: if labels.origin == "installed" { installed_summary.take() } else { None },
+                ..Default::default()
+            };
+            let profile = measure::measure(ctx, &ss, g);
+            let attrib = attrib::attribute(ctx, &ss);
+            pprof::Group { labels: Some(labels), profile, attrib }
+        })
+        .collect()
+}
+
+/// `--pprof` (with `--pprof-base` / `--pprof-split`): write the files and print how to open them.
+#[allow(clippy::too_many_arguments)]
+fn write_pprof(
+    args: &ProfileArgs,
+    ctx: &Context,
+    sessions: &[Session],
+    profile: &Profile,
+    hot: Option<&HotLines>,
+    found: Option<&Findings>,
+    cpt: f64,
+    scfg: &steering::SteeringConfig,
+    out: &Path,
+) -> anyhow::Result<()> {
+    let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
+    let gs = groups(ctx, sessions, profile);
+    std::fs::write(out, pprof::bytes_groups(&gs, &inp, &pprof::comment(profile, hot))?)?;
+    let o = out.display();
+    eprintln!("wrote {o}; from the repo root:");
+    eprintln!("  go tool pprof -http=: {o}");
+    let none = Findings::default();
+    eprintln!("  {}", findings::pprof_hint(found.unwrap_or(&none), out));
+
+    if let Some(rev) = &args.pprof_base {
+        let (tree, base_model) = crate::lint::diff::build_base(ctx.root, rev, scfg)?;
+        let base_skills = steering::discover::skills(&tree.root).unwrap_or_default();
+        let base_ctx = Context { root: &tree.root, model: &base_model, skills: &base_skills, ledger: &[] };
+        let base_profile = measure::measure(&base_ctx, &[], Gathered::default());
+        let base_path = pprof::sibling(out, "base");
+        let comment = format!("aptitude static profile at {rev} ({}); tokens are estimates", &tree.sha[..tree.sha.len().min(12)]);
+        let mut bb = pprof::build(&base_profile, &base_model, &base_skills, cpt);
+        std::fs::write(&base_path, pprof::finish(&mut bb, &comment)?)?;
+        let head_ctx = Context { root: ctx.root, model: ctx.model, skills: ctx.skills, ledger: &[] };
+        let head_profile = measure::measure(&head_ctx, &[], Gathered::default());
+        let head_path = pprof::sibling(out, "static");
+        std::fs::write(&head_path, pprof::bytes(&head_profile, ctx.model, ctx.skills, cpt)?)?;
+        let (b, h) = (base_path.display(), head_path.display());
+        eprintln!("wrote {b} (static, {rev}) and {h} (static, working tree):");
+        eprintln!("  go tool pprof -http=: -diff_base {b} {h}");
+        eprintln!("  go tool pprof -top -diff_base {b} {h}");
+    }
+
+    if let Some(key) = &args.pprof_split {
+        let written = pprof::write_split(gs, &inp, key, out)?;
+        let paths: Vec<String> = written.iter().map(|(_, p)| p.display().to_string()).collect();
+        eprintln!("wrote {} file(s), one per {key}: {}", paths.len(), paths.join(", "));
+        for (base, new) in split_diffs(key, &written) {
+            eprintln!("  go tool pprof -http=: -diff_base {} {}", base.display(), new.display());
+        }
+        for p in &paths {
+            eprintln!("  go tool pprof -top -sample_index=actions {p}");
+        }
+    }
+    Ok(())
+}
+
+/// `(base, new)` pairs worth diffing among the `--pprof-split` files: for `arm`, what the
+/// steering adds (`without_context` → `as_is`) and what the removed item adds (`variant` →
+/// `as_is`), never `trigger` (other tests); for other labels, the first two values.
+fn split_diffs(key: &str, written: &[(String, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let get = |v: &str| written.iter().find(|(x, _)| x == v).map(|(_, p)| p.clone());
+    if key != "arm" {
+        return match written {
+            [a, b, ..] => vec![(a.1.clone(), b.1.clone())],
+            _ => vec![],
+        };
+    }
+    let Some(as_is) = get("as_is") else { return vec![] };
+    ["without_context", "variant"].iter().filter_map(|base| get(base).map(|b| (b, as_is.clone()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_diffs_pair_arms_with_as_is_never_trigger() {
+        let w = |vs: &[&str]| -> Vec<(String, PathBuf)> {
+            vs.iter().map(|v| (v.to_string(), PathBuf::from(format!("p.arm-{v}.pb.gz")))).collect()
+        };
+        let pairs = |key: &str, vs: &[&str]| -> Vec<(String, String)> {
+            split_diffs(key, &w(vs)).into_iter().map(|(a, b)| (a.display().to_string(), b.display().to_string())).collect()
+        };
+        let p = |a: &str, b: &str| (format!("p.arm-{a}.pb.gz"), format!("p.arm-{b}.pb.gz"));
+        assert_eq!(
+            pairs("arm", &["as_is", "trigger", "variant", "without_context"]),
+            [p("without_context", "as_is"), p("variant", "as_is")]
+        );
+        assert_eq!(pairs("arm", &["as_is", "trigger"]), []);
+        assert_eq!(pairs("arm", &["trigger", "without_context"]), []);
+        assert_eq!(pairs("model", &["a", "b", "c"]), [p("a", "b")]);
+    }
+}

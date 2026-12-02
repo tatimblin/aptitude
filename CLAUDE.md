@@ -31,15 +31,38 @@ cargo build --no-default-features --features yaml   # yaml only, no Kiro
 
 ## CLI Usage
 
-The `aptitude` binary has four subcommands:
+The `aptitude` binary has three verbs (lint / run / profile) plus three helpers:
 
 ```bash
-# Run a test (executes an agent with the prompt and asserts on results)
-cargo run -- run <test.yaml> [-v] [-w <workdir>] [--agent <name>]
-cargo run -- run <tests_directory/> [--pattern <glob>] [--no-recursive] [--list-tests]
-#   run options: --permission-mode <m> --allowed-tools <t> --disallowed-tools <t>
-#                --model <m> --agent-arg <a> (repeatable) --fixture <dir>
-#                --without-context --keep-workdir --json
+# lint: is my steering broken? (static; --base <ref> adds the diff rules)
+cargo run -- lint [paths] [--base <ref> [--all]] [--json] [--max-warnings N] [--rule R] [--hook]   # --base: new findings only
+cargo run -- lint --install-hook [--user]    # PostToolUse hook: new findings in an edited file reach Claude
+cargo run -- lint --uninstall-hook [--user]
+
+# run: does my steering work? Tests (*.aptitude.yaml) and trigger files (tests/<skill>/triggers.yaml)
+cargo run -- run [PATH]...   # tests and trigger files; default path: .
+#   Test selection:    --pattern <glob> --root <dir> --no-recursive --config <file>
+#                      --changed[=<ref>]  tests + trigger files covering steering changed since ref
+#                      --list-tests       the plan: new + reused runs, est. weighted tokens (nothing runs)
+#                      --max-runs N       cap for this run (config run.max_runs, 60; over it: exit 2)
+#   Steering variants: --without-context
+#                      --without <file:line | item-id>  as-is vs without context vs without the item
+#                      --runs N  (default 1; prune.runs with --without; trigger.runs for trigger files)
+#                      --stats   assertion discrimination from .aptitude/runs.jsonl (no agent runs)
+#   Agent options:     --agent --model --permission-mode --allowed-tools --disallowed-tools
+#                      --agent-arg (repeatable) --workdir --fixture --keep-workdir
+#   Output:            -v --json
+# CI: aptitude lint --base main && aptitude run --changed
+
+# profile: what does steering cost, and what does the agent use? (static view; + session logs)
+cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files] [--json]
+#   [--installed [--show-projects]]  + this repo's skills used in other projects (symlinks, plugin cache)
+#   [--pprof <out.pb.gz>]            pprof profile: skill › file › headings › item (go tool pprof -http=:)
+#     [--pprof-base <ref>]           + <stem>.base.pb.gz / <stem>.static.pb.gz for -diff_base
+#     [--pprof-split <label>]        + one file per value of origin|test|arm|model|steering_hash
+
+# Version
+cargo run -- --version
 
 # Analyze an existing session log against a test (no execution; workdir from the log's cwd)
 cargo run -- analyze <test.yaml> <session.jsonl> [--agent <name>]
@@ -70,8 +93,8 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches the four subcommands, builds `RunOptions`
-  from flags, renders `TestReport`s (text or `--json`), and sets exit codes. No test logic.
+- **main.rs** — CLI entry point (`clap`). Dispatches `lint`/`run`/`analyze`/`profile` to `cli/`, sets
+  exit codes, and holds the small `log` and `agents` commands. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
 - **execute.rs** *(feature `yaml`)* — `execute_test(&Test, path, &RunOptions) -> TestReport`:
@@ -84,6 +107,15 @@ assertions are written against canonical names regardless of which agent produce
   symlinks resolved), applies `Transform::Remove/Replace`, optional `git init` + commit,
   deletes on drop unless kept. `snapshot` / `diff` produce a `ChangeSet`.
 - **report.rs** — Serializable `TestReport` / `AssertionReport` (stable ids) / `ChangeSet`.
+- **evidence.rs** — Run evidence from the session log (`skill_not_invoked`, `script_errors`,
+  `denials` with the prescribing SKILL.md line, `outside_reads`, `unused_allow_rules`),
+  attached to `TestReport.evidence`; plus ledger-append helpers (`LedgerTarget`).
+- **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run) and the
+  content hashes its records carry (`content_hash`, `steering_hash`, `inputs` parts).
+- **reasons.rs** — Claude Code denial reason codes (`bashMiss:*`, ...) → short plain text; the code itself stays in `--json`.
+- **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
+  without-context rates, labels, flaky tests) for `run --stats`; `measured_label` is also the `run --without` vocabulary.
+- **fmt.rs** — Shared text formatting helpers (`thousands` digit grouping, `truncate_chars`).
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
   `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
 - **parser.rs** — Parses Claude Code JSONL session logs into
@@ -108,10 +140,44 @@ assertions are written against canonical names regardless of which agent produce
   JSON `{score, reasoning}` response, and evaluates against a threshold. CLI invocation is
   delegated to a grader agent passed in by the caller.
 
+### Steering (`src/steering/`, `src/lint/`, `src/experiment/`, `src/run/`, `src/trigger/`, `src/profile/`, `src/cli/`)
+
+- **steering/** — the steering model: discovers sources (CLAUDE.md, rules, skills, settings),
+  parses markdown into items with stable IDs (`<path>#<heading-slugs>/<fnv8>[.n]`), extracts
+  and resolves refs conservatively (Missing only when clearly missing), assigns load modes.
+- **lint/** — `diagnostic.rs` (Diagnostic, Rule trait), `engine.rs` (preset/extends/rules
+  resolution with origins), YAML and script rules (user rules; opinions belong there, see
+  `docs/rules.md`), inline ignores, text/JSON output, `diff.rs` (`--base` tree + git helpers);
+  `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence. `steering/prescribe.rs` is the one
+  "which steering line prescribed this command" function, used by run evidence and profile alike.
+- **experiment/** — `coverage` (tests' `context:` → sources, fixture excludes), `edit`
+  (removing one item → the workspace transform for the variant).
+- **run/** — `run`'s steering modes, each tested with stub runners: `variant.rs`
+  (`--without`: three arms, labels from `stats::measured_label`, ledger reuse with model
+  resolution and partial top-up, `--list-tests` plan, assertion overlap as information),
+  `triggers.rs` (trigger files as a test kind, `TriggerConfig` thresholds/siblings,
+  `TriggerRunner`), `changed.rs` (`--changed`: changed files → covering tests + trigger
+  files; git helpers live in `lint/diff.rs`).
+- **trigger/** — skill trigger rates: prompts file (`tests/{skill}/triggers.yaml`, config
+  `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
+  `trigger.min_should` / `trigger.max_should_not` breaches.
+- **profile/** — static view (sources, load mode, tokens) plus measured columns from session
+  logs (skills listed/invoked, skill files opened); `session.rs` reads logs; `versions.rs`
+  maps a session's line numbers onto the working tree (logged text, else git; line diff); `pprof.rs` writes
+  the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
+  hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
+  names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report
+  the hot-line share (traced / ties / no match).
+- **cli/** — `lint`, `profile`, `run.rs` (`run` and `analyze`: `RunArgs` → `RunOptions`, test/trigger
+  selection, `TestReport` rendering as text or `--json`; the steering modes it calls live in `run/`), `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
+  `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
+
+Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.
+
 ### Agent abstraction (`src/agents/`)
 
 - **mod.rs** — Defines the `Agent` trait (`execute`, `parse_session`, `tool_mapping`,
-  `supports_streaming`, `is_available`, `grade`/`grade_async`), `ExecutionConfig`,
+  `supports_streaming`, `is_available`, `grade`), `ExecutionConfig`,
   `AgentOptions` (permission mode, allowed/disallowed tools, model, extra args),
   `RawExecutionResult`, and `ToolNameMapping` (agent-native → canonical name map).
 - **harness.rs** — `AgentHarness` facade + `AgentType` enum. Registers built-in agents,
@@ -175,6 +241,8 @@ git: init                     # optional
 permission_mode: acceptEdits
 allowed_tools: ["Bash(make *)"]
 agent_args: ["--setting-sources", "project"]
+mcp: allow                    # optional; default isolated (--strict-mcp-config, keeps project .mcp.json)
+template: true                # optional; render {{today-3d}} / {{now}} in prompt + fixture files (or a glob list)
 assertions:
   - id: some-edit             # optional stable id
     tool: [Edit, Write]       # one name or a list; mcp__server__tool allowed

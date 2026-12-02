@@ -34,6 +34,19 @@ impl ToolCall {
             ..Default::default()
         }
     }
+
+    /// What the call targets, for display: the skill (Skill), subagent type (Agent/Task),
+    /// command (Bash), or path / pattern / URL; empty when it has none of these.
+    pub fn target(&self) -> &str {
+        const KEYS: [&str; 8] =
+            ["skill", "subagent_type", "command", "file_path", "notebook_path", "path", "url", "pattern"];
+        KEYS.iter().find_map(|k| self.params.get(*k).and_then(Value::as_str)).unwrap_or("")
+    }
+
+    /// The call was denied (by permissions or the user): it did not run.
+    pub fn is_denied(&self) -> bool {
+        self.outcome == Some(ToolOutcome::Denied)
+    }
 }
 
 /// How a tool call resolved.
@@ -46,6 +59,70 @@ pub enum ToolOutcome {
     Error,
     /// The tool call was rejected by permissions or the user.
     Denied,
+}
+
+/// Who decided that a tool call may run (or not), from the result line's
+/// `permissionDecision {decision, source, grantScope}` (Claude Code 2.1.3xx).
+///
+/// `source`: `config` (an allow/deny rule, the permission mode, or the auto-mode
+/// classifier), `hook`, `user_temporary` (`grantScope`: `once` or `session`; older logs
+/// have no `grantScope`, read as once), `user_permanent` (saved as a rule),
+/// `user_reject` / `user_abort`. A `user_*` approval is a permission prompt the user
+/// answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecidedBy {
+    /// A rule, the permission mode or the classifier, without asking.
+    Config,
+    /// A PreToolUse hook.
+    Hook,
+    /// The user approved this call once.
+    UserOnce,
+    /// The user approved it for the rest of the session.
+    UserSession,
+    /// The user approved it and saved a rule.
+    UserPermanent,
+    /// The user rejected it (or aborted the prompt).
+    UserReject,
+}
+
+impl DecidedBy {
+    /// Read `permissionDecision` of a session-log line; `None` without one or for an
+    /// unknown `source`.
+    pub fn of_line(line: &Value) -> Option<Self> {
+        let d = line.get("permissionDecision")?;
+        let source = d.get("source").and_then(Value::as_str)?;
+        let accept = d.get("decision").and_then(Value::as_str) == Some("accept");
+        Some(match source {
+            "config" => DecidedBy::Config,
+            "hook" => DecidedBy::Hook,
+            "user_reject" | "user_abort" => DecidedBy::UserReject,
+            _ if !accept => return None,
+            "user_permanent" => DecidedBy::UserPermanent,
+            "user_temporary" if d.get("grantScope").and_then(Value::as_str) == Some("session") => {
+                DecidedBy::UserSession
+            }
+            "user_temporary" => DecidedBy::UserOnce,
+            _ => return None,
+        })
+    }
+
+    /// The user approved the call at a permission prompt.
+    pub fn is_user_approval(self) -> bool {
+        matches!(self, DecidedBy::UserOnce | DecidedBy::UserSession | DecidedBy::UserPermanent)
+    }
+
+    /// The snake_case name (`user_once`, ...).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DecidedBy::Config => "config",
+            DecidedBy::Hook => "hook",
+            DecidedBy::UserOnce => "user_once",
+            DecidedBy::UserSession => "user_session",
+            DecidedBy::UserPermanent => "user_permanent",
+            DecidedBy::UserReject => "user_reject",
+        }
+    }
 }
 
 /// Identifies the subagent that made a tool call.
@@ -371,6 +448,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_shows_skill_and_falls_back_to_paths() {
+        let t = |name: &str, p: Value| ToolCall::new(name, p, "").target().to_string();
+        assert_eq!(t("Skill", serde_json::json!({"skill": "planner", "args": "x"})), "planner");
+        assert_eq!(t("Agent", serde_json::json!({"subagent_type": "reviewer", "prompt": "p"})), "reviewer");
+        assert_eq!(t("Bash", serde_json::json!({"command": "ls"})), "ls");
+        assert_eq!(t("Read", serde_json::json!({"file_path": "/a"})), "/a");
+        assert_eq!(t("TodoWrite", serde_json::json!({"todos": []})), "");
+    }
+
+    #[test]
     fn test_parse_tool_use() {
         let json = r#"{"type":"assistant","timestamp":"2024-01-19T12:00:00Z","message":{"content":[{"type":"tool_use","id":"123","name":"Read","input":{"file_path":"/tmp/test.txt"}}]}}"#;
         let calls = parse_line_internal(json).unwrap().unwrap_or_default();
@@ -391,6 +478,25 @@ mod tests {
             assert_eq!(serde_json::to_string(&outcome).unwrap(), name);
             assert_eq!(serde_json::from_str::<ToolOutcome>(name).unwrap(), outcome);
         }
+    }
+
+    #[test]
+    fn decided_by_reads_every_source() {
+        use serde_json::json;
+        let d = |pd: Value| DecidedBy::of_line(&json!({ "permissionDecision": pd }));
+        assert_eq!(d(json!({"decision":"accept","source":"config","reasonType":"rule"})), Some(DecidedBy::Config));
+        assert_eq!(d(json!({"decision":"reject","source":"config","reasonCode":"bashMiss:too-complex"})), Some(DecidedBy::Config));
+        assert_eq!(d(json!({"decision":"accept","source":"user_temporary"})), Some(DecidedBy::UserOnce));
+        assert_eq!(d(json!({"decision":"accept","source":"user_temporary","grantScope":"once"})), Some(DecidedBy::UserOnce));
+        assert_eq!(d(json!({"decision":"accept","source":"user_temporary","grantScope":"session"})), Some(DecidedBy::UserSession));
+        assert_eq!(d(json!({"decision":"accept","source":"user_permanent"})), Some(DecidedBy::UserPermanent));
+        assert_eq!(d(json!({"decision":"reject","source":"user_reject"})), Some(DecidedBy::UserReject));
+        assert_eq!(d(json!({"decision":"reject","source":"user_abort"})), Some(DecidedBy::UserReject));
+        assert_eq!(d(json!({"decision":"reject","source":"hook","reasonType":"hook"})), Some(DecidedBy::Hook));
+        assert_eq!(d(json!({"decision":"accept","source":"martian"})), None);
+        assert_eq!(DecidedBy::of_line(&json!({"type":"user"})), None);
+        assert!(DecidedBy::UserSession.is_user_approval() && !DecidedBy::UserReject.is_user_approval());
+        assert_eq!(serde_json::to_string(&DecidedBy::UserOnce).unwrap(), "\"user_once\"");
     }
 
     #[test]

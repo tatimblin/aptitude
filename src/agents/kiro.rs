@@ -4,7 +4,6 @@
 //! Unlike Claude which uses JSONL files, Kiro stores session data in a SQLite database.
 
 use anyhow::{anyhow, Context, Result};
-use async_trait::async_trait;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
@@ -264,10 +263,10 @@ pub(crate) fn build_kiro_command(config: &ExecutionConfig) -> Result<Command> {
         cmd.arg("--model").arg(model);
     }
     cmd.args(config.all_extra_args());
+    cmd.envs(config.env.iter().map(|(k, v)| (k, v)));
     Ok(cmd)
 }
 
-#[async_trait]
 impl Agent for KiroAdapter {
     fn name(&self) -> &'static str {
         "kiro"
@@ -322,6 +321,7 @@ impl Agent for KiroAdapter {
             session_log_path: None, // Kiro uses SQLite database, not log files
             stdout,
             agent_context,
+            exit_code: output.status.code(),
         })
     }
 

@@ -1,0 +1,3 @@
+# Agents
+
+- Use `make check`.

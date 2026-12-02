@@ -162,6 +162,7 @@ fn orchestrate(
         session_log_path: Some(session_log_path),
         stdout,
         agent_context: None,
+        exit_code: output.status.code(),
     })
 }
 
@@ -433,6 +434,7 @@ mod tests {
                 session_log_path: Some(path),
                 stdout: Some("done".into()),
                 agent_context: None,
+                exit_code: Some(0),
             })
         });
         let handle = StreamHandle { receiver, join_handle };

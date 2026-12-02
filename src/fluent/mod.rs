@@ -32,6 +32,7 @@
 
 mod builder;
 mod files;
+pub mod shell_reads;
 mod matchers;
 mod stdout;
 mod tool;

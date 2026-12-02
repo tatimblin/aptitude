@@ -1,0 +1,336 @@
+# aptitude profile
+
+What your steering costs, and what the agent actually uses. Like pprof for context: it
+counts, it does not judge.
+
+```
+aptitude profile [path] [--runs | --sessions <glob>] [--since 14d] [--files] [--json]
+                 [--installed [--show-projects]] [--pprof <out.pb.gz> [--pprof-base <ref>] [--pprof-split <label>]]
+```
+
+Without session logs you get the static view: every steering source, its load mode
+(`always`, `on_read <dir>/`, `path_glob`, `on_invoke`, `on_demand`, `unknown`) and its
+token cost. When logs exist, the same tables gain measured columns.
+
+## Data
+
+Both sources are optional and merged (the header shows how many of each):
+
+- **Your sessions**: `~/.claude/projects/<realpath of the repo, non-alphanumerics → '-'>/*.jsonl`
+  plus the dirs of the repo's own worktrees (`<repo>/.claude/worktrees/*`), with
+  `subagents/*.jsonl`. `--sessions <glob>` reads those files instead.
+- **aptitude runs**: the `session_log` of each `.aptitude/runs.jsonl` ledger entry. If no
+  entry points at an existing log, a fallback scans the other project dirs and keeps only
+  sessions whose cwd is inside the repo (for example, sessions started in a subdirectory).
+  Runs in temp workspaces are attributed through the ledger only. `--runs` reads only this
+  source.
+
+`--since` filters by log modification time. Claude Code keeps logs about five weeks.
+`ledger: false` in `.aptitude.yaml` stops aptitude from writing the ledger.
+
+## Report
+
+All tokens are estimates (`chars / steering.chars_per_token`).
+
+### Findings
+
+With logs, the report starts with findings: facts that point at a steering line.
+
+```
+findings (41 sessions: 12 yours, 29 runs)
+  failed calls by steering line (162 failed calls in all; each on one line, a compound command on its first part's):
+    skills/local-routine/SKILL.md:70  5 denied in 4/41 sessions (variable set at :53 (lint: needs-approval))  `D=skills/local-routine; claude plugin …`
+        also: :77 (same calls, counted once on this line)
+        [This Bash command contains multiple operations. The following part requires approval: …]
+    skills/refresh-calendar/SKILL.md:119  5 denied in 3/41 sessions (incl. 5 from older versions; variable set at old line 76, removed since)  `SKILL_DIR=…`
+    skills/x/SKILL.md ## Resolving script paths (line removed since: `SKILL_DIR=/abs…`)  2 denied in 2/41 sessions  `SKILL_DIR=…`
+    + 14 more lines with 31 calls (--files or --json lists all)
+    + 119 calls traced to no line (no match, or a tie)
+  permission prompts you answered, by steering line (6 approved in all):
+    skills/x/SKILL.md:30  4 prompts (approved once) in 2/41 sessions  `python3 scripts/x.py add`
+  costliest always-loaded sections (weighted tokens):
+    CLAUDE.md ## Architecture  254k  (effect: untested → aptitude run --without CLAUDE.md:160)
+  skill files never opened: skills/volo-sports/references/auth.md (0/3 invocations)
+```
+
+- **Failed calls**: denied or errored tool calls, on the line the call was traced to (the
+  hot-line attribution below: the unique best-matching line in context). Per line: denied
+  and errored counts, the sessions they happened in, the most frequent command (the
+  session's cwd written as `.`), and in brackets the most frequent reason: the first line of
+  the tool result, which for a denial is Claude Code's message (for an error, the line
+  after `Exit code N`). The header counts every failed call, traced or not.
+
+  One call is one failure. A compound command (`a; b | c && d`) is matched per simple
+  command, each part on its own line, but the call is counted once: on its first part's
+  line (primary), with the other parts' lines under it as `also: :77` (with a count when
+  only some of the row's calls had that part). So the rows, the `+ N more lines with M
+  calls` line and the `+ K calls traced to no line` line add up to the header's total.
+  (pprof's `actions` and `denials` count the call on every part's line: a line view, not
+  a count of calls.)
+
+  The `needs-approval` note names the lint finding that predicted the calls, only for
+  calls that exhibit its construct (they set a variable they use, run two `cd`s, ...; or
+  the denial reason is that construct's): `lint: needs-approval` when the finding is on the
+  row's line; for a variable the docs set on another line, `variable set at :53 (lint:
+  needs-approval)`, or `variable set at old line 76, removed since` when the version the
+  sessions saw set it on a line the working tree no longer has. A call written without the
+  construct (an absolute path, no variable) never inherits its line's finding. `N: ` before
+  the note when it covers only N of the row's calls.
+
+  Run evidence (`run`, `analyze`) names a denied Bash call's prescribing line with the
+  same function (`src/steering/prescribe.rs`), over the same docs (a skill's `SKILL.md`
+  once invoked, a doc once read, each in the version the session log shows), with the same
+  tie rule (a tie names no line) and the same `also` and `needs-approval` notes, so the
+  two never name different lines for one call.
+- **Permission prompts you answered**: calls whose `permissionDecision.source` says the user
+  approved them (`user_temporary`, once or for the session; `user_permanent`, saved as a
+  rule). Rejections count as failed calls. Calls allowed by a rule, the permission mode or
+  the classifier (`source: config`) are not prompts.
+- **Costliest always-loaded sections**: each always-loaded file's residency in weighted
+  tokens (`weighted_cost` below), split over its sections by token share. Sections are cut
+  at the top heading level, or the next one when the top level is a single title. `effect`
+  is the largest measured `run --without` effect of an item in the section; untested
+  sections name the `run --without` command for their largest item.
+- **Skill files never opened**: files of an invoked skill that no invocation's turn opened.
+
+Older versions: line numbers are only meaningful against the text the session saw, so calls
+are matched against that text and each hit is mapped onto the working tree's file through a
+line diff. The text, best source first: the logged `instructions` / `nested_memory` content
+for loaded files, the injected body for SKILL.md (frontmatter stripped, `ARGUMENTS:`
+dropped; numbered as the file of the commit whose body it is, else as if after the working
+tree's frontmatter, so `old line N` is a line of the file), a successful `Read` result for a markdown file (a ranged read gives a slice); else
+git: a commit whose blob has the logged content's hash, or, when nothing was logged and the
+file was modified after the session began, the file at the newest commit before it began (an
+inference: `via_git_time` in `--json`). A line unchanged since lands on its current line, and
+the count says `(incl. N from older versions)`. A line changed or deleted since never lands
+on a current line: it is named as `(line removed since: `<old line>`)` under its nearest
+enclosing heading that survives. A version whose text is unknown is counted under
+`(older version of <file>)`.
+
+Each list shows its top 5 (by calls, then sessions); `--files` prints all of them before the
+file table, and `--json` has them all under `findings`.
+
+### Tables
+
+1. **Steering files**: every non-skill source (CLAUDE.md, rules, AGENTS.md, settings) with
+   kind, declared load mode and tokens, always-loaded first. With logs: sessions it loaded
+   in, sessions it loaded at startup, times it entered context (re-attachments after
+   compaction count), and a `!` note where declared and measured disagree, e.g. `declared
+   on_demand; loaded at startup in 14/14 sessions` or `declared always; loaded in 3/5
+   sessions`. Files from outside the repo that the logs show loading are added at the end
+   (`~/` for home files, `workspace:` for run-workspace files not found in the repo).
+2. **Skills**: per skill of the repo, listing tokens (loaded in every session), SKILL.md
+   tokens (loaded on invoke), markdown files with their tokens (on demand) and other files.
+   With logs: sessions whose `skill_listing` named it, sessions it was invoked in, Skill
+   calls, how often it was the first skill invoked in its session, median injected tokens,
+   transitive tokens (skills invoked later in the same turn, per invocation) and which
+   skills those were. Skills outside the repo that were invoked get a row too.
+3. **Skill files** (with logs): per skill that was invoked, which of its files the turn
+   after the Skill call opened (Read, Grep on the file, Bash reads, Bash execution of the
+   script), how often each was the first opened, and by which means. Files never opened are
+   named (or counted, past five). SKILL.md is injected on invoke, so it is never listed as
+   "not opened". `__pycache__/` and `*.pyc` are skipped everywhere. The turn ends at the next
+   user prompt or the next invocation of the same skill.
+
+The last line is the always-loaded total: always-loaded files plus skill listings.
+
+The hot-line attribution (the findings, and pprof's `actions` and `reads`, below) considers
+only Bash and the path tools; a call is traced when one line is its unique best match, and
+the rest are ties (two or more lines matched equally) or no match. How many were traced is
+in `--json` (`hot_lines`) and in the pprof comment, e.g. `hot lines: 62 of 112 tool calls
+traced to a steering line (15 ties, 35 no match)`.
+
+`--files` lists every steering file (`path kind load tokens items`), plus a `used` column
+with logs: `loaded in N/M sessions`, `invoked N times` (SKILL.md) or `opened in N/M
+invocations` (skill files). With logs, all findings come first.
+
+`--json` prints the summary above (sources, skills, skill files, totals, session counts),
+not the item model. With logs it adds `hot_lines`: `{considered, traced, ties, no_match}`,
+and `findings`: `{sessions, failed_calls, failures, prompted_calls, prompts,
+costly_sections, unopened}`, each line entry with `path`, `line` (`null` for a removed line
+or an older version), `removed` (`{heading, heading_line, text}`, for a removed line),
+`calls`, `from_older`, `via_git_time` (when not 0), `denied`, `errored`, `sessions`,
+`decided_by`, `example`, `reason`, `also` (other parts' lines → calls) and `lint` (the
+`needs-approval` note → calls); `failed_untraced` and `prompted_untraced` count the calls
+traced to no line.
+
+## Other projects (`--installed`)
+
+`--installed` also scans every other project's session logs for invocations of this repo's
+skills. An invocation counts when its "Base directory for this skill:" path
+
+- canonicalizes into one of the repo's skill dirs (the repo itself, or a symlink such as
+  `~/.claude/skills/<name>` → the repo), or
+- lies in the plugin cache (`~/.claude/plugins/cache/<marketplace>/<plugin>/...`, a copy,
+  not a link), names a repo skill (`skills/<name>`, `.claude/skills/<name>` or
+  `plugins/<name>/skills/<name>`), and its `SKILL.md` is byte-identical (git blob hash) to
+  the repo's SKILL.md in the working tree, at HEAD, or at one of its last 500 commits
+  (renames followed). A cached copy named after no repo skill is compared against every
+  skill. The header reports these as `<skill>: N invocations via plugin cache (matches
+  repo@<sha>)`; copies that name a repo skill but match no version are counted, not used.
+
+Paths under a cached copy are mapped back to the repo skill, so its skill-file table fills
+in. Only skill invocations and skill-file opens are kept, in aggregate; no prompt text is
+read into the report, and projects are named only with `--show-projects`.
+
+## pprof
+
+```
+aptitude profile [path] [--installed] --pprof profile.pb.gz
+                 [--pprof-base <ref>] [--pprof-split <label>]
+go tool pprof -http=: profile.pb.gz        # from the repo root
+```
+
+`--pprof` also writes the profile as a gzipped pprof protobuf, from the same data as the
+report: the steering model, plus whatever sessions were read (your sessions, ledger runs,
+and other projects with `--installed`; nothing else), plus the run ledger for `effect`.
+Without logs it is the static view. The text and `--json` output do not change. The
+profile's comment (`-comments`, or the header of `-top`) carries the session counts and the
+hot-line share. After writing, aptitude prints two `go tool pprof` commands: the web UI, and
+`-list` of the file the top finding points at (by `denials`, `errors` or `prompts`).
+
+### Stacks
+
+Stacks go into the markdown the way pprof stacks go into functions, root first:
+
+```
+skill:local-routine › skills/local-routine/SKILL.md › # Local routines › ## Workflow › ### 3. Register it › ```bash …
+skill:local-routine › skills/local-routine/SKILL.md › # Local routines › ## Hooks › → references/hooks.md › skills/local-routine/references/hooks.md › # Hook › …
+skill:local-routine › (listing)
+loaded › CLAUDE.md › # Project › ## Build › - Run `make check` before…
+other › <file> › …
+```
+
+One frame per heading on the path to the item, named by the heading line; the leaf is the
+item, named by its first ~50 characters: a bullet or paragraph by its first line, a table by
+its header row, a code block by its first non-empty, non-comment line (`$ `-prefixed in a
+`bash`/`sh`/`shell`/`zsh`/`console` block, e.g. `$ claude plugin details local-routine`). A heading's
+own tokens sit on its frame. `(listing)` is the skill's listing entry (name + description,
+line 1). `loaded` holds CLAUDE.md, rules, AGENTS.md and files from outside the repo that the
+sessions loaded. `other` holds attributed lines of files placed nowhere else.
+
+**Names.** pprof's UI takes frame names for Go, C++ or Java symbols: the flame graph would
+shorten `skills/x/SKILL.md` to `SKILL.md`, show only `md` in a narrow box, and cut `(…)` or
+`<…>` out of names with brackets. So in frame names every `.` is written as `․` (U+2024),
+`::` as `∶∶` and the `/` of `/v2/` as `∕`; they look the same and names render whole in the
+flame graph, `-top` and `-list`. A regexp `.` matches them (`-focus='SKILL.md'` works),
+a literal `\.` does not. Each frame's `filename` is the real repo path.
+
+**Lines.** Every frame of a repo file has `filename` = the repo-relative path. An item's
+values are spread over its lines (by characters per line; the parts sum to the item's
+value), one location per line of the same function, so the flame graph shows one box per
+item while `-list` and the source view (run from the repo root) put a value on each
+markdown line. `-list` matches function names (the headings and items), not files, so pick
+a file's frames with `-show`, which also matches the filename:
+
+```
+go tool pprof -list . -show='skills/local-routine/SKILL\.md$' profile.pb.gz   # one file, per line
+go tool pprof -list . -show='SKILL\.md$' profile.pb.gz                       # every SKILL.md
+go tool pprof -list '^## Workflow$' profile.pb.gz                            # one heading
+```
+
+In the web UI, VIEW › Source does the same for the current focus. Scripts have no items:
+their tokens are spread over their lines on the file frame. Hot lines and reads sit on their
+exact line, mapped from the version the session saw (see Older versions above); a hit on a
+line removed since sits on a `(removed since)` frame under its nearest surviving heading, at
+the heading's line, and a hit from a version with unknown text on an `(older version)` frame
+under the file.
+
+**References.** A skill file reached through a reference is a child of that reference:
+`SKILL.md › ## Heading › → references/x.md › references/x.md › …`, where the `→` frame is at
+the reference line. With session logs, a file's opens are split by which reference line led
+to each open (`attrib` edges); opens with no known reference stay directly under
+`skill:<name>`. Without logs, a file hangs under the first reference to it in the model
+(SKILL.md first, then the skill's other files in path order). Tokens are never counted
+twice: each part carries tokens × its share of the opens, and the parts sum to the file's
+total. When a file has several parts, its hot lines and residency sit on the part with the
+most opens. Only references inside the same skill make edges. CLAUDE.md `@imports` are not
+in the steering model, so they make no edges.
+
+### Sample types
+
+Pick one with `-sample_index=<name>` or the SAMPLE menu. Every sample carries all of them;
+unused ones are zero.
+
+| type | unit | meaning |
+|---|---|---|
+| `tokens` (default) | tokens | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1. |
+| `invocations` | count | Skill calls, on the `skill:<name>` frame. |
+| `opens` | count | invocations whose turn opened the file, on the file frame (split across reference frames, see above). |
+| `loads` | count | times a `loaded` file entered context, SKILL.md was injected, or the listing was shown. |
+| `actions` | count | tool calls traced to the line that names them (script, subcommand, flag, path, command), any outcome. |
+| `denials` | count | of those, denied. |
+| `errors` | count | of those, errored. |
+| `reads` | count | times the line was read: a `Read` covering it (whole file or `offset`/`limit`), a `Grep` content hit. |
+| `prompts` | count | of the traced calls, those the user approved at a permission prompt (`decided_by` `user_once`, `user_session`, `user_permanent`). |
+| `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
+| `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
+
+`actions`/`denials`/`errors`/`reads`/`prompts` carry a string label `agent` (`main` or `subagent`).
+A call is attributed only when one line is its unique best match; the rest are counted, not
+placed.
+
+With session logs, a file never opened, a file never loaded and a skill never invoked still
+appear, as a 1-token `(not opened)`, `(not loaded)` or `(not invoked)` leaf: a narrow sliver
+rather than a missing box. Each marker is emitted once per profile, without labels, and only
+when no session group used the file.
+
+`effect` 0 means "tested, no change", and `-top` hides zero values. To list every tested
+item, 0 included, with its runs: `go tool pprof -traces -sample_index=effect -tagfocus=n=1: profile.pb.gz`.
+
+### Labels
+
+Sessions are grouped by their labels, and each group's samples carry them as pprof string
+labels: `origin` (`user`, `run`, `installed`), and for runs `test`, `arm` (`as_is`,
+`without_context`, `variant`, `trigger`), `model` and `steering_hash`. The static view has no
+labels. `effect` samples carry `origin=run` and `test`.
+
+```
+go tool pprof -tags profile.pb.gz                          # every label and its values
+go tool pprof -http=: -tagfocus=arm=as_is profile.pb.gz   # only as-is runs
+go tool pprof -http=: -tagignore=origin=installed profile.pb.gz
+go tool pprof -http=: -tagroot=origin,test profile.pb.gz  # one pseudo-frame per label value at the root
+go tool pprof -http=: -tagleaf=agent -sample_index=actions profile.pb.gz
+```
+
+`effect` sums across the samples shown: focus on one test (`-tagfocus=test=<path>`) to read
+one experiment.
+
+### Diffs
+
+```
+aptitude profile --pprof p.pb.gz --pprof-base main
+go tool pprof -http=: -diff_base p.base.pb.gz p.static.pb.gz
+go tool pprof -top -diff_base p.base.pb.gz p.static.pb.gz
+```
+
+`--pprof-base <ref>` also writes `<stem>.base.pb.gz`, the static profile of the steering at
+`<ref>` (extracted with `git archive`, as `lint --base` does), and `<stem>.static.pb.gz`, the
+static profile of the working tree. pprof matches frames by function name and file, not by
+line, and headings and items are named by their text, so the diff shows token change per
+heading and item even when lines moved. A renamed heading shows as one removed and one added.
+
+```
+aptitude profile --runs --pprof p.pb.gz --pprof-split arm
+go tool pprof -http=: -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz   # what the steering adds
+go tool pprof -http=: -diff_base p.arm-variant.pb.gz p.arm-as_is.pb.gz           # what the removed item adds
+go tool pprof -top -sample_index=actions -diff_base p.arm-without_context.pb.gz p.arm-as_is.pb.gz
+```
+
+`--pprof-split <label>` (one of `origin`, `test`, `arm`, `model`, `steering_hash`) also
+writes one file per value of that label, `<stem>.<label>-<value>.pb.gz` (`none` for groups
+without it), for measured diffs between arms or models. `effect` is in the main file only.
+For `arm`, aptitude suggests the two diffs above when both files exist; the `trigger` arm
+comes from other tests (trigger files), so it is never paired with `as_is`.
+
+### What is not measurable
+
+- **Attention.** Session logs show what entered context and what the agent did, not what it
+  read closely or weighed. `tokens` and `weighted_cost` are exposure, not
+  influence.
+- **Hot lines are acted-on instructions, not causes.** `actions` says a tool call matches the
+  line that names it; the agent may have done it anyway. `reads` says the line was read.
+- **`effect` is the only causal number**: it comes from runs with the item removed. It is as
+  good as the runs behind it (`n`, `n_as_is`); a few runs give a coarse percentage.
+- **Tokens are estimates** (`chars / steering.chars_per_token`), per item and per file; the
+  per-line split is by characters.

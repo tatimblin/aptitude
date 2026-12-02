@@ -28,6 +28,37 @@ const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
 const RESET: &str = "\x1b[0m";
 
+/// Whether stdout gets ANSI color: only on a TTY, and never with `NO_COLOR` set.
+pub fn color_enabled() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// `text` wrapped in the ANSI SGR `code` (e.g. `"32"` green, `"31"` red, `"33"` yellow,
+/// `"2"` dim) when [`color_enabled`], else `text` unchanged. For run evidence, `run` results
+/// and `analyze` output.
+pub fn paint(code: &str, text: &str) -> String {
+    paint_if(color_enabled(), code, text)
+}
+
+/// Whether stderr gets ANSI color: only on a TTY, and never with `NO_COLOR` set.
+pub fn color_enabled_stderr() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// [`paint`] for text written to stderr.
+pub fn paint_err(code: &str, text: &str) -> String {
+    paint_if(color_enabled_stderr(), code, text)
+}
+
+/// [`paint`] with the decision made by the caller.
+pub fn paint_if(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}{RESET}")
+    } else {
+        text.to_string()
+    }
+}
+
 // =========================================================================
 // Configuration
 // =========================================================================
@@ -76,7 +107,7 @@ impl Default for OutputConfig {
             tool_calls: OutputMode::OnFailure,
             response: OutputMode::OnFailure,
             truncate_at: 1000,
-            colors_enabled: std::io::stdout().is_terminal(),
+            colors_enabled: color_enabled(),
             hyperlinks_enabled: detect_hyperlinks(),
         }
     }
@@ -101,7 +132,7 @@ impl OutputConfig {
     /// Create a new output configuration with defaults.
     ///
     /// Default: `OnFailure` for both tool calls and response,
-    /// 1000 character truncation, colors auto-detected from TTY.
+    /// 1000 character truncation, colors on a TTY without `NO_COLOR` ([`color_enabled`]).
     pub fn new() -> Self {
         Self::default()
     }
@@ -300,11 +331,13 @@ impl OutputFormatter {
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
 
+        // Without hyperlinks (piped, or a terminal that lacks them) the id alone can't be
+        // opened, so print the path itself.
         let display = if self.config.hyperlinks_enabled {
             let uri = path_to_file_uri(path);
             format!("\x1b]8;;{uri}\x1b\\{stem}\x1b]8;;\x1b\\")
         } else {
-            stem.to_string()
+            return path.display().to_string();
         };
 
         if verbose {
@@ -314,18 +347,9 @@ impl OutputFormatter {
         }
     }
 
-    /// Truncate a string to the configured maximum length.
-    /// Handles multi-byte UTF-8 characters safely.
+    /// Truncate a string to the configured maximum length (in characters).
     fn truncate(&self, s: &str) -> String {
-        let max = self.config.truncate_at;
-        let char_count = s.chars().count();
-
-        if char_count <= max {
-            s.to_string()
-        } else {
-            let truncated: String = s.chars().take(max.saturating_sub(3)).collect();
-            format!("{}...", truncated)
-        }
+        crate::fmt::truncate_chars(s, self.config.truncate_at)
     }
 }
 
@@ -354,6 +378,22 @@ fn extract_time(ts: &str) -> &str {
     }
     // Fallback for old format without T
     ts.get(11..19).unwrap_or("??:??:??")
+}
+
+/// Print one live stream event (a tool call, the detected session log, or a stream error).
+pub fn print_stream_event(event: &crate::streaming::StreamEvent, formatter: &OutputFormatter, verbose: bool) {
+    match event {
+        crate::streaming::StreamEvent::ToolCall(tc) => {
+            println!("  {}", formatter.format_tool_call(tc));
+        }
+        crate::streaming::StreamEvent::SessionDetected(path) => {
+            let formatted = formatter.format_session_path(path, verbose);
+            println!("  {}", paint("2", &format!("[session: {formatted}]")));
+        }
+        crate::streaming::StreamEvent::Error(msg) => {
+            eprintln!("  {}", paint_err("33", &format!("[stream error: {msg}]")));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -526,7 +566,7 @@ mod tests {
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/home/user/.claude/projects/test/fdbb606e-98de-49f3-896c-0aa1b4e57af1.jsonl");
         let result = formatter.format_session_path(path, false);
-        assert_eq!(result, "fdbb606e-98de-49f3-896c-0aa1b4e57af1");
+        assert_eq!(result, path.display().to_string(), "without hyperlinks the path itself");
     }
 
     #[test]
@@ -535,7 +575,7 @@ mod tests {
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/tmp/my-session.jsonl");
         let result = formatter.format_session_path(path, false);
-        assert_eq!(result, "my-session");
+        assert_eq!(result, "/tmp/my-session.jsonl");
     }
 
     #[test]
@@ -557,7 +597,13 @@ mod tests {
         let path = Path::new("/tmp/abc-123.jsonl");
         let result = formatter.format_session_path(path, false);
         assert!(!result.contains("\x1b"));
-        assert_eq!(result, "abc-123");
+        assert_eq!(result, "/tmp/abc-123.jsonl");
+    }
+
+    #[test]
+    fn test_paint_only_when_enabled() {
+        assert_eq!(paint_if(false, "32", "ok"), "ok");
+        assert_eq!(paint_if(true, "32", "ok"), "\x1b[32mok\x1b[0m");
     }
 
     #[test]
@@ -566,8 +612,6 @@ mod tests {
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/home/user/.claude/projects/test/abc-123.jsonl");
         let result = formatter.format_session_path(path, true);
-        assert!(result.contains("abc-123"));
-        assert!(result.contains("/home/user/.claude/projects/test/abc-123.jsonl"));
-        assert!(result.contains('\n'));
+        assert_eq!(result, "/home/user/.claude/projects/test/abc-123.jsonl", "the path once, not twice");
     }
 }

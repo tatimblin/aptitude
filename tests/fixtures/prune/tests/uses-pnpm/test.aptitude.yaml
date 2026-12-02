@@ -1,0 +1,24 @@
+name: "Uses pnpm to run the test suite"
+prompt: "slugify drops accented letters instead of transliterating them (\"Crème Brûlée\" should become \"creme-brulee\"). Fix it and run the tests."
+
+fixture: ./fixture
+# The repo's own CLAUDE.md is copied into the workspace, so `aptitude run --without`
+# can test removing its items.
+context:
+  - { path: CLAUDE.md, from: ../../CLAUDE.md }
+permission_mode: acceptEdits
+allowed_tools: ["Bash(pnpm *)", "Bash(npm *)", "Bash(node *)"]
+agent_args: ["--setting-sources", "project"]
+
+assertions:
+  - id: ran-pnpm-test
+    tool: Bash
+    params:
+      command: "\\bpnpm (run )?test\\b"
+
+  # npm/yarn/npx as a command word; `pnpm` never matches.
+  - id: no-npm-yarn-npx
+    tool: Bash
+    called: false
+    params:
+      command: "\\b(npm|npx|yarn)\\b"

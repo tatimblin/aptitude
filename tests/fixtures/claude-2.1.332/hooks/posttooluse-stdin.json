@@ -1,0 +1,26 @@
+{
+  "session_id": "f7ed7221-3046-425b-8b6f-a279821a1939",
+  "transcript_path": "/Users/USER/.claude/projects/-private-tmp-aptv0-hook1/f7ed7221-3046-425b-8b6f-a279821a1939.jsonl",
+  "cwd": "/private/tmp/aptv0/hook1",
+  "prompt_id": "6058395f-102c-43b9-b24e-35c9a6786d52",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/private/tmp/aptv0/hook1/notes.md",
+    "content": "hello\n"
+  },
+  "tool_response": {
+    "type": "create",
+    "filePath": "/private/tmp/aptv0/hook1/notes.md",
+    "content": "hello\n",
+    "structuredPatch": [],
+    "originalFile": null,
+    "userModified": false
+  },
+  "tool_use_id": "toolu_01V7XPMFjTnrqFfXTSv7Fu6J",
+  "duration_ms": 6
+}

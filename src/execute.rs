@@ -14,7 +14,7 @@ use crate::config::{Config, RunSettings};
 use crate::parser::ToolCall;
 use crate::report::{AssertionReport, TestReport};
 use crate::streaming::StreamEvent;
-use crate::workspace::{self, PrepareOptions, Workspace};
+use crate::workspace::{self, PrepareOptions, Transform, Workspace};
 use crate::yaml::{run_yaml_test_for_agent, EvaluatedAssertion, GitMode, Test, TestOptions, TestResult};
 
 /// Warning added when the agent's workdir contains the test file.
@@ -68,6 +68,12 @@ pub struct RunOptions<'a> {
     pub needs_snapshot: bool,
     /// Live progress callback.
     pub on_event: Option<EventCallback<'a>>,
+    /// Extra workspace transforms (e.g. an experiment variant), applied after
+    /// the test's `context:` transforms. Needs a fixture when non-empty.
+    pub extra_transforms: Vec<Transform>,
+    /// Append a [`crate::ledger::RunRecord`] for this run (arm `as_is`, or `without_context`
+    /// with [`RunOptions::without_context`]). A ledger error becomes a report warning.
+    pub ledger: Option<crate::ledger::LedgerTarget>,
 }
 
 impl<'a> RunOptions<'a> {
@@ -117,28 +123,28 @@ pub fn execute_test_with_options(
         .clone()
         .or_else(|| test_opts.fixture.as_ref().map(|f| test_dir.join(f)));
 
-    let transforms = if opts.without_context {
-        if fixture.is_none() {
-            bail!("--without-context requires a fixture (`fixture:` in the test or --fixture)");
-        }
-        if test_opts.context.is_empty() {
-            warnings.push("--without-context: the test declares no `context:`; nothing was removed".to_string());
-        }
-        test_opts.context_transforms(&test_dir)?
-    } else {
-        Vec::new()
+    let transforms = workspace_transforms(test_opts, &test_dir, fixture.is_some(), opts, &mut warnings)?;
+
+    // `template:` renders date placeholders in the prompt and the fixture copy, against
+    // one clock reading.
+    let template = test_opts.template.as_ref().filter(|t| t.enabled());
+    let now = crate::template::now_secs();
+    let prompt = match template {
+        Some(_) => crate::template::render(&test.prompt, now),
+        None => test.prompt.clone(),
     };
+    if template.is_some() && fixture.is_none() {
+        warnings.push("`template:` renders only the prompt without a fixture".to_string());
+    }
 
     let workspace: Option<Workspace> = match &fixture {
         Some(fx) => {
             if opts.workdir.is_some() {
                 warnings.push("--workdir is ignored because the test uses a fixture".to_string());
             }
-            Some(workspace::prepare(
-                fx,
-                &transforms,
-                &prepare_options(&test_path_abs, test_opts, &test_dir, opts),
-            )?)
+            let mut prep = prepare_options(&test_path_abs, test_opts, &test_dir, opts);
+            prep.template = template.map(|t| workspace::TemplateRender { files: t.files(), now });
+            Some(workspace::prepare(fx, &transforms, &prep)?)
         }
         None => {
             if test_opts.git.is_some() {
@@ -171,12 +177,31 @@ pub fn execute_test_with_options(
         None
     };
 
+    // What the ledger and the evidence need from the resolved options.
+    let allowed_tools = options.allowed_tools.clone();
+    let model = options.model.clone();
+    let steering = opts.ledger.as_ref().map(|_| {
+        (
+            format!("{:08x}", crate::ledger::steering_hash(&test_path_abs, test_opts, &options)),
+            crate::run::variant::inputs(test, &test_path_abs, test_opts, &options),
+        )
+    });
+
     let harness = AgentHarness::new();
+    // `run.cache_ttl` (default 5m): repeat runs land within minutes, so the cheaper 5m
+    // cache write pays off; the 1h default costs 2× input per written token.
     let config = ExecutionConfig::new()
         .with_working_dir(workdir.clone())
-        .with_options(options);
+        .with_options(options)
+        .with_env(crate::agents::CacheTtl::discover(&test_dir)?.env());
 
-    let run = run_agent(&harness, agent_type, &test.prompt, config, &workdir, workspace.is_some(), opts)?;
+    let run = run_agent(&harness, agent_type, &prompt, config, &workdir, workspace.is_some(), opts)?;
+    let usage = run.session_log_path.as_deref().and_then(crate::ledger::Usage::from_session);
+    let model_id = run
+        .session_log_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| crate::ledger::model_of_log(&t));
 
     let change_set = match &before {
         Some(before) => {
@@ -203,6 +228,58 @@ pub fn execute_test_with_options(
         grader.map(|a| a.as_ref()),
     );
 
+    // Skills the run had installed: none once `--without-context` removed them.
+    let skills = if opts.without_context {
+        Vec::new()
+    } else {
+        crate::evidence::installed_skills(test_opts, &test_dir, fixture.as_deref())
+    };
+    let evidence = crate::evidence::analyze(crate::evidence::EvidenceInput {
+        calls: &run.tool_calls,
+        session_log: run.session_log_path.as_deref(),
+        workdir: Some(&workdir),
+        skills: &skills,
+        allowed_tools: &allowed_tools,
+    });
+    let assertions = assertion_reports(results);
+
+    if let (Some(target), Some((steering_hash, inputs))) = (&opts.ledger, steering) {
+        let mut facts = match &run.session_log_path {
+            Some(log) => crate::ledger::session_texts(log).map(|t| crate::ledger::RunFacts::from_parts(&run.tool_calls, &t)),
+            None => None,
+        };
+        if let Some(f) = facts.as_mut().filter(|f| f.claude_version.is_none() && agent_type == AgentType::Claude) {
+            f.claude_version = claude_version();
+        }
+        let record = crate::ledger::RunRecord {
+            v: crate::ledger::VERSION,
+            ts: crate::evidence::now_secs(),
+            source: target.source.clone(),
+            test_path: crate::evidence::rel_to(&target.root, &test_path_abs),
+            test_name: test.name.clone(),
+            arm: if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs },
+            steering_hash,
+            model,
+            session_log: run.session_log_path.clone(),
+            passed: assertions.iter().all(|a| a.passed),
+            assertions: assertions
+                .iter()
+                .map(|a| crate::ledger::AssertionResult { id: a.id.clone(), passed: a.passed })
+                .collect(),
+            skill_invoked: (!evidence.skills_installed.is_empty()).then_some(!evidence.skill_not_invoked),
+            skills_invoked: evidence.skills_invoked.clone(),
+            tokens: evidence.tokens,
+            usage,
+            input_hash: Some(inputs.hash()),
+            inputs: Some(inputs),
+            facts,
+            truncated: false,
+        };
+        if let Some(w) = crate::ledger::append_record(&target.root, &record) {
+            warnings.push(w);
+        }
+    }
+
     let session_id = run
         .session_log_path
         .as_ref()
@@ -214,14 +291,51 @@ pub fn execute_test_with_options(
 
     Ok(TestReport {
         name: test.name.clone(),
-        assertions: assertion_reports(results),
+        assertions,
         session_id,
         session_log_path: run.session_log_path,
         workdir: Some(workdir),
         change_set,
         stdout: run.stdout,
         warnings,
+        evidence: Some(evidence),
+        weighted_tokens: usage.map(|u| u.weighted(model_id.as_deref())),
+        usage,
+        model_id,
     })
+}
+
+/// Every transform applied to the fixture copy, in order: `context[].from`
+/// copies, then (with `--without-context`) the context removals/replacements,
+/// then [`RunOptions::extra_transforms`].
+fn workspace_transforms(
+    test_opts: &TestOptions,
+    test_dir: &Path,
+    has_fixture: bool,
+    opts: &RunOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Transform>> {
+    if !has_fixture {
+        if opts.without_context {
+            bail!("--without-context requires a fixture (`fixture:` in the test or --fixture)");
+        }
+        if test_opts.has_copy_in() {
+            bail!("`context:` entries with `from:` require a fixture (`fixture:` in the test or --fixture)");
+        }
+        if !opts.extra_transforms.is_empty() {
+            bail!("extra workspace transforms require a fixture (`fixture:` in the test or --fixture)");
+        }
+        return Ok(Vec::new());
+    }
+    let mut transforms = test_opts.copy_in_transforms(test_dir);
+    if opts.without_context {
+        if test_opts.context.is_empty() {
+            warnings.push("--without-context: the test declares no `context:`; nothing was removed".to_string());
+        }
+        transforms.extend(test_opts.context_transforms(test_dir)?);
+    }
+    transforms.extend(opts.extra_transforms.iter().cloned());
+    Ok(transforms)
 }
 
 /// Workspace options for a fixture run. The test file itself and every
@@ -241,7 +355,17 @@ fn prepare_options(
         exclude,
         git_init: test_opts.git == Some(GitMode::Init),
         keep: opts.keep_workdir,
+        template: None,
+        slot: Some(slot_name(test_path_abs)),
     }
+}
+
+/// The deterministic workspace name of a test: `aptitude-t-<hash of its path>`. Repeat runs
+/// of the test get the same cwd, so Claude Code's prompt cache (which includes the cwd)
+/// carries over between them; concurrent runs get `-2`, `-3`, ... (see
+/// [`workspace::SlotDir`]).
+pub fn slot_name(test_path_abs: &Path) -> String {
+    format!("aptitude-t-{}", crate::ledger::content_hash(&[&test_path_abs.to_string_lossy()], &[]))
 }
 
 /// Convert runner results into report entries. The id is the assertion's
@@ -262,6 +386,14 @@ pub fn assertion_reports(results: Vec<EvaluatedAssertion>) -> Vec<AssertionRepor
             }
         })
         .collect()
+}
+
+/// `claude --version` (`2.1.334 (Claude Code)` → `2.1.334`), for a session log without a
+/// `version` field.
+fn claude_version() -> Option<String> {
+    let out = std::process::Command::new("claude").arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().filter(|v| out.status.success() && !v.is_empty()).map(str::to_string)
 }
 
 /// What one agent run produced.
@@ -402,6 +534,60 @@ mod tests {
     }
 
     #[test]
+    fn from_context_and_extra_transforms_applied_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("skills/x")).unwrap();
+        std::fs::write(root.join("skills/x/SKILL.md"), "real").unwrap();
+        std::fs::create_dir_all(root.join("t/fixture/.claude/skills/x")).unwrap();
+        std::fs::write(root.join("t/fixture/.claude/skills/x/SKILL.md"), "stale").unwrap();
+        std::fs::write(root.join("t/fixture/CLAUDE.md"), "c").unwrap();
+        let path = root.join("t/t.aptitude.yaml");
+        std::fs::write(
+            &path,
+            "name: t\nprompt: p\nfixture: fixture\ncontext: [{path: .claude/skills/x, from: ../skills/x}, CLAUDE.md]\nassertions: []\n",
+        )
+        .unwrap();
+        let (_, topts) = crate::yaml::load_test_with_options(&path).unwrap();
+        let test_dir = root.join("t");
+        let fx = test_dir.join("fixture");
+        let prep = |opts: &RunOptions| {
+            let mut w = Vec::new();
+            let ts = workspace_transforms(&topts, &test_dir, true, opts, &mut w).unwrap();
+            workspace::prepare(&fx, &ts, &prepare_options(&path, &topts, &test_dir, opts)).unwrap()
+        };
+
+        // With context: the repo's skill replaces the fixture's copy.
+        let ws = prep(&RunOptions::new());
+        let skill = ws.path().join(".claude/skills/x/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&skill).unwrap(), "real");
+
+        // Extra transforms run after the copy-in, so they edit the real content.
+        let opts = RunOptions {
+            extra_transforms: vec![Transform::Replace(".claude/skills/x/SKILL.md".into(), "variant".into())],
+            ..RunOptions::new()
+        };
+        let ws = prep(&opts);
+        assert_eq!(std::fs::read_to_string(ws.path().join(".claude/skills/x/SKILL.md")).unwrap(), "variant");
+        assert!(ws.path().join("CLAUDE.md").is_file());
+
+        // Without context: the copied-in skill and CLAUDE.md are removed.
+        let opts = RunOptions { without_context: true, ..RunOptions::new() };
+        let ws = prep(&opts);
+        assert!(!ws.path().join(".claude/skills/x").exists());
+        assert!(!ws.path().join("CLAUDE.md").exists());
+
+        // No fixture: from: and extra transforms are errors.
+        let mut w = Vec::new();
+        assert!(workspace_transforms(&topts, &test_dir, false, &RunOptions::new(), &mut w).is_err());
+        let opts = RunOptions {
+            extra_transforms: vec![Transform::Remove("x".into())],
+            ..RunOptions::new()
+        };
+        assert!(workspace_transforms(&TestOptions::default(), &test_dir, false, &opts, &mut w).is_err());
+    }
+
+    #[test]
     fn without_context_requires_fixture() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_test(dir.path(), "");
@@ -440,6 +626,10 @@ mod tests {
             change_set: Some(Default::default()),
             stdout: None,
             warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
+            evidence: Some(Default::default()),
+            usage: Some(crate::ledger::Usage { input: 1, ..Default::default() }),
+            model_id: Some("claude-sonnet-5-5".into()),
+            weighted_tokens: Some(1),
         };
         let reports = vec![report.clone(), report];
         let json = serde_json::to_string_pretty(&reports).unwrap();

@@ -13,11 +13,29 @@ use crate::agents::AgentOptions;
 const DEFAULT_CONFIG_STR: &str = include_str!("../default.aptitude.yaml");
 
 /// Parsed default config, initialized once on first access.
+#[cfg(feature = "yaml")]
 fn default_config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
         serde_yaml::from_str(DEFAULT_CONFIG_STR)
             .expect("embedded default.aptitude.yaml should be valid YAML")
+    })
+}
+
+/// The default config without the `yaml` feature: the values of `default.aptitude.yaml`.
+#[cfg(not(feature = "yaml"))]
+fn default_config() -> &'static Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    let _ = DEFAULT_CONFIG_STR;
+    CONFIG.get_or_init(|| Config {
+        test_pattern: "*.aptitude.{yaml,yml}".into(),
+        root: None,
+        recursive: true,
+        exclude: vec!["target".into(), "node_modules".into(), ".git".into()],
+        defaults: RunDefaults::default(),
+        ledger: true,
+        run: RunConfig::default(),
+        trigger_alias: TriggerAlias::default(),
     })
 }
 
@@ -46,6 +64,66 @@ pub struct Config {
     /// Default run options, overridden by the test file and then the CLI.
     #[serde(default)]
     pub defaults: RunDefaults,
+
+    /// Record every agent run in the run ledger (`.aptitude/runs.jsonl`) and reuse earlier
+    /// runs from it. `ledger: false` turns both off. Default true.
+    #[serde(default = "default_ledger")]
+    pub ledger: bool,
+
+    /// `run:` spend limits and token estimates for `aptitude run`.
+    #[serde(default)]
+    pub run: RunConfig,
+
+    /// The `trigger:` keys this config reads: only `max_runs`, the old name of
+    /// `run.max_runs` (the rest of `trigger:` is read by the lint config).
+    #[serde(default, rename = "trigger")]
+    pub trigger_alias: TriggerAlias,
+}
+
+/// Default for [`RunConfig::max_runs`].
+pub const DEFAULT_MAX_RUNS: u32 = 60;
+
+/// The `run:` block of `.aptitude.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RunConfig {
+    /// Most new agent runs one `aptitude run` may start, over the whole plan (tests, trigger
+    /// prompts, `--without` arms). Over it, `run` prints the plan, runs nothing and exits 2.
+    /// `--max-runs` overrides. Default 60 (`trigger.max_runs` is read as an alias).
+    pub max_runs: Option<u32>,
+    /// Optional cap on the plan's estimated tokens, the same way. Off by default.
+    pub max_tokens: Option<u64>,
+    /// Tokens per run assumed for a test or trigger prompt with no ledger history.
+    pub default_tokens_per_run: DefaultTokens,
+    /// Prompt cache TTL for agent runs: `5m`, `1h` or `default` (see the agent adapter).
+    pub cache_ttl: Option<String>,
+}
+
+/// `run.default_tokens_per_run`: the estimate used when the ledger has no runs to go by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct DefaultTokens {
+    /// One YAML test run. Default 50,000.
+    pub test: u64,
+    /// One trigger prompt run. Default 8,000.
+    pub trigger: u64,
+}
+
+impl Default for DefaultTokens {
+    fn default() -> Self {
+        Self { test: 50_000, trigger: 8_000 }
+    }
+}
+
+/// `trigger.max_runs`, read as an alias of `run.max_runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TriggerAlias {
+    pub max_runs: Option<u32>,
+}
+
+fn default_ledger() -> bool {
+    true
 }
 
 // These field defaults read the embedded config, so the embedded file must set
@@ -76,6 +154,23 @@ pub struct RunSettings {
     pub disallowed_tools: Option<Vec<String>>,
     pub model: Option<String>,
     pub agent_args: Vec<String>,
+    /// MCP servers: `isolated` (default) or `allow`. See [`McpMode`].
+    pub mcp: Option<McpMode>,
+}
+
+/// Which MCP servers a run may load.
+///
+/// `isolated` (the default) keeps the user's own servers out of test runs: the claude.ai
+/// connectors of the logged-in account (Gmail, Calendar, Drive, ...) and user-scope servers
+/// load even under `--setting-sources project`. Isolation passes `--strict-mcp-config`, plus
+/// `--mcp-config <workdir>/.mcp.json` when the workspace has one, so the project's own servers
+/// still load. `allow` passes neither flag. Claude only; other agents ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpMode {
+    #[default]
+    Isolated,
+    Allow,
 }
 
 /// The `defaults:` block of `.aptitude.yaml`.
@@ -95,6 +190,9 @@ impl RunSettings {
         }
         if higher.model.is_some() {
             self.model = higher.model.clone();
+        }
+        if higher.mcp.is_some() {
+            self.mcp = higher.mcp;
         }
         self.agent_args.extend(higher.agent_args.iter().cloned());
         self
@@ -117,6 +215,7 @@ impl RunSettings {
             disallowed_tools: self.disallowed_tools.unwrap_or_default(),
             model: self.model,
             extra_args: self.agent_args,
+            isolate_mcp: self.mcp.unwrap_or_default() == McpMode::Isolated,
         }
     }
 }
@@ -153,6 +252,12 @@ impl Config {
         Ok((config, config_dir))
     }
 
+    /// The run cap: `run.max_runs`, else the old `trigger.max_runs`, else
+    /// [`DEFAULT_MAX_RUNS`].
+    pub fn max_runs(&self) -> u32 {
+        self.run.max_runs.or(self.trigger_alias.max_runs).unwrap_or(DEFAULT_MAX_RUNS)
+    }
+
     /// Merge CLI overrides into this config.
     pub fn with_overrides(mut self, pattern: Option<String>, root: Option<PathBuf>, no_recursive: bool) -> Self {
         if let Some(p) = pattern {
@@ -178,7 +283,7 @@ impl Config {
 }
 
 /// Search for a config file starting from start_dir and walking up to root.
-fn find_config_file(start: &Path) -> Option<PathBuf> {
+pub fn find_config_file(start: &Path) -> Option<PathBuf> {
     let mut current = start.canonicalize().ok()?;
 
     loop {
@@ -197,12 +302,20 @@ fn find_config_file(start: &Path) -> Option<PathBuf> {
 fn load_config(path: &Path) -> Result<Config> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read config file: {:?}", path))?;
-    let config: Config = serde_yaml::from_str(&content)
-        .with_context(|| format!("Failed to parse config file: {:?}", path))?;
-    Ok(config)
+    #[cfg(feature = "yaml")]
+    {
+        let config: Config = serde_yaml::from_str(&content)
+            .with_context(|| format!("Failed to parse config file: {:?}", path))?;
+        Ok(config)
+    }
+    #[cfg(not(feature = "yaml"))]
+    {
+        let _ = content;
+        anyhow::bail!("reading {:?} needs the `yaml` feature", path)
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "yaml"))]
 mod tests {
     use super::*;
 
@@ -232,6 +345,9 @@ mod tests {
 
         let empty: Config = serde_yaml::from_str("{}").unwrap();
         assert!(empty.recursive);
+        assert!(empty.ledger, "the ledger is on by default");
+        let off: Config = serde_yaml::from_str("ledger: false\n").unwrap();
+        assert!(!off.ledger);
     }
 
     #[test]
@@ -260,6 +376,7 @@ mod tests {
             disallowed_tools: Some(vec!["WebFetch".into()]),
             model: Some("haiku".into()),
             agent_args: vec!["--a".into()],
+            mcp: None,
         };
         let test = RunSettings {
             permission_mode: Some("acceptEdits".into()),
@@ -289,6 +406,38 @@ mod tests {
         // An explicitly empty list at a higher layer still replaces.
         let clear = RunSettings { allowed_tools: Some(vec![]), ..Default::default() };
         assert!(RunSettings::resolve(&config, &clear, &none).allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn mcp_isolated_by_default_and_allow_opts_out() {
+        let none = RunSettings::default();
+        assert!(RunSettings::resolve(&none, &none, &none).isolate_mcp);
+        let allow = RunSettings { mcp: Some(McpMode::Allow), ..Default::default() };
+        assert!(!RunSettings::resolve(&allow, &none, &none).isolate_mcp);
+        // A test's `mcp: isolated` overrides a config `allow`.
+        let iso = RunSettings { mcp: Some(McpMode::Isolated), ..Default::default() };
+        assert!(RunSettings::resolve(&allow, &iso, &none).isolate_mcp);
+
+        let config: Config = serde_yaml::from_str("defaults:\n  mcp: allow\n").unwrap();
+        assert_eq!(config.defaults.mcp, Some(McpMode::Allow));
+        assert!(serde_yaml::from_str::<Config>("defaults:\n  mcp: yes-please\n").is_err());
+    }
+
+    #[test]
+    fn run_block_and_max_runs_alias() {
+        let c = Config::default();
+        assert_eq!(c.max_runs(), 60);
+        assert_eq!(c.run.max_tokens, None);
+        assert_eq!(c.run.default_tokens_per_run, DefaultTokens { test: 50_000, trigger: 8_000 });
+        let c: Config = serde_yaml::from_str("trigger: { max_runs: 9, runs: 2 }\n").unwrap();
+        assert_eq!(c.max_runs(), 9, "trigger.max_runs is an alias");
+        let c: Config = serde_yaml::from_str(
+            "run: { max_runs: 100, max_tokens: 2000000, default_tokens_per_run: { trigger: 1000 } }\ntrigger: { max_runs: 9 }\n",
+        )
+        .unwrap();
+        assert_eq!(c.max_runs(), 100, "run.max_runs wins over the alias");
+        assert_eq!(c.run.max_tokens, Some(2_000_000));
+        assert_eq!(c.run.default_tokens_per_run, DefaultTokens { test: 50_000, trigger: 1000 });
     }
 
     #[test]

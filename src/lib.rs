@@ -60,6 +60,7 @@
 pub mod agents;
 #[cfg(feature = "yaml")]
 pub mod cli;
+pub mod command;
 pub mod config;
 pub mod discovery;
 #[cfg(feature = "yaml")]

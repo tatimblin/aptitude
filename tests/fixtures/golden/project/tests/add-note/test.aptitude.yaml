@@ -1,0 +1,21 @@
+name: "Notes skill adds a note"
+prompt: "Add a note titled Standup with the body: ship the release"
+fixture: ./fixture
+context:
+  - { path: .claude/skills/notes, from: ../../.claude/skills/notes }
+allowed_tools: ["Bash(python3 *notes.py add *)"]
+agent_args: ["--setting-sources", "project"]
+assertions:
+  - id: skill-invoked
+    tool: Skill
+    params: { skill: notes }
+  - id: note-added
+    tool: Bash
+    outcome: success
+    params: { command: "notes\\.py add" }
+  - id: search-denied
+    tool: Bash
+    outcome: denied
+    params: { command: "notes\\.py search" }
+  - id: format-read
+    file_read: ".claude/skills/notes/references/format.md"

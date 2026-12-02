@@ -1,0 +1,11 @@
+$ aptitude lint --max-warnings 0 --rule needs-approval --rule duplicate
+exit: 1
+--- stdout
+CLAUDE.md
+  20  info     duplicate  same as CLAUDE.md:9 (similarity 1.00)  (aptitude:facts)
+
+skills/seeded-skill/SKILL.md
+  14  warning  needs-approval  sets `SKILL_DIR`; Claude Code asks: "A variable set in this command can't be checked before it runs" (assigned-variable, claude 2.1.334)  (aptitude:facts)
+                                 command: SKILL_DIR=/opt/seeded; "$SKILL_DIR"/scripts/run.sh
+
+0 errors, 1 warning, 1 info

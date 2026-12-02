@@ -1,0 +1,36 @@
+$ aptitude run --stats --by context
+exit: 0
+--- stdout
+context shared by tests/add-note/test.aptitude.yaml, tests/list-notes/test.aptitude.yaml (sonnet)
+  version   changed  runs   pass  calls  denied  errored   API  wtok/run
+  0badc0de  -           3    0/3    3.3     1.3      0.0   4.3  6.2k
+  6647ab73  context     4   3/4*    3.2     1.0      0.0   4.2  6.4k  (+3%)
+  -         context     1   1/1*      -       -        -     -  -
+  gone:          3x Bash notes.py search  [no allow rule matched]  (expected by test)  (last in 6647ab73)
+                 2x Bash notes.py add, variable set  [sets a variable]  (last in 0badc0de)
+                 2x Bash notes.py list  [no allow rule matched]  (last in 6647ab73)
+                 1x Bash notes.py export  [no allow rule for this tool]  (last in 6647ab73)
+  denied:        none in -
+  * stored results (session log gone); other runs: current assertions evaluated on the log
+  denials by tool, shape and reason: new = in -, not in 6647ab73; still = in both; gone = in an earlier version, not in -
+  wtok: weighted tokens (input 1, cache read ×0.05 at claude-sonnet-5-5, cache write 1.25 5m / 2 1h, output 5)
+
+discrimination (as-is vs --without-context, same steering; min_gap 0.5, min_runs 1, max_p 0.2):
+  tests/add-note/test.aptitude.yaml  (steering ada3e193, model sonnet, n=2/arm, low n)
+    as-is 1/2 on current steering  FLAKY; skill invoked 2/2
+    assertion       as-is  without     p  label
+    skill-invoked     2/2      0/2  0.33  discriminates
+    note-added        2/2      0/2  0.33  discriminates, invocation-proxy
+    search-denied     2/2      0/2  0.33  discriminates, invocation-proxy
+    format-read       1/2      0/2  1.00  insufficient data, invocation-proxy
+  tests/list-notes/test.aptitude.yaml  (steering 1c921158, model sonnet, n=2 vs 1, low n)
+    as-is 2/2 on current steering; skill invoked 1/1
+    assertion   as-is  without     p  label
+    listed        2/2      0/1  0.33  discriminates, invocation-proxy
+    no-edit       2/2      1/1  1.00  guard
+
+  labels:
+    discriminates      The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`.
+    invocation-proxy   Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired.
+    insufficient data  Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`.
+    guard              Passes in every run of both arms (typically `called: false`).

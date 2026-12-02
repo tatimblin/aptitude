@@ -1,0 +1,7 @@
+$ aptitude run --list-tests
+exit: 0
+--- stdout
+plan:
+  tests/add-note/test.aptitude.yaml    1 run  ~6.2k tokens (6.2k/run: median of 2 ledger runs, same steering)
+  tests/list-notes/test.aptitude.yaml  1 run  ~6.6k tokens (6.6k/run: median of 2 ledger runs, same steering)
+total: 2 new run(s) of a cap of 60, 0 reused, ~13k tokens est.

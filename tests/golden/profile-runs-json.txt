@@ -1,0 +1,151 @@
+$ aptitude profile <TMP>/project --runs --projects-dir <TMP>/projects --json
+exit: 0
+--- stdout
+{
+  "version": 2,
+  "root": "<TMP>/project",
+  "sessions": {
+    "user": 0,
+    "runs": 11,
+    "total": 11
+  },
+  "gathered": {
+    "user_from": [],
+    "runs_from": "ledger"
+  },
+  "totals": {
+    "always_loaded": 86,
+    "from_files": 70,
+    "from_listings": 16
+  },
+  "sources": [
+    {
+      "source": "CLAUDE.md",
+      "kind": "claude_md",
+      "load": "always",
+      "tokens": 70,
+      "measured": {
+        "sessions_loaded": 0,
+        "sessions_startup": 0,
+        "loads": 0,
+        "disagreement": "declared always; loaded in 0/6 sessions"
+      }
+    },
+    {
+      "source": ".claude/settings.json",
+      "kind": "settings",
+      "load": "unknown",
+      "tokens": 0
+    }
+  ],
+  "skills": [
+    {
+      "skill": "notes",
+      "in_repo": true,
+      "listing_tokens": 16,
+      "body_tokens": 137,
+      "md_files": 1,
+      "md_tokens": 70,
+      "other_files": 1,
+      "measured": {
+        "listed_sessions": 11,
+        "invoked_sessions": 7,
+        "invocations": 7,
+        "invoked_first": 7,
+        "injected_tokens": 141,
+        "transitive_tokens": null,
+        "then_invoked": {},
+        "trigger_competitors": {}
+      }
+    }
+  ],
+  "other_listed": 1,
+  "skill_files": [
+    {
+      "skill": "notes",
+      "dir": ".claude/skills/notes",
+      "invocations": 7,
+      "files": [
+        {
+          "path": ".claude/skills/notes/scripts/notes.py",
+          "opened": 6,
+          "first_opened": 4,
+          "via": {
+            "Bash-exec": 9
+          }
+        },
+        {
+          "path": ".claude/skills/notes/references/format.md",
+          "opened": 2,
+          "first_opened": 2,
+          "via": {
+            "Read": 2
+          }
+        }
+      ]
+    }
+  ],
+  "hot_lines": {
+    "considered": 19,
+    "traced": 12,
+    "ties": 0,
+    "no_match": 7
+  },
+  "findings": {
+    "sessions": 11,
+    "failed_calls": 8,
+    "failures": [
+      {
+        "path": ".claude/skills/notes/SKILL.md",
+        "line": 13,
+        "calls": 3,
+        "from_older": 0,
+        "denied": 2,
+        "errored": 1,
+        "sessions": 3,
+        "decided_by": {
+          "config": 3
+        },
+        "example": "SKILL_DIR=.claude/skills/notes; python3 \"$SKILL_DIR\"/scripts/notes.py add --title Standup --body \"ship the release\"",
+        "reason": "A variable set in this command can't be checked before it runs",
+        "lint": {
+          "variable set at :12 (lint: needs-approval)": 2
+        }
+      },
+      {
+        "path": ".claude/skills/notes/SKILL.md",
+        "line": 26,
+        "calls": 3,
+        "from_older": 0,
+        "denied": 3,
+        "errored": 0,
+        "sessions": 3,
+        "decided_by": {
+          "config": 3
+        },
+        "example": "python3 .claude/skills/notes/scripts/notes.py search --tag standup",
+        "reason": "This command requires approval"
+      },
+      {
+        "path": ".claude/skills/notes/SKILL.md",
+        "line": 19,
+        "calls": 1,
+        "from_older": 0,
+        "denied": 1,
+        "errored": 0,
+        "sessions": 1,
+        "decided_by": {
+          "config": 1
+        },
+        "example": "python3 .claude/skills/notes/scripts/notes.py list --all",
+        "reason": "This command requires approval"
+      }
+    ],
+    "failed_untraced": 1,
+    "prompted_calls": 0,
+    "prompts": [],
+    "prompted_untraced": 0,
+    "costly_sections": [],
+    "unopened": []
+  }
+}

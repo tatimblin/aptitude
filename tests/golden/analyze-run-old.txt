@@ -1,0 +1,29 @@
+$ aptitude analyze tests/add-note/test.aptitude.yaml runs/a0000001-1111-4000-8000-000000000001.jsonl
+exit: 1
+--- stdout
+
+Analyzing: "Notes skill adds a note"
+Session: runs/a0000001-1111-4000-8000-000000000001.jsonl
+Agent: claude
+
+Found 4 tool calls
+
+[08:00:03] Skill: notes
+[08:00:06] Read: /private/var/folders/zz/T/aptitude-ws-add-1/.claude/skills/notes/references/format.md
+[08:00:08] Bash: SKILL_DIR=/private/var/folders/zz/T/aptitude-ws-add-1/.claude/skills/notes; python3 "$SKILL_DIR"/scripts/notes.py add --title Standup --body "ship the release"
+[08:00:10] Bash: python3 /private/var/folders/zz/T/aptitude-ws-add-1/.claude/skills/notes/scripts/notes.py search --tag standup
+
+Evaluating assertions...
+
+Run evidence:
+  • denied: Bash `SKILL_DIR=/private/var/folders/zz/T/aptitude-ws-add-1/.claude/skills/notes; python3 "$SKILL_DIR"/scr…` — the form SKILL.md:13 prescribes (notes); variable set at SKILL.md:12 (lint: needs-approval); matched by script + subcommand `add` + `--body` + `--title` + same shape [A variable set in this command can't be checked before it runs]
+  • denied: Bash `python3 /private/var/folders/zz/T/aptitude-ws-add-1/.claude/skills/notes/scripts/notes.py search --t…` — the form SKILL.md:26 prescribes (notes); matched by script + subcommand `search` + `--tag` + same shape [This command requires approval]
+  • allow rule matched only denied calls: Bash(python3 *notes.py add *)
+
+  ✓ Skill with skill='notes' called
+  ✗ Bash with command='notes\.py add' [outcome: success] called
+    └─ tool 'Bash' with params command='notes\.py add' was never called
+  ✓ Bash with command='notes\.py search' [outcome: denied] called
+  ✓ file read: .claude/skills/notes/references/format.md
+
+Results: 3/4 passed

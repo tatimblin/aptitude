@@ -1,0 +1,109 @@
+$ aptitude lint --base base --json
+exit: 0
+--- stdout
+{
+  "diagnostics": [
+    {
+      "rule": "section-removed",
+      "severity": "info",
+      "layer": "fact",
+      "origin": "aptitude:facts",
+      "path": "skills/seeded-skill/SKILL.md",
+      "line": 3,
+      "item_id": "skills/seeded-skill/SKILL.md#/0279da77",
+      "message": "removed sections `Troubleshooting`, `Planted fixture` but the unchanged description still names \"fixture\", \"planted\", \"testing\"",
+      "evidence": [
+        "the body no longer mentions these; 6 lines gone"
+      ]
+    },
+    {
+      "rule": "steps-reordered",
+      "severity": "info",
+      "layer": "fact",
+      "origin": "aptitude:facts",
+      "path": "skills/seeded-skill/SKILL.md",
+      "line": 19,
+      "item_id": "skills/seeded-skill/SKILL.md#seeded-skill/steps/08a30f09",
+      "message": "step `Ship the build to staging.` moved from position 3 to 1 of 3, now first",
+      "evidence": [
+        "base order: `Build the project with make build.` → `Run the checks with the run script.` → `Ship the build to staging.`"
+      ]
+    },
+    {
+      "rule": "moved-to-reference",
+      "severity": "info",
+      "layer": "fact",
+      "origin": "aptitude:facts",
+      "path": "skills/seeded-skill/references/guide.md",
+      "line": 7,
+      "item_id": "skills/seeded-skill/references/guide.md#guide/troubleshooting/f40e6c2a",
+      "message": "3 lines moved from SKILL.md (loads on invoke) to references/guide.md (loads only when opened)",
+      "evidence": [
+        "e.g. \"If the run script fails, delete the cache directory and retry it.\""
+      ]
+    }
+  ],
+  "rules_run": [
+    [
+      "budget",
+      ".aptitude.yaml",
+      "info"
+    ],
+    [
+      "coverage",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "duplicate",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "env-undocumented",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "moved-to-reference",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "needs-approval",
+      "aptitude:facts",
+      "warning"
+    ],
+    [
+      "orphan-file",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "section-removed",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "skill-dependency",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "skill-frontmatter",
+      "aptitude:facts",
+      "error"
+    ],
+    [
+      "stale-ref",
+      ".aptitude.yaml",
+      "warning"
+    ],
+    [
+      "steps-reordered",
+      "aptitude:facts",
+      "info"
+    ]
+  ],
+  "hidden": 6
+}

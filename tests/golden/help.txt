@@ -1,0 +1,19 @@
+$ aptitude --help
+exit: 0
+--- stdout
+Test harness for AI agent steering: lint it, run tests against it, profile its use
+
+Usage: aptitude <COMMAND>
+
+Commands:
+  lint     Is my steering broken? Lint steering files (static, no agent runs)
+  run      Does my steering work? Run tests and trigger files (executes the agent)
+  profile  What does my steering cost, and what does the agent use? (session logs)
+  analyze  Analyze an existing session log against a test (no execution)
+  agents   List available agents
+  log      Execute an agent with a prompt and display its tool calls (no assertions)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

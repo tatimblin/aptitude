@@ -1,0 +1,20 @@
+$ aptitude lint
+exit: 1
+--- stdout
+CLAUDE.md
+   0  info     budget     always-loaded steering ~98 tokens per session, over your budget of 50 (a threshold you set, not a defect — trim only if the content isn't needed)  (.aptitude.yaml)
+                            CLAUDE.md: ~98 tokens
+   8  info     stale-ref  `scripts/deploy.sh` doesn't exist  (.aptitude.yaml)
+                            never existed in git history; may be a placeholder or runtime path
+  20  info     duplicate  same as CLAUDE.md:9 (similarity 1.00)  (aptitude:facts)
+
+skills/seeded-skill/SKILL.md
+   2  error    skill-frontmatter  name "wrong-name" does not match the directory "seeded-skill"  (aptitude:facts)
+  14  warning  needs-approval     sets `SKILL_DIR`; Claude Code asks: "A variable set in this command can't be checked before it runs" (assigned-variable, claude 2.1.334)  (aptitude:facts)
+                                    command: SKILL_DIR=/opt/seeded; "$SKILL_DIR"/scripts/run.sh
+
+skills/seeded-skill/references/orphan.md
+  0  info     orphan-file  `references/orphan.md` isn't mentioned by SKILL.md or anything it links to; the agent may never find it  (aptitude:facts)
+                             skill: wrong-name
+
+1 error, 1 warning, 4 info

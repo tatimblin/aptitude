@@ -1,0 +1,22 @@
+$ aptitude analyze <REPO>/tests/fixtures/golden/analyze/skills.aptitude.yaml <REPO>/tests/fixtures/claude-2.1.332/skills/invoke.jsonl
+exit: 0
+--- stdout
+
+Analyzing: "Skills: the greeter fires"
+Session: <REPO>/tests/fixtures/claude-2.1.332/skills/invoke.jsonl
+Agent: claude
+
+Found 1 tool calls
+
+[22:28:55] Skill: demo-greeter
+
+Evaluating assertions...
+
+Run evidence:
+  • skill not invoked (greeter) — failures below may be a trigger problem, not the skill's content
+
+  ✓ Skill with skill='greeter' called
+  ✓ Skill with skill='demo-greeter' called
+  ✓ Bash not called
+
+Results: 3/3 passed

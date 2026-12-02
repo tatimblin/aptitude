@@ -1,0 +1,35 @@
+$ aptitude profile <TMP>/project --runs --projects-dir <TMP>/projects
+exit: 0
+--- stdout
+profile of <TMP>/project: 11 sessions (0 yours, 11 aptitude runs via ledger)
+Measured columns are counts from session logs.
+Tokens are estimates (chars / steering.chars_per_token).
+
+findings (11 sessions: 0 yours, 11 runs)
+  failed calls by steering line (8 failed calls in all; each on one line, a compound command on its first part's):
+    .claude/skills/notes/SKILL.md:13  2 denied, 1 errored in 3/11 sessions (2: variable set at :12 (lint: needs-approval))  `SKILL_DIR=.claude/skills/notes; python3 "$SKILL_DIR"/script…`
+        [A variable set in this command can't be checked before it runs]
+    .claude/skills/notes/SKILL.md:26  3 denied in 3/11 sessions                                                             `python3 .claude/skills/notes/scripts/notes.py search --tag …`
+        [This command requires approval]
+    .claude/skills/notes/SKILL.md:19  1 denied in 1/11 sessions                                                             `python3 .claude/skills/notes/scripts/notes.py list --all`
+        [This command requires approval]
+    + 1 call traced to no line (no match, or a tie)
+  permission prompts you answered, by steering line: none traced (0 approved in all)
+
+steering files (2)
+  path                   kind       load     tokens  loaded in  at startup  loads  note
+  CLAUDE.md              claude_md  always       70          0           0      0  ! declared always; loaded in 0/6 sessions
+  .claude/settings.json  settings   unknown       0
+
+skills (1)
+  skill  listing  body  md files (tokens)  other files  listed  invoked  calls  first  injected  +transitive  then invoked
+  notes       16   137             1 (70)            1      11        7      7    7/7       141            -
+  + 1 other skills listed (not in the repo), never invoked
+
+skill files (opened in the turn after an invocation: Read, Grep, Bash reads, Bash exec)
+  notes (7 invocations)
+    file                                       opened  first  via
+    .claude/skills/notes/scripts/notes.py         6/7      4  Bash-exec (9)
+    .claude/skills/notes/references/format.md     2/7      2  Read (2)
+
+always loaded: 86 tokens (70 from always-loaded files, 16 from skill listings)

@@ -1,0 +1,35 @@
+$ aptitude analyze <REPO>/tests/fixtures/golden/analyze/outcomes.aptitude.yaml <REPO>/tests/fixtures/claude-2.1.332/outcomes/11111111-0000-4000-8000-000000000001.jsonl
+exit: 1
+--- stdout
+
+Analyzing: "Outcomes: reads, denials, errors"
+Session: <REPO>/tests/fixtures/claude-2.1.332/outcomes/11111111-0000-4000-8000-000000000001.jsonl
+Agent: claude
+
+Found 7 tool calls
+
+[01:13:50] Read: /w/proj/package.json
+[01:13:55] Bash: ls; false
+[01:16:00] Write: /w/proj/openapi.json
+[01:16:10] Edit: /w/proj/src/a.js
+[01:16:12] Grep: x
+[01:16:20] Bash: node --test test/
+[01:16:30] Glob: **/*.js
+
+Evaluating assertions...
+
+Run evidence:
+  • denied: Write `/w/proj/openapi.json` [Claude requested permissions to write to /w/proj/openapi.json, but you haven't granted it …]
+  • denied: Edit `/w/proj/src/a.js` [Claude requested permissions to edit /w/proj/src/a.js, but you haven't granted it yet.]
+  • allow rule matched only denied calls: Write(openapi.json)
+  • allow rule matched no call: Bash(npm publish *)
+
+  ✓ Read with file_path='package.json' called
+  ✗ Write [outcome: not_denied] called
+    └─ tool 'Write' was never called
+  ✓ Edit with file_path='src/**' [outcome: denied] called
+  ✓ Bash with command='node --test' called after the last Edit
+  ✓ Bash with command='npm publish' not called
+  ✓ file not read: secrets/**
+
+Results: 5/6 passed

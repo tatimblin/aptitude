@@ -1,0 +1,46 @@
+$ aptitude run --list-tests --json
+exit: 0
+--- stdout
+{
+  "plan": {
+    "rows": [
+      {
+        "kind": "test",
+        "path": "tests/add-note/test.aptitude.yaml",
+        "name": "Notes skill adds a note",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 6237,
+        "est_tokens": 6237,
+        "basis": "median of 2 ledger runs, same steering",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "tests/list-notes/test.aptitude.yaml",
+        "name": "Notes skill lists notes",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 6622,
+        "est_tokens": 6622,
+        "basis": "median of 2 ledger runs, same steering",
+        "detail": "1 run"
+      }
+    ],
+    "runs": 2,
+    "test_runs": 2,
+    "trigger_runs": 0,
+    "confirm_max": 0,
+    "reused": 0,
+    "est_tokens": 12859,
+    "limits": {
+      "max_runs": 60,
+      "max_tokens": null
+    },
+    "over_cap": []
+  }
+}

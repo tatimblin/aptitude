@@ -1,0 +1,16 @@
+name: "Skills: the greeter fires"
+prompt: "Give me a formal greeting for Ada"
+fixture: ./fixture
+context:
+  - { path: .claude/skills/demo-greeter, from: ../../trigger/repo/.claude/skills/demo-greeter }
+agent_args: ["--setting-sources", "project"]
+assertions:
+  - id: greeter
+    tool: Skill
+    params: { skill: greeter }
+  - id: demo-greeter
+    tool: Skill
+    params: { skill: demo-greeter }
+  - id: no-bash
+    tool: Bash
+    called: false

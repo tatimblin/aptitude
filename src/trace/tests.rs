@@ -70,7 +70,7 @@ fn subagent_logs_are_tagged_and_merged() {
     // Sorted by timestamp.
     assert!(calls.windows(2).all(|w| w[0].timestamp <= w[1].timestamp || w[1].timestamp.is_empty()));
     // Subagent API calls count, but the main session's model is the main session's.
-    assert!(t.api_calls() > t.events.iter().filter(|e| matches!(e, Event::Api(a) if a.main)).count());
+    assert!(t.api_calls() > t.events.iter().filter(|e| matches!(e, Event::Api(a) if a.file == 0)).count());
 }
 
 #[test]
@@ -115,6 +115,32 @@ fn main_skill_calls_keep_order_and_repeats_but_not_subagents() {
     let sub = SubagentLog { id: "x".into(), text: s("u3", "c", "other"), ..Default::default() };
     let t = decode_claude(&main, Some(&[sub]));
     assert_eq!(t.main_skill_calls(), ["notes", "notes", "plan"]);
+}
+
+#[test]
+fn a_message_repeated_in_a_subagent_log() {
+    let msg = |id: &str| {
+        line(json!({"type":"assistant","message":{"id":id,"model":"claude-x","usage":{"input_tokens":10,"output_tokens":5}}}))
+    };
+    let sub = SubagentLog { id: "s".into(), text: msg("m1") + &msg("m2"), ..Default::default() };
+    let t = decode_claude(&(msg("m1") + &msg("m1")), Some(&[sub]));
+    // Usage counts it once per log, tokens and API calls once.
+    assert_eq!(t.usage().input, 30);
+    assert_eq!(t.total_tokens(), 30);
+    assert_eq!(t.api_calls(), 2);
+}
+
+#[test]
+fn who_decided_comes_from_the_first_result_line_that_says() {
+    let result = |uuid: &str, decision: Value| {
+        line(json!({"type":"user","uuid":uuid,"permissionDecision":decision,
+            "message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"ok"}]}}))
+    };
+    let log = tool_use("u1", "b", "Bash", json!({"command":"ls"}))
+        + &result("u2", Value::Null)
+        + &result("u3", json!({"decision":"accept","source":"user_temporary"}));
+    let t = decode_claude(&log, Some(&[]));
+    assert_eq!(call(&t, "b").outcome.as_ref().unwrap().decided_by, Some(DecidedBy::UserOnce));
 }
 
 #[test]

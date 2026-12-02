@@ -7,9 +7,11 @@
 //!   marked on the line itself by `permissionDecision.decision == "reject"` or
 //!   `toolDenialKind`; who decided it, from the line's `permissionDecision.source` /
 //!   `grantScope` ([`DecidedBy`]); the reason code, `permissionDecision.reasonCode`
-//!   ([`crate::reasons::code`]). The first result for an id wins;
-//! - API calls: `assistant` lines, one per `message.id` (one response spans several lines),
-//!   with `message.usage` and `message.model`;
+//!   ([`crate::reasons::code`]). The first result for an id wins (who decided: the first
+//!   that says);
+//! - API calls: `assistant` lines, one per `message.id` and log file (one response spans
+//!   several lines; a subagent log can repeat messages of its parent's), with
+//!   `message.usage` (from the first line that has one) and `message.model`;
 //! - steering loads (main log): `attachment.type == "instructions"` (startup, `files[]`) and
 //!   `"nested_memory"` (lazy, after a file access);
 //! - the skill listing: `attachment.type == "skill_listing"` (`names[]`); a max-turns stop:
@@ -21,7 +23,8 @@
 //!   logs) an `isCompactSummary` user line.
 //!
 //! A line repeated with the same `uuid` is read once, except that its tool calls are kept,
-//! marked [`Call::repeat`] (as is a tool_use repeated with the same id). Subagent logs add
+//! marked [`Call::repeat`] (as is a tool_use repeated with the same id), and its message
+//! counts as an API call of its log file. Subagent logs add
 //! tool calls, API calls, listings and injected skill bodies, never turn boundaries or
 //! steering loads.
 
@@ -48,8 +51,8 @@ pub struct SubagentLog {
 }
 
 /// Decode a main session log and its subagent logs (in the order given; [`read_claude`]
-/// sorts them by depth, then id). `subagents` is `None` when the session has no
-/// `subagents/` directory (logs written before Claude Code 2.1.332).
+/// gives them in file-name order). `subagents` is `None` when the session has no `subagents/` directory
+/// (logs written before Claude Code 2.1.332).
 pub fn decode_claude(main: &str, subagents: Option<&[SubagentLog]>) -> Trace {
     let mut d = Decoder::default();
     d.trace.meta = TraceMeta { agent: "claude", subagents_dir: subagents.is_some(), ..Default::default() };
@@ -75,7 +78,9 @@ pub fn read_claude(path: &Path, settle: Duration) -> anyhow::Result<Trace> {
     let dir = subagents_dir(path);
     let has_dir = dir.is_dir();
     let mut files = wait_for_subagents(&dir, settle);
-    files.sort_by_key(|f| (f.meta.as_ref().and_then(|m| m.spawn_depth).unwrap_or(1), f.id.clone()));
+    // File-name order, as every reader before the Trace listed them (`agent-a-x.jsonl` sorts
+    // before `agent-a.jsonl`); the assertions' view orders them by (depth, id) itself.
+    files.sort_by(|a, b| a.jsonl.cmp(&b.jsonl));
     let mut logs = Vec::new();
     let mut unreadable = Vec::new();
     for f in files {
@@ -194,8 +199,8 @@ struct Decoder {
     trace: Trace,
     seen_uuid: HashSet<String>,
     seen_call: HashSet<String>,
-    /// message id → index of its [`Event::Api`].
-    seen_msg: HashMap<String, usize>,
+    /// (log file, message id) → index of its [`Event::Api`].
+    seen_msg: HashMap<(usize, String), usize>,
     outcomes: HashMap<String, Outcome>,
     /// Grep calls in content mode: id → (search path, cwd of the line).
     grep: HashMap<String, (Option<String>, Option<String>)>,
@@ -247,9 +252,7 @@ impl Decoder {
                 if main && self.trace.meta.model_id.is_none() {
                     self.trace.meta.model_id = model_of(o);
                 }
-                if !dup {
-                    self.api(o, &ts, main);
-                }
+                self.api(o, &ts, file);
                 let actor = match agent {
                     Some(a) => Some(a.clone()),
                     None if sidechain => Some(AgentRef {
@@ -318,7 +321,7 @@ impl Decoder {
         }
     }
 
-    fn api(&mut self, o: &Value, ts: &str, main: bool) {
+    fn api(&mut self, o: &Value, ts: &str, file: usize) {
         let msg = o.get("message");
         let usage = msg.and_then(|m| m.get("usage")).map(|u| {
             let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -334,17 +337,17 @@ impl Decoder {
         });
         let msg_id = msg.and_then(|m| m.get("id")).and_then(Value::as_str).map(String::from);
         if let Some(id) = &msg_id {
-            if let Some(&i) = self.seen_msg.get(id) {
+            if let Some(&i) = self.seen_msg.get(&(file, id.clone())) {
                 // A later line of the same response: only its usage, when the first had none.
                 if let (Event::Api(a), Some(u)) = (&mut self.trace.events[i], usage) {
                     a.usage.get_or_insert(u);
                 }
                 return;
             }
-            self.seen_msg.insert(id.clone(), self.trace.events.len());
+            self.seen_msg.insert((file, id.clone()), self.trace.events.len());
         }
         let model = msg.and_then(|m| m.get("model")).and_then(Value::as_str).map(String::from);
-        self.trace.events.push(Event::Api(Api { msg_id, ts: ts.to_string(), model, usage, main }));
+        self.trace.events.push(Event::Api(Api { msg_id, ts: ts.to_string(), model, usage, file }));
     }
 
     fn user(&mut self, o: &Value, ts: &str, main: bool) {
@@ -383,7 +386,9 @@ impl Decoder {
                 }
             }
             let reason_code = crate::reasons::code(raw_code, &text);
-            self.outcomes.entry(id.to_string()).or_insert(Outcome { status, decided_by, reason_code, text });
+            // The first result wins; who decided comes from the first result line that says.
+            let o = self.outcomes.entry(id.to_string()).or_insert(Outcome { status, decided_by, reason_code, text });
+            o.decided_by = o.decided_by.or(decided_by);
         }
         if main && o.get("isCompactSummary").and_then(Value::as_bool) == Some(true) && !ts.is_empty() {
             self.trace.events.push(Event::Compaction { ts: ts.to_string(), summary: true });

@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::parser::{AgentRef, ToolCall, ToolOutcome};
 
-pub use decode_claude::{decode_claude, read_claude, SubagentLog};
+pub use decode_claude::{decode_claude, injected_body, read_claude, SubagentLog};
 
 /// One decoded session.
 #[derive(Debug, Clone, Default)]
@@ -70,8 +70,8 @@ pub enum Event {
     Load(Load),
     /// A `skill_listing` attachment: the skill names listed to the agent.
     Listing { names: Vec<String> },
-    /// An API call: an assistant message (one per `message.id`; lines without an id each
-    /// count as one).
+    /// An API call: an assistant message, once per `message.id` and log file (lines
+    /// without an id each count as one).
     Api(Api),
     /// A genuine user prompt, i.e. a turn start (main log only, timestamped).
     Prompt { ts: String },
@@ -169,8 +169,8 @@ pub struct Api {
     pub model: Option<String>,
     /// `message.usage`, from the first of its lines that has one.
     pub usage: Option<TokenCounts>,
-    /// Made by the main session.
-    pub main: bool,
+    /// Which log it is in: 0 the main log, then the subagent logs in order.
+    pub file: usize,
 }
 
 /// `message.usage` as logged.
@@ -299,7 +299,8 @@ impl Trace {
     /// The calls as [`ToolCall`]s, for assertions: the main log's calls (its sidechain lines
     /// only when there is no `subagents/` directory, tagged as subagent calls) and every
     /// subagent log's, merged by timestamp ([`crate::parser::merge_by_timestamp`]: ties keep
-    /// the main log first, then the subagent logs in order). Fails on an undecodable line.
+    /// the main log first, then the subagent logs by (depth, id)). Fails on an undecodable
+    /// line.
     pub fn tool_calls(&self) -> anyhow::Result<Vec<ToolCall>> {
         if let Some(e) = self.errors.first() {
             anyhow::bail!("{e}");
@@ -320,6 +321,9 @@ impl Trace {
                 outcome: c.outcome.as_ref().map(|o| o.status),
                 agent: c.actor.clone(),
             });
+        }
+        if let Some((_, subs)) = groups.split_first_mut() {
+            subs.sort_by_key(|g| g.first().and_then(|c| c.agent.as_ref()).map(|a| (a.depth, a.id.clone())));
         }
         Ok(crate::parser::merge_by_timestamp(groups))
     }

@@ -6,7 +6,7 @@ use super::{decode_claude::SKILL_BASE, Event, Trace};
 use crate::ledger::Usage;
 
 impl Trace {
-    /// The API calls' token usage, once per message. Cache writes are split by
+    /// The API calls' token usage, once per message and log file. Cache writes are split by
     /// `cache_creation.ephemeral_{5m,1h}_input_tokens`; writes not covered by that split
     /// count as 5m writes.
     pub fn usage(&self) -> Usage {
@@ -22,9 +22,17 @@ impl Trace {
     }
 
     /// Input (cached or not), cache-write and output tokens of the API calls, once per
-    /// message.
+    /// message (in the first log file that has its usage).
     pub fn total_tokens(&self) -> u64 {
-        self.api_usage().map(|u| u.input + u.cache_write + u.cache_read + u.output).sum()
+        let mut seen = std::collections::HashSet::new();
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Api(a) => a.usage.as_ref().filter(|_| a.msg_id.as_ref().is_none_or(|id| seen.insert(id))),
+                _ => None,
+            })
+            .map(|u| u.input + u.cache_write + u.cache_read + u.output)
+            .sum()
     }
 
     fn api_usage(&self) -> impl Iterator<Item = &super::TokenCounts> {
@@ -36,7 +44,15 @@ impl Trace {
 
     /// Distinct assistant message ids (main session and subagents).
     pub fn api_calls(&self) -> usize {
-        self.events.iter().filter(|e| matches!(e, Event::Api(a) if a.msg_id.is_some())).count()
+        let ids: std::collections::HashSet<&str> = self
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Api(a) => a.msg_id.as_deref(),
+                _ => None,
+            })
+            .collect();
+        ids.len()
     }
 
     /// The main session's model id ([`super::TraceMeta::model_id`]).

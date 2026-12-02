@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.1
 
 ### Fixed
 - A skill invoked as a slash command (`/name` or `/plugin:name`, including `claude -p "/plugin:name ..."`) now counts as an invocation. Claude Code logs no `Skill` call for it, so `profile` reported such skills as never invoked and `--installed` skipped the session; its skill-file reads were not counted either. It is now read as a `Skill` call (id `slash:<uuid>`), which assertions on `tool: Skill` also see.

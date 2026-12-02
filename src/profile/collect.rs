@@ -226,7 +226,7 @@ pub fn gather(root: &Path, src: &Sources) -> (Vec<Session>, Gathered) {
 /// dirs, or lies in the plugin cache (`<projects>/../plugins/cache`) and is a copy of a repo
 /// skill's SKILL.md at some commit (see [`Attributor`]). Each kept session is reduced to those invocations (input: the repo skill's name
 /// only) and the calls that touch the skill's directory; loads, listings, other calls and
-/// all text are dropped. Only files containing `"name":"Skill"` are parsed.
+/// all text are dropped. Only files containing `"name":"Skill"` or `<command-name>` are parsed.
 pub fn installed(
     projects: &Path,
     root: &Path,
@@ -272,7 +272,9 @@ pub fn installed(
                     text.push_str(&String::from_utf8_lossy(&b));
                 }
             }
-            if !text.contains(r#""name":"Skill""#) || !mentions_base_under(&text, &mut attr) {
+            // A Skill call, or a slash-command invocation (no tool_use; see trace::decode_claude).
+            let invoked = text.contains(r#""name":"Skill""#) || text.contains("<command-name>");
+            if !invoked || !mentions_base_under(&text, &mut attr) {
                 continue;
             }
             let Ok(s) = parse_file(&f, Origin::Installed, cpt) else { continue };

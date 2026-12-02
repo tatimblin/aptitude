@@ -23,6 +23,11 @@ General log facts:
   Its text is `"Base directory for this skill: <abs dir>\n\n<body without frontmatter>\n\nARGUMENTS: Ada"`.
   **There is no Read of SKILL.md.** The Skill tool loads it.
 - Later assistant lines carry `"attributionSkill":"demo-greeter"`.
+- A skill invoked as a slash command (2.1.334, from `claude -p "/compound-engineering:ce-code-review ..."`,
+  2026-12-02) logs **no Skill tool_use**. The prompt line's text is
+  `<command-message>plugin:name</command-message>\n<command-name>/plugin:name</command-name>\n<command-args>...</command-args>`.
+  Its child line (`parentUuid` is the prompt's `uuid`) is `isMeta:true` with no `sourceToolUseID`,
+  and carries the same `"Base directory for this skill: <abs dir>\n\n<body>"` text.
 - Listing: a `type:"attachment"` line with `attachment.type:"skill_listing"`, `names[]`, `skillCount`, `isInitial`, `digests[]`, `content`.
   - With `--setting-sources project`, 16 skills are listed: `demo-greeter` plus 15 bundled built-ins
     (`dataviz update-config keybindings-help code-review simplify fewer-permission-prompts claude-approvals loop schedule claude-api workflow-authoring run plugin-authoring init security-review`).

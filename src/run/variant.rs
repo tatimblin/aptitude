@@ -1039,9 +1039,9 @@ fn ensure_runs(
     while done < n {
         let batch = (n - done).min(PARALLEL_RUNS);
         progress(&format!("{}: {}, runs {}-{} of {n}", t.test_path.display(), kind.describe(), done + 1, done + batch));
-        let results: Vec<Result<TestReport>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..batch).map(|_| s.spawn(|| runner.run(job))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("agent run panicked")))).collect()
+        let results: Vec<Result<TestReport>> = super::parallel_map(&vec![(); batch], batch, |_, _| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run(job)))
+                .unwrap_or_else(|_| Err(anyhow!("agent run panicked")))
         });
         let mut first_err = None;
         for r in results {

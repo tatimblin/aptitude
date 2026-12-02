@@ -467,51 +467,25 @@ fn run_jobs(
     total: usize,
     on_done: &(dyn Fn(usize, usize) + Sync),
 ) -> Vec<RunResult> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(offset);
-    let results: Mutex<Vec<Option<RunResult>>> = Mutex::new(vec![None; jobs.len()]);
     let workers = match opts.parallel {
         0 => MAX_PARALLEL,
         n => n,
-    }
-    .min(jobs.len());
-
-    std::thread::scope(|scope| {
-        for slot in 0..workers {
-            let (next, done, results) = (&next, &done, &results);
-            scope.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some(job) = jobs.get(i) else { break };
-                let (skill, _) = &plan.skills[job.skill];
-                let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
-                let out = slots
-                    .get(job.skill, slot)
-                    .and_then(|ws| run_once(harness, &ws, skill, prompt, opts));
-                if let (Some(l), Ok(o)) = (ledger, &out) {
-                    l.record(plan, job, o, opts.model.clone());
-                }
-                let (outcome, usage, model_id) = match out {
-                    Ok(o) => (Ok(o.evidence), o.usage, o.model_id),
-                    Err(e) => (Err(format!("{e:#}")), Usage::default(), None),
-                };
-                results.lock().unwrap()[i] = Some(RunResult {
-                    skill: job.skill,
-                    kind: job.kind,
-                    prompt: job.prompt,
-                    outcome,
-                    usage,
-                    model_id,
-                    reused: false,
-                });
-                on_done(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            });
+    };
+    crate::run::parallel_map(jobs, workers, |slot, job| {
+        let (skill, _) = &plan.skills[job.skill];
+        let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
+        let out = slots.get(job.skill, slot).and_then(|ws| run_once(harness, &ws, skill, prompt, opts));
+        if let (Some(l), Ok(o)) = (ledger, &out) {
+            l.record(plan, job, o, opts.model.clone());
         }
-    });
-
-    results.into_inner().unwrap().into_iter().flatten().collect()
+        let (outcome, usage, model_id) = match out {
+            Ok(o) => (Ok(o.evidence), o.usage, o.model_id),
+            Err(e) => (Err(format!("{e:#}")), Usage::default(), None),
+        };
+        on_done(done.fetch_add(1, Ordering::SeqCst) + 1, total);
+        RunResult { skill: job.skill, kind: job.kind, prompt: job.prompt, outcome, usage, model_id, reused: false }
+    })
 }
 
 /// The confirmation runs: `confirm_runs` more runs of every prompt whose first-pass runs

@@ -36,7 +36,7 @@ use crate::experiment::{coverage, edit};
 use crate::ledger::{self, Arm};
 use crate::report::TestReport;
 use crate::stats::{fisher_p, measured_label, n_phrase, Label, LogEval, StatsConfig, Tally};
-use crate::steering::{fnv1a32, Item, Load, SourceKind, SteeringModel, TestRef};
+use crate::steering::{Item, Load, SourceKind, SteeringModel, TestRef};
 use crate::workspace::Transform;
 use crate::yaml::{Assertion, ContextEntry, Test, TestOptions};
 
@@ -219,10 +219,10 @@ pub struct Steering {
 impl Steering {
     /// The steering of `test` (at `test_path`) run with `settings`.
     pub fn new(test: &Test, test_path: &Path, test_opts: &TestOptions, settings: AgentOptions) -> Self {
-        let (fixture, context) = input_parts(test_path, test_opts);
+        let (fixture, context) = ledger::input_parts(test_path, test_opts);
         let extra = format!("agent:{:?} git:{:?} template:{:?}", test.agent, test_opts.git, test_opts.template);
         Steering {
-            content: steering_content(test_path, test_opts),
+            content: ledger::steering_content(test_path, test_opts),
             settings,
             parts: [ledger::content_hash(&["prompt", &test.prompt], &[]), fixture, context],
             extra,
@@ -242,7 +242,7 @@ impl Steering {
 
     /// 8 hex chars of [`steering_hash`] for a run with `model`.
     pub fn hash(&self, model: Option<&str>) -> String {
-        format!("{:08x}", hash_with(&self.settings_for(model), &self.content))
+        format!("{:08x}", ledger::hash_with(&self.settings_for(model), &self.content))
     }
 
     /// What a run with `model` sees, in parts.
@@ -354,144 +354,9 @@ pub fn resolved_settings(config: &Config, test_opts: &TestOptions, cli: &RunSett
     RunSettings::resolve(&config.defaults, &test_opts.run_settings(), cli)
 }
 
-/// Hash of everything that decides what a test's runs see: the test file itself, the whole
-/// fixture tree, the contents of every `context:` source (`from:` files or directories,
-/// fixture paths, and `without:` replacements), and the resolved run `settings`. Symlinks
-/// are followed, as the workspace copy does; missing paths hash as absent.
-pub fn steering_hash(test_path: &Path, test_opts: &TestOptions, settings: &AgentOptions) -> u32 {
-    hash_with(settings, &steering_content(test_path, test_opts))
-}
-
-fn hash_with(settings: &AgentOptions, content: &[u8]) -> u32 {
-    let mut buf = format!("settings:{settings:?}").into_bytes();
-    buf.push(0);
-    buf.extend_from_slice(content);
-    fnv1a32(&buf)
-}
-
-/// The file-content part of [`steering_hash`].
-fn steering_content(test_path: &Path, test_opts: &TestOptions) -> Vec<u8> {
-    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
-    let mut buf: Vec<u8> = Vec::new();
-    let mut add = |label: &str, p: &Path| {
-        buf.extend_from_slice(label.as_bytes());
-        buf.push(0);
-        hash_path_into(p, &mut buf);
-    };
-    add("test", test_path);
-    let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
-    if let Some(fx) = &fixture {
-        add("fixture", fx);
-    }
-    for entry in &test_opts.context {
-        match entry {
-            ContextEntry::From { path, from } => add(&format!("from:{}", path.display()), &test_dir.join(from)),
-            ContextEntry::Path(p) => {
-                if let Some(fx) = &fixture {
-                    add(&format!("path:{}", p.display()), &fx.join(p));
-                }
-            }
-            ContextEntry::Replace { path, without } => {
-                if let Some(fx) = &fixture {
-                    add(&format!("path:{}", path.display()), &fx.join(path));
-                }
-                add("without", &test_dir.join(without));
-            }
-        }
-    }
-    buf
-}
-
 /// What a run of `test` with `settings` sees, in parts (the ledger's `inputs`).
 pub fn inputs(test: &Test, test_path: &Path, test_opts: &TestOptions, settings: &AgentOptions) -> ledger::Inputs {
     Steering::new(test, test_path, test_opts, settings.clone()).inputs(settings.model.as_deref())
-}
-
-/// The `fixture` and `context` parts of [`ledger::Inputs`]: the fixture tree without the
-/// paths `context:` puts there (and without the test file), and the `context:` sources
-/// (`from:` sources, fixture paths, `without:` replacements).
-fn input_parts(test_path: &Path, test_opts: &TestOptions) -> (String, String) {
-    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
-    let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
-    let mut context: Vec<u8> = Vec::new();
-    let mut add = |label: &str, p: &Path| {
-        context.extend_from_slice(label.as_bytes());
-        context.push(0);
-        hash_path_into(p, &mut context);
-    };
-    let mut placed: Vec<PathBuf> = Vec::new();
-    for entry in &test_opts.context {
-        match entry {
-            ContextEntry::From { path, from } => {
-                add(&format!("from:{}", path.display()), &test_dir.join(from));
-                placed.push(path.clone());
-            }
-            ContextEntry::Path(p) => {
-                if let Some(fx) = &fixture {
-                    add(&format!("path:{}", p.display()), &fx.join(p));
-                }
-                placed.push(p.clone());
-            }
-            ContextEntry::Replace { path, without } => {
-                if let Some(fx) = &fixture {
-                    add(&format!("path:{}", path.display()), &fx.join(path));
-                }
-                add("without", &test_dir.join(without));
-                placed.push(path.clone());
-            }
-        }
-    }
-    let mut fx_buf: Vec<u8> = Vec::new();
-    if let Some(fx) = &fixture {
-        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(fx)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .filter(|f| f.as_path() != test_path)
-            .filter(|f| {
-                let rel = f.strip_prefix(fx).unwrap_or(f);
-                !placed.iter().any(|p| rel.starts_with(p))
-            })
-            .collect();
-        files.sort();
-        for f in files {
-            fx_buf.extend_from_slice(f.strip_prefix(fx).unwrap_or(&f).to_string_lossy().as_bytes());
-            fx_buf.push(0);
-            fx_buf.extend_from_slice(&std::fs::read(&f).unwrap_or_default());
-            fx_buf.push(0);
-        }
-    } else {
-        fx_buf.extend_from_slice(b"<no fixture>");
-    }
-    (format!("{:08x}", fnv1a32(&fx_buf)), format!("{:08x}", fnv1a32(&context)))
-}
-
-fn hash_path_into(p: &Path, buf: &mut Vec<u8>) {
-    if p.is_file() {
-        buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
-    } else if p.is_dir() {
-        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(p)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .collect();
-        files.sort();
-        for f in files {
-            buf.extend_from_slice(f.strip_prefix(p).unwrap_or(&f).to_string_lossy().as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(&std::fs::read(&f).unwrap_or_default());
-            buf.push(0);
-        }
-    } else {
-        buf.extend_from_slice(b"<absent>");
-    }
-    buf.push(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1965,6 +1830,7 @@ pub fn render_plan_text(p: &VariantPlan) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::steering_hash;
     use crate::report::AssertionReport;
     use crate::steering::{ItemKind, Source};
     use std::sync::atomic::{AtomicUsize, Ordering};

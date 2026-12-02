@@ -110,7 +110,8 @@ assertions are written against canonical names regardless of which agent produce
 - **evidence.rs** — Run evidence from the session log (`skill_not_invoked`, `script_errors`,
   `denials` with the prescribing SKILL.md line, `outside_reads`, `unused_allow_rules`),
   attached to `TestReport.evidence`; plus ledger-append helpers (`LedgerTarget`).
-- **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run).
+- **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run) and the
+  content hashes its records carry (`content_hash`, `steering_hash`, `inputs` parts).
 - **reasons.rs** — Claude Code denial reason codes (`bashMiss:*`, ...) → short plain text; the code itself stays in `--json`.
 - **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
   without-context rates, labels, flaky tests) for `run --stats`; `measured_label` is also the `run --without` vocabulary.

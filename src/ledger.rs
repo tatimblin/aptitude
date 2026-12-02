@@ -1,8 +1,9 @@
-//! The run ledger: one JSON line per agent run that aptitude makes (`run`, `check`, `prune`,
-//! `trigger`), appended to `<repo>/.aptitude/runs.jsonl`.
+//! The run ledger: one JSON line per agent run that aptitude makes (`run`, `trigger`),
+//! appended to `<repo>/.aptitude/runs.jsonl`. Also the content hashes its records carry
+//! (`content_hash`, `steering_hash`, the `inputs` parts).
 //!
 //! Every measurement that needs more than one run reads it: assertion discrimination (as-is
-//! vs without-context), prune reusing earlier results, the runtime profile (which skill files
+//! vs without-context), `run --without` reusing earlier results, the runtime profile (which skill files
 //! the agent opened, which skill fired). Entries hold names, ids, hashes and results — never
 //! prompt or file content; the session log path points back to the full record while Claude
 //! Code keeps it (~5 weeks).
@@ -644,6 +645,146 @@ pub fn content_hash(labels: &[&str], paths: &[&Path]) -> String {
         }
     }
     format!("{h:08x}")
+}
+
+/// Hash of everything that decides what a test's runs see: the test file itself, the whole
+/// fixture tree, the contents of every `context:` source (`from:` files or directories,
+/// fixture paths, and `without:` replacements), and the resolved run `settings`. Symlinks
+/// are followed, as the workspace copy does; missing paths hash as absent.
+#[cfg(feature = "yaml")]
+pub fn steering_hash(test_path: &Path, test_opts: &crate::yaml::TestOptions, settings: &crate::agents::AgentOptions) -> u32 {
+    hash_with(settings, &steering_content(test_path, test_opts))
+}
+
+#[cfg(feature = "yaml")]
+pub(crate) fn hash_with(settings: &crate::agents::AgentOptions, content: &[u8]) -> u32 {
+    let mut buf = format!("settings:{settings:?}").into_bytes();
+    buf.push(0);
+    buf.extend_from_slice(content);
+    crate::steering::fnv1a32(&buf)
+}
+
+/// The file-content part of [`steering_hash`].
+#[cfg(feature = "yaml")]
+pub(crate) fn steering_content(test_path: &Path, test_opts: &crate::yaml::TestOptions) -> Vec<u8> {
+    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut add = |label: &str, p: &Path| {
+        buf.extend_from_slice(label.as_bytes());
+        buf.push(0);
+        hash_path_into(p, &mut buf);
+    };
+    add("test", test_path);
+    let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
+    if let Some(fx) = &fixture {
+        add("fixture", fx);
+    }
+    for entry in &test_opts.context {
+        match entry {
+            crate::yaml::ContextEntry::From { path, from } => add(&format!("from:{}", path.display()), &test_dir.join(from)),
+            crate::yaml::ContextEntry::Path(p) => {
+                if let Some(fx) = &fixture {
+                    add(&format!("path:{}", p.display()), &fx.join(p));
+                }
+            }
+            crate::yaml::ContextEntry::Replace { path, without } => {
+                if let Some(fx) = &fixture {
+                    add(&format!("path:{}", path.display()), &fx.join(path));
+                }
+                add("without", &test_dir.join(without));
+            }
+        }
+    }
+    buf
+}
+
+/// The `fixture` and `context` parts of [`Inputs`]: the fixture tree without the
+/// paths `context:` puts there (and without the test file), and the `context:` sources
+/// (`from:` sources, fixture paths, `without:` replacements).
+#[cfg(feature = "yaml")]
+pub(crate) fn input_parts(test_path: &Path, test_opts: &crate::yaml::TestOptions) -> (String, String) {
+    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
+    let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
+    let mut context: Vec<u8> = Vec::new();
+    let mut add = |label: &str, p: &Path| {
+        context.extend_from_slice(label.as_bytes());
+        context.push(0);
+        hash_path_into(p, &mut context);
+    };
+    let mut placed: Vec<PathBuf> = Vec::new();
+    for entry in &test_opts.context {
+        match entry {
+            crate::yaml::ContextEntry::From { path, from } => {
+                add(&format!("from:{}", path.display()), &test_dir.join(from));
+                placed.push(path.clone());
+            }
+            crate::yaml::ContextEntry::Path(p) => {
+                if let Some(fx) = &fixture {
+                    add(&format!("path:{}", p.display()), &fx.join(p));
+                }
+                placed.push(p.clone());
+            }
+            crate::yaml::ContextEntry::Replace { path, without } => {
+                if let Some(fx) = &fixture {
+                    add(&format!("path:{}", path.display()), &fx.join(path));
+                }
+                add("without", &test_dir.join(without));
+                placed.push(path.clone());
+            }
+        }
+    }
+    let mut fx_buf: Vec<u8> = Vec::new();
+    if let Some(fx) = &fixture {
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(fx)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .filter(|f| f.as_path() != test_path)
+            .filter(|f| {
+                let rel = f.strip_prefix(fx).unwrap_or(f);
+                !placed.iter().any(|p| rel.starts_with(p))
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            fx_buf.extend_from_slice(f.strip_prefix(fx).unwrap_or(&f).to_string_lossy().as_bytes());
+            fx_buf.push(0);
+            fx_buf.extend_from_slice(&std::fs::read(&f).unwrap_or_default());
+            fx_buf.push(0);
+        }
+    } else {
+        fx_buf.extend_from_slice(b"<no fixture>");
+    }
+    (format!("{:08x}", crate::steering::fnv1a32(&fx_buf)), format!("{:08x}", crate::steering::fnv1a32(&context)))
+}
+
+#[cfg(feature = "yaml")]
+fn hash_path_into(p: &Path, buf: &mut Vec<u8>) {
+    if p.is_file() {
+        buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
+    } else if p.is_dir() {
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(p)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        files.sort();
+        for f in files {
+            buf.extend_from_slice(f.strip_prefix(p).unwrap_or(&f).to_string_lossy().as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&std::fs::read(&f).unwrap_or_default());
+            buf.push(0);
+        }
+    } else {
+        buf.extend_from_slice(b"<absent>");
+    }
+    buf.push(0);
 }
 
 /// Synthetic Claude Code session logs for tests.

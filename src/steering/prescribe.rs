@@ -21,118 +21,17 @@
 
 use std::collections::HashSet;
 
+use super::markdown::{heredoc_delim, LineIndex};
 use super::shell::{self, Ask, AskKind};
-
-/// Fence languages whose lines are shell commands (`""`: an unlabeled fence).
-pub const SHELL_LANGS: &[&str] = &["", "bash", "sh", "zsh", "shell", "console", "shell-session", "terminal"];
 
 /// Shell builtins that never identify a prescribing line.
 const TRIVIAL: &[&str] = &["cd", "echo", "printf", "export", "set", "true", "false", "sleep", "test", "[", "exit", "source", "."];
 
-/// A doc's lines as prescription sees them (all slices the same length).
-#[derive(Debug, Clone, Copy)]
-pub struct DocRef<'a> {
-    /// The lines as written.
-    pub lines: &'a [String],
-    /// Per line: the line joined with its `\` continuation lines.
-    pub logical: &'a [String],
-    /// Per line: a shell command line (inside a [`SHELL_LANGS`] fence, not a comment, not a
-    /// heredoc body).
-    pub shell: &'a [bool],
-    /// Per line: inside a code block (any fence, delimiters included).
-    pub code: &'a [bool],
-}
+/// A doc's lines as prescription sees them.
+pub type DocRef<'a> = &'a LineIndex;
 
-/// An owned [`DocRef`], built from markdown text.
-#[derive(Debug, Clone, Default)]
-pub struct Doc {
-    pub lines: Vec<String>,
-    pub logical: Vec<String>,
-    pub shell: Vec<bool>,
-    pub code: Vec<bool>,
-}
-
-impl Doc {
-    /// The doc of markdown `text`.
-    pub fn markdown(text: &str) -> Doc {
-        let lines: Vec<String> = text.lines().map(String::from).collect();
-        let (shell, _) = line_kinds(text, lines.len());
-        let mut code = vec![false; lines.len()];
-        for b in super::markdown::parse(text).blocks {
-            if b.kind == super::ItemKind::Code {
-                for l in b.start..=b.end {
-                    if let Some(c) = code.get_mut(l as usize - 1) {
-                        *c = true;
-                    }
-                }
-            }
-        }
-        let logical = logical_lines(&lines);
-        Doc { lines, logical, shell, code }
-    }
-
-    pub fn view(&self) -> DocRef<'_> {
-        DocRef { lines: &self.lines, logical: &self.logical, shell: &self.shell, code: &self.code }
-    }
-}
-
-/// Per line: the line joined with its `\` continuation lines.
-pub fn logical_lines(lines: &[String]) -> Vec<String> {
-    (0..lines.len())
-        .map(|i| {
-            let mut t = lines[i].clone();
-            let mut j = i;
-            while t.trim_end().ends_with('\\') && j + 1 < lines.len() {
-                t = format!("{} {}", t.trim_end().trim_end_matches('\\'), lines[j + 1].trim());
-                j += 1;
-            }
-            t
-        })
-        .collect()
-}
-
-/// Per line of a markdown file: `(shell command line, heading)`. A command line is inside a
-/// fence in [`SHELL_LANGS`], not a comment and not inside a heredoc body there.
-pub fn line_kinds(text: &str, n: usize) -> (Vec<bool>, Vec<bool>) {
-    use super::markdown::{parse, Fence};
-    let mut shell = vec![false; n];
-    let mut heading = vec![false; n];
-    for b in parse(text).blocks {
-        if b.kind == super::ItemKind::Heading {
-            if let Some(h) = heading.get_mut(b.start as usize - 1) {
-                *h = true;
-            }
-        }
-        let mut delim: Option<String> = None;
-        for l in &b.lines {
-            let Fence::Inside(lang) = &l.fence else { continue };
-            if !SHELL_LANGS.contains(&lang.as_str()) {
-                continue;
-            }
-            if let Some(d) = &delim {
-                if l.text.trim() == d {
-                    delim = None;
-                }
-                continue;
-            }
-            // A comment line documents; it runs nothing.
-            if !l.text.trim_start().starts_with('#') {
-                if let Some(x) = shell.get_mut(l.no as usize - 1) {
-                    *x = true;
-                }
-            }
-            delim = heredoc_delim(&l.text);
-        }
-    }
-    (shell, heading)
-}
-
-/// The delimiter of a heredoc opened on `line` (`<<EOF`, `<<'EOF'`, `<<-"EOF"`), if any.
-pub fn heredoc_delim(line: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#).unwrap());
-    re.captures(line).map(|c| c[1].to_string())
-}
+/// An owned [`DocRef`], built from markdown text ([`LineIndex::markdown`]).
+pub type Doc = LineIndex;
 
 /// `text` without heredoc bodies: the opening line stays, the body and its delimiter go.
 pub fn strip_heredocs(text: &str) -> String {
@@ -356,9 +255,9 @@ pub fn code_spans(line: &str) -> Vec<&str> {
 /// command line, 1 when `needle` sits in an inline code span outside fences, else 0 (prose,
 /// other fences, heredoc bodies).
 fn code_tier(doc: &DocRef, l: usize, needle: &str) -> u8 {
-    if doc.shell.get(l).copied().unwrap_or(false) {
+    if doc.is_shell(l) {
         2
-    } else if !doc.code.get(l).copied().unwrap_or(false) && code_spans(&doc.lines[l]).iter().any(|s| mentions_script(s, needle)) {
+    } else if !doc.is_code(l) && code_spans(&doc.lines[l]).iter().any(|s| mentions_script(s, needle)) {
         1
     } else {
         0
@@ -479,9 +378,9 @@ fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Ve
     let mut cands: Vec<(u32, usize, u32)> = Vec::new();
     for (d, doc) in docs.iter().enumerate() {
         for (l, text) in doc.lines.iter().enumerate() {
-            let segs: Vec<&str> = if doc.shell[l] {
+            let segs: Vec<&str> = if doc.is_shell(l) {
                 vec![doc.logical[l].as_str()]
-            } else if doc.code[l] {
+            } else if doc.is_code(l) {
                 Vec::new()
             } else {
                 // A one-word span names a thing (`git`, `fixture`); a command has arguments.

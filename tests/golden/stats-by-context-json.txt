@@ -1,0 +1,287 @@
+$ aptitude run --stats --by context --json
+exit: 0
+--- stdout
+{
+  "versions": [
+    {
+      "tests": [
+        "tests/add-note/test.aptitude.yaml",
+        "tests/list-notes/test.aptitude.yaml"
+      ],
+      "by": "context",
+      "model": "sonnet",
+      "rows": [
+        {
+          "version": "0badc0de",
+          "changed": [],
+          "runs": 3,
+          "pass": {
+            "passed": 0,
+            "runs": 3
+          },
+          "stored": 0,
+          "calls": 3.3333333333333335,
+          "denied": 1.3333333333333333,
+          "errored": 0.0,
+          "api_calls": 4.333333333333333,
+          "wtok": 6228.333333333333,
+          "wtok_change": null
+        },
+        {
+          "version": "6647ab73",
+          "changed": [
+            "context"
+          ],
+          "runs": 4,
+          "pass": {
+            "passed": 3,
+            "runs": 4
+          },
+          "stored": 1,
+          "calls": 3.25,
+          "denied": 1.0,
+          "errored": 0.0,
+          "api_calls": 4.25,
+          "wtok": 6430.0,
+          "wtok_change": 0.032378913567032486
+        },
+        {
+          "version": "-",
+          "changed": [
+            "context"
+          ],
+          "runs": 1,
+          "pass": {
+            "passed": 1,
+            "runs": 1
+          },
+          "stored": 1,
+          "calls": null,
+          "denied": null,
+          "errored": null,
+          "api_calls": null,
+          "wtok": null,
+          "wtok_change": null
+        }
+      ],
+      "new": [],
+      "still": [],
+      "gone": [
+        {
+          "tool": "Bash",
+          "shape": "notes.py search",
+          "reason_code": "bashMiss:no-rule-match",
+          "reason": "no allow rule matched",
+          "count": 3,
+          "runs": 3,
+          "of": 7,
+          "expected": true,
+          "last_seen": "6647ab73"
+        },
+        {
+          "tool": "Bash",
+          "shape": "notes.py add, variable set",
+          "reason_code": "bashMiss:assigned-variable",
+          "reason": "sets a variable",
+          "count": 2,
+          "runs": 2,
+          "of": 3,
+          "expected": false,
+          "last_seen": "0badc0de"
+        },
+        {
+          "tool": "Bash",
+          "shape": "notes.py list",
+          "reason_code": "bashMiss:no-rule-match",
+          "reason": "no allow rule matched",
+          "count": 2,
+          "runs": 2,
+          "of": 7,
+          "expected": false,
+          "last_seen": "6647ab73"
+        },
+        {
+          "tool": "Bash",
+          "shape": "notes.py export",
+          "reason_code": "unknown:not-granted",
+          "reason": "no allow rule for this tool",
+          "count": 1,
+          "runs": 1,
+          "of": 4,
+          "expected": false,
+          "last_seen": "6647ab73"
+        }
+      ],
+      "cache_read_weights": [
+        [
+          "claude-sonnet-5-5",
+          0.05
+        ]
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "test": "tests/add-note/test.aptitude.yaml",
+      "name": "Notes skill adds a note",
+      "steering_hash": "ada3e193",
+      "model": "sonnet",
+      "as_is_runs": 2,
+      "without_context_runs": 2,
+      "as_is_recent": {
+        "passed": 1,
+        "runs": 2
+      },
+      "flaky": true,
+      "skill_invoked": {
+        "passed": 2,
+        "runs": 2
+      },
+      "assertions": [
+        {
+          "id": "skill-invoked",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "p": 0.3333333333333335,
+          "labels": [
+            {
+              "name": "discriminates",
+              "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+            }
+          ]
+        },
+        {
+          "id": "note-added",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "p": 0.3333333333333335,
+          "labels": [
+            {
+              "name": "discriminates",
+              "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+            },
+            {
+              "name": "invocation-proxy",
+              "why": "Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired."
+            }
+          ]
+        },
+        {
+          "id": "search-denied",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "p": 0.3333333333333335,
+          "labels": [
+            {
+              "name": "discriminates",
+              "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+            },
+            {
+              "name": "invocation-proxy",
+              "why": "Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired."
+            }
+          ]
+        },
+        {
+          "id": "format-read",
+          "as_is": {
+            "passed": 1,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "p": 1.0,
+          "labels": [
+            {
+              "name": "insufficient data",
+              "why": "Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`."
+            },
+            {
+              "name": "invocation-proxy",
+              "why": "Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "test": "tests/list-notes/test.aptitude.yaml",
+      "name": "Notes skill lists notes",
+      "steering_hash": "1c921158",
+      "model": "sonnet",
+      "as_is_runs": 2,
+      "without_context_runs": 1,
+      "as_is_recent": {
+        "passed": 2,
+        "runs": 2
+      },
+      "flaky": false,
+      "skill_invoked": {
+        "passed": 1,
+        "runs": 1
+      },
+      "assertions": [
+        {
+          "id": "listed",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 1
+          },
+          "p": 0.33333333333333337,
+          "labels": [
+            {
+              "name": "discriminates",
+              "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+            },
+            {
+              "name": "invocation-proxy",
+              "why": "Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired."
+            }
+          ]
+        },
+        {
+          "id": "no-edit",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 1,
+            "runs": 1
+          },
+          "p": 1.0,
+          "labels": [
+            {
+              "name": "guard",
+              "why": "Passes in every run of both arms (typically `called: false`)."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

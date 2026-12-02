@@ -1,0 +1,29 @@
+$ aptitude run --without .claude/skills/notes/SKILL.md:12 --list-tests
+exit: 0
+--- stdout
+.claude/skills/notes/SKILL.md:11-14  ```bash
+  plan only: nothing was run
+  tests: 2 considered; selection: covering tests with an assertion that discriminates or lacks data
+  assertion overlap: `claude/skills/notes`, `scripts/notes.py`, `add` (of 7 terms the item names)
+
+  test / assertion                              as-is  w/o ctx  w/o item  context                              item
+  tests/add-note/test.aptitude.yaml               1/2      0/2       0/1  selected, up to 4 new run(s)
+      skill-invoked                               2/2      0/2       1/1  discriminates                        unchanged  checks `claude/skills/notes`
+      note-added                                  2/2      0/2       0/1  discriminates, invocation-proxy      changed  checks `scripts/notes.py`, `add`
+      search-denied                               2/2      0/2       0/1  discriminates, invocation-proxy      changed  checks `scripts/notes.py`
+      format-read                                 1/2      0/2       0/1  insufficient data, invocation-proxy  insufficient data  checks `claude/skills/notes`
+  tests/list-notes/test.aptitude.yaml             2/2      0/1         -  selected, up to 6 new run(s)
+      listed                                      2/2      0/1         -  discriminates, invocation-proxy      -  checks `scripts/notes.py`
+      no-edit                                     2/2      1/1         -  guard                                -
+
+  labels:
+    discriminates      The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`.
+    unchanged          `run --without` item column: both arms have enough runs and as-is vs without the item does not measure as `discriminates`.
+    invocation-proxy   Static: a positive assertion whose params name a file that only exists inside an installed skill, so it passes only if the skill fired.
+    changed            `run --without` item column: as-is vs without the item measures as `discriminates`.
+    insufficient data  Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`.
+    guard              Passes in every run of both arms (typically `called: false`).
+  (context: as-is vs without context; item: as-is vs without the item; min_gap 0.5, min_runs 1, max_p 0.2)
+
+  planned: up to 10 new runs (3 per arm), 8 reused from the ledger (8 from run; models: sonnet 8; re-evaluated on logs, 1 stored (logs gone))
+total: 10 new run(s) of a cap of 60, 8 reused, ~64k tokens est.

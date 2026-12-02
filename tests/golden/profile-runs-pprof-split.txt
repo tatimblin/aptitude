@@ -1,0 +1,3239 @@
+$ aptitude profile <TMP>/project --runs --projects-dir <TMP>/projects --pprof <TMP>/runs.pb.gz --pprof-split arm
+exit: 0
+--- stdout
+profile of <TMP>/project: 11 sessions (0 yours, 11 aptitude runs via ledger)
+Measured columns are counts from session logs.
+Tokens are estimates (chars / steering.chars_per_token).
+
+findings (11 sessions: 0 yours, 11 runs)
+  failed calls by steering line (8 failed calls in all; each on one line, a compound command on its first part's):
+    .claude/skills/notes/SKILL.md:13  2 denied, 1 errored in 3/11 sessions (2: variable set at :12 (lint: needs-approval))  `SKILL_DIR=.claude/skills/notes; python3 "$SKILL_DIR"/script…`
+        [A variable set in this command can't be checked before it runs]
+    .claude/skills/notes/SKILL.md:26  3 denied in 3/11 sessions                                                             `python3 .claude/skills/notes/scripts/notes.py search --tag …`
+        [This command requires approval]
+    .claude/skills/notes/SKILL.md:19  1 denied in 1/11 sessions                                                             `python3 .claude/skills/notes/scripts/notes.py list --all`
+        [This command requires approval]
+    + 1 call traced to no line (no match, or a tie)
+  permission prompts you answered, by steering line: none traced (0 approved in all)
+
+steering files (2)
+  path                   kind       load     tokens  loaded in  at startup  loads  note
+  CLAUDE.md              claude_md  always       70          0           0      0  ! declared always; loaded in 0/6 sessions
+  .claude/settings.json  settings   unknown       0
+
+skills (1)
+  skill  listing  body  md files (tokens)  other files  listed  invoked  calls  first  injected  +transitive  then invoked
+  notes       16   137             1 (70)            1      11        7      7    7/7       141            -
+  + 1 other skills listed (not in the repo), never invoked
+
+skill files (opened in the turn after an invocation: Read, Grep, Bash reads, Bash exec)
+  notes (7 invocations)
+    file                                       opened  first  via
+    .claude/skills/notes/scripts/notes.py         6/7      4  Bash-exec (9)
+    .claude/skills/notes/references/format.md     2/7      2  Read (2)
+
+always loaded: 86 tokens (70 from always-loaded files, 16 from skill listings)
+
+--- stderr
+wrote <TMP>/runs.pb.gz; from the repo root:
+  go tool pprof -http=: <TMP>/runs.pb.gz
+  go tool pprof -list . -sample_index=denials -show='\.claude/skills/notes/SKILL\.md$' <TMP>/runs.pb.gz
+wrote 3 file(s), one per arm: <TMP>/runs.arm-as_is.pb.gz, <TMP>/runs.arm-variant.pb.gz, <TMP>/runs.arm-without_context.pb.gz
+  go tool pprof -http=: -diff_base <TMP>/runs.arm-without_context.pb.gz <TMP>/runs.arm-as_is.pb.gz
+  go tool pprof -http=: -diff_base <TMP>/runs.arm-variant.pb.gz <TMP>/runs.arm-as_is.pb.gz
+  go tool pprof -top -sample_index=actions <TMP>/runs.arm-as_is.pb.gz
+  go tool pprof -top -sample_index=actions <TMP>/runs.arm-variant.pb.gz
+  go tool pprof -top -sample_index=actions <TMP>/runs.arm-without_context.pb.gz
+
+--- pprof runs.*.pb.gz
+=== runs.arm-as_is.pb.gz
+sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
+default sample type: tokens
+comment: aptitude 0.5.0 profile: arm=as_is; tokens are estimates
+mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
+samples: 149
+sample 0:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      (not loaded) @ CLAUDE.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 1:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 2:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 3:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 4:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 5:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 6:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 7:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 8:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 9:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 10:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 11:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 12:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 13:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 16 0 0 0 0 0 0 0 0 28 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 14:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 16 0 0 0 0 0 0 0 0 30 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 15:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 13 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 16:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 15 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 17:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 2 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 18:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 2 2 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 19:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 20:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 36 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 21:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 38 0 0 0 0 0 0 0 0 67 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 22:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 38 0 0 0 0 0 0 0 0 72 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 23:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 24:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 25:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 26:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 27:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 28:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 29:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 30:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 31:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 32:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 36 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 33:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 38 0 0 0 0 0 0 0 0 67 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 34:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 38 0 0 0 0 0 0 0 0 72 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 35:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 36:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 37:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 38:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 39:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 40:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 41:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 42:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 43:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 44:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 0 0 0 0 1 1 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 45:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 18 0 0 0 0 0 0 0 0 32 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 46:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 18 0 0 0 0 0 0 0 0 34 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 47:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 15 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 48:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 49:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 50:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 19 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 51:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 20 0 0 0 0 0 0 0 0 35 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 52:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 20 0 0 0 0 0 0 0 0 38 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 53:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 54:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 55:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 56:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 57:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 58:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 59:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 60:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 61:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 62:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 63:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 64:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 65:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 0 0 0 0 1 1 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 66:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 0 0 0 0 2 2 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 67:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 18 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 68:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 20 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 69:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 22 0 0 0 0 0 0 0 0 39 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 70:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 22 0 0 0 0 0 0 0 0 41 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 71:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 72:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 73:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 74:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 75:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 76:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 77:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 78:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 79:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 80:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 81:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 26 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 82:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 30 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 83:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 32 0 0 0 0 0 0 0 0 56 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 84:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 32 0 0 0 0 0 0 0 0 60 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 85:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 86:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 87:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 12 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 88:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 12 0 0 0 0 0 0 0 0 19 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 89:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 90:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 91:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 8 0 0 0 0 0 0 0 0 12 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 92:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 8 0 0 0 0 0 0 0 0 12 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 93:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 94:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 95:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 96:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 97:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 98:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 99:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 9 0 0 0 0 0 0 0 0 13 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 100:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 9 0 0 0 0 0 0 0 0 14 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 101:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 102:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 103:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 9 0 0 0 0 0 0 0 0 13 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 104:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 9 0 0 0 0 0 0 0 0 14 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 105:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 106:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 107:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 10 0 0 0 0 0 0 0 0 15 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 108:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 10 0 0 0 0 0 0 0 0 16 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 109:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 110:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 111:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 112:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 113:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 114:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 115:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 12 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 116:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 12 0 0 0 0 0 0 0 0 19 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 117:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 118:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 119:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 120:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 121:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 122:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 123:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :10
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 124:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :10
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 125:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :12
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 126:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :12
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 127:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :2
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 128:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :2
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 129:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :4
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 130:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :4
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 131:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :6
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 132:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :6
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 133:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 134:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 135:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 136:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 137:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 138:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 139:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 140:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 141:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 142:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 143:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 144:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 2 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 145:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 146:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 147:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 2 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 148:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 2 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+=== runs.arm-variant.pb.gz
+sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
+default sample type: tokens
+comment: aptitude 0.5.0 profile: arm=variant; tokens are estimates
+mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
+samples: 26
+sample 0:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      (not loaded) @ CLAUDE.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 1:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 2:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 3:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 4:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 13 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 5:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 1 0 1 0 0 0 0
+  labels: agent=main, arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 6:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 7:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 8:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 9:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 10:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 11:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 12:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 15 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 13:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 17 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 14:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 15:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 16:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 17:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 18 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 18:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 19:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 20:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 26 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 21:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 22:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 23:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+      (not opened) @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 24:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 25:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+=== runs.arm-without_context.pb.gz
+sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
+default sample type: tokens
+comment: aptitude 0.5.0 profile: arm=without_context; tokens are estimates
+mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
+samples: 10
+sample 0:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      (not loaded) @ CLAUDE.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 1:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 2:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 3:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 4:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 5:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 6:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 7:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      (not invoked) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 8:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+      (not opened) @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 9:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+      (not opened) @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+=== runs.pb.gz
+sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
+default sample type: tokens
+comment: aptitude 0.5.0 profile: 11 sessions (0 user, 11 runs, 0 other projects); hot lines: 12 of 19 tool calls traced to a steering line (0 ties, 7 no match); tokens are estimates
+mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
+samples: 180
+sample 0:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      (not loaded) @ CLAUDE.md (start 1) :1
+  values: 1 0 0 0 0 0 0 0 0 0 0
+
+sample 1:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 2:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 3:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 4:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 5:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 6:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 7:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 8:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 9:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 10:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 11:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 12:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 13:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 16 0 0 0 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 14:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 15:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 16:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: arm=without_context, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 17:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 0 0 0 0 0 0 0 0 0 0 50
+  labels: n=1 runs, n_as_is=2 runs, origin=run, test=tests/add-note/test.aptitude.yaml
+
+sample 18:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 19:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 20:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 21:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 22:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 23:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 16 0 0 0 0 0 0 0 0 28 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 24:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 16 0 0 0 0 0 0 0 0 30 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 25:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 13 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 26:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 13 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 27:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 15 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 28:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 1 0 1 0 0 0 0
+  labels: agent=main, arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 29:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 2 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 30:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 2 2 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 31:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 32:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 33:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 36 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 34:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 38 0 0 0 0 0 0 0 0 67 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 35:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 38 0 0 0 0 0 0 0 0 72 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 36:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 37:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 38:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 39:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 40:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 41:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 42:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 43:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 44:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 45:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 46:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 47:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 31 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 48:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 36 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 49:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 38 0 0 0 0 0 0 0 0 67 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 50:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 38 0 0 0 0 0 0 0 0 72 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 51:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 52:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 53:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 54:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 55:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 56:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 57:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 58:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 59:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 60:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 61:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 62:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 0 0 0 0 1 1 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 63:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 18 0 0 0 0 0 0 0 0 32 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 64:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 18 0 0 0 0 0 0 0 0 34 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 65:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 15 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 66:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 15 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 67:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 68:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 69:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 17 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 70:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 19 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 71:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 20 0 0 0 0 0 0 0 0 35 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 72:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 20 0 0 0 0 0 0 0 0 38 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 73:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 74:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 75:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 76:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 77:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 78:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 79:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 80:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 81:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 82:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 83:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 84:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 85:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 86:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 87:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 88:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 0 0 0 0 1 1 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 89:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 0 0 0 0 2 2 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 90:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 18 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 91:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 18 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 92:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 20 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 93:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 22 0 0 0 0 0 0 0 0 39 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 94:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 22 0 0 0 0 0 0 0 0 41 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 95:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 96:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 97:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 2 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 98:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 99:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 100:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 101:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 102:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 5 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 103:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 104:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 6 0 0 0 0 0 0 0 0 11 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 105:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 106:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 107:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 26 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 108:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 26 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 109:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 30 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 110:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 32 0 0 0 0 0 0 0 0 56 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 111:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 32 0 0 0 0 0 0 0 0 60 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 112:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 113:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 114:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 12 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 115:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 12 0 0 0 0 0 0 0 0 19 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 116:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 117:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 118:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 8 0 0 0 0 0 0 0 0 12 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 119:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 8 0 0 0 0 0 0 0 0 12 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 120:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 121:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 122:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 123:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 124:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 125:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 126:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 9 0 0 0 0 0 0 0 0 13 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 127:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 9 0 0 0 0 0 0 0 0 14 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 128:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 129:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 130:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 9 0 0 0 0 0 0 0 0 13 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 131:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 9 0 0 0 0 0 0 0 0 14 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 132:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 133:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 134:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 10 0 0 0 0 0 0 0 0 15 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 135:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 10 0 0 0 0 0 0 0 0 16 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 136:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 137:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 138:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 139:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 140:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 141:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 142:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 12 0 0 0 0 0 0 0 0 17 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 143:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 12 0 0 0 0 0 0 0 0 19 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 144:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 145:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 146:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 147:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 4 0 0 0 0 0 0 0 0 6 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 148:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 149:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 150:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :10
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 151:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :10
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 152:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :12
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 153:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :12
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 154:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :2
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 155:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :2
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 156:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :4
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 157:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :4
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 158:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :6
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 159:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :6
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 160:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 161:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 3 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 162:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 4 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 163:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 7 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 164:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 165:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 166:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 167:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 168:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 169:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 170:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 171:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 172:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 173:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 174:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 2 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 175:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, test=tests/list-notes/test.aptitude.yaml
+
+sample 176:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0002, test=tests/list-notes/test.aptitude.yaml
+
+sample 177:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+
+sample 178:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 2 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=5eed0001, test=tests/add-note/test.aptitude.yaml
+
+sample 179:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 2 0 0 0 0 0 0 0 0 0
+  labels: arm=as_is, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
+

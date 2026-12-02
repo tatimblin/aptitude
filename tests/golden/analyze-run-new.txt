@@ -1,0 +1,28 @@
+$ aptitude analyze tests/add-note/test.aptitude.yaml runs/a0000004-1111-4000-8000-000000000004.jsonl
+exit: 0
+--- stdout
+
+Analyzing: "Notes skill adds a note"
+Session: runs/a0000004-1111-4000-8000-000000000004.jsonl
+Agent: claude
+
+Found 5 tool calls
+
+[08:00:03] Skill: notes
+[08:00:06] Read: /private/var/folders/zz/T/aptitude-ws-add-4/.claude/skills/notes/references/format.md
+[08:00:08] Bash: python3 /private/var/folders/zz/T/aptitude-ws-add-4/.claude/skills/notes/scripts/notes.py add --title Standup --body "ship the release"
+[08:00:10] Bash: python3 /private/var/folders/zz/T/aptitude-ws-add-4/.claude/skills/notes/scripts/notes.py search --tag standup
+[08:00:12] Bash: python3 /private/var/folders/zz/T/aptitude-ws-add-4/.claude/skills/notes/scripts/notes.py export --out notes.zip
+
+Evaluating assertions...
+
+Run evidence:
+  • denied: Bash `python3 /private/var/folders/zz/T/aptitude-ws-add-4/.claude/skills/notes/scripts/notes.py search --t…` — the form SKILL.md:26 prescribes (notes); matched by script + subcommand `search` + `--tag` + same shape [This command requires approval]
+  • denied: Bash `python3 /private/var/folders/zz/T/aptitude-ws-add-4/.claude/skills/notes/scripts/notes.py export --o…` [Claude requested permissions to use Bash, but you haven't granted it yet.]
+
+  ✓ Skill with skill='notes' called
+  ✓ Bash with command='notes\.py add' [outcome: success] called
+  ✓ Bash with command='notes\.py search' [outcome: denied] called
+  ✓ file read: .claude/skills/notes/references/format.md
+
+Results: 4/4 passed

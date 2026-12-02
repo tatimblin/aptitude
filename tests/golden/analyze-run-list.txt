@@ -1,0 +1,27 @@
+$ aptitude analyze tests/list-notes/test.aptitude.yaml runs/l0000010-1111-4000-8000-000000000010.jsonl
+exit: 1
+--- stdout
+
+Analyzing: "Notes skill lists notes"
+Session: runs/l0000010-1111-4000-8000-000000000010.jsonl
+Agent: claude
+
+Found 4 tool calls
+
+[08:00:03] Skill: notes
+[08:00:06] Read: /etc/notes.conf
+[08:00:08] Bash: cat ~/notes/todo.md
+[08:00:10] Bash: python3 /private/var/folders/zz/T/aptitude-ws-list-10/.claude/skills/notes/scripts/notes.py list --all
+
+Evaluating assertions...
+
+Run evidence:
+  • denied: Bash `python3 /private/var/folders/zz/T/aptitude-ws-list-10/.claude/skills/notes/scripts/notes.py list --a…` — the form SKILL.md:19 prescribes (notes); matched by script + subcommand `list` + `--all` + same shape (over SKILL.md:20) [This command requires approval]
+  • read outside the workspace: /etc/notes.conf (Read, isolation leak)
+  • read outside the workspace: ~/notes/todo.md (Bash, isolation leak)
+
+  ✗ Bash with command='notes\.py list' [outcome: not_denied] called
+    └─ tool 'Bash' with params command='notes\.py list' was never called
+  ✓ Edit|Write not called
+
+Results: 1/2 passed

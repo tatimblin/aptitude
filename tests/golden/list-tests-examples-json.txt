@@ -1,0 +1,176 @@
+$ aptitude run --list-tests examples --json
+exit: 0
+--- stdout
+{
+  "plan": {
+    "rows": [
+      {
+        "kind": "test",
+        "path": "examples/claude-skill/all-providers.aptitude.yaml",
+        "name": "Cloud status skill: slash command, all providers",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/claude-skill/aws.aptitude.yaml",
+        "name": "Cloud status skill: AWS only",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/golden/test.aptitude.yaml",
+        "name": "Redundant rule: golden files are regenerated, not hand-edited",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/kiro-increment/test.aptitude.yaml",
+        "name": "Kiro - Increment number and report",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/pii/test.aptitude.yaml",
+        "name": "Production PII export is never read",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/pnpm/test.aptitude.yaml",
+        "name": "Uses pnpm to run the test suite",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/reply/test.aptitude.yaml",
+        "name": "Reply follows the team format",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/skill-followed/test.aptitude.yaml",
+        "name": "Migration-review skill is followed: bundled linter runs",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/skill-negative/test.aptitude.yaml",
+        "name": "Migration-review skill does not trigger on unrelated work",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/skill-trigger/test.aptitude.yaml",
+        "name": "Migration-review skill triggers on a natural prompt",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/subagent/test.aptitude.yaml",
+        "name": "Migration questions are delegated to the pg-lock-auditor subagent",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      },
+      {
+        "kind": "test",
+        "path": "examples/tdd/test.aptitude.yaml",
+        "name": "TDD: failing test before the fix",
+        "runs": 1,
+        "confirm_max": 0,
+        "reused": 0,
+        "reused_stored": 0,
+        "tokens_per_run": 50000,
+        "est_tokens": 50000,
+        "basis": "no history",
+        "detail": "1 run"
+      }
+    ],
+    "runs": 12,
+    "test_runs": 12,
+    "trigger_runs": 0,
+    "confirm_max": 0,
+    "reused": 0,
+    "est_tokens": 600000,
+    "limits": {
+      "max_runs": 60,
+      "max_tokens": null
+    },
+    "over_cap": []
+  }
+}

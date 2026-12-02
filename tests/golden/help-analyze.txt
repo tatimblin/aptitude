@@ -1,0 +1,14 @@
+$ aptitude analyze --help
+exit: 0
+--- stdout
+Analyze an existing session log against a test (no execution)
+
+Usage: aptitude analyze [OPTIONS] <TEST> <SESSION>
+
+Arguments:
+  <TEST>     Path to test YAML file
+  <SESSION>  Session JSONL file, or a session id (looked up under ~/.claude/projects)
+
+Options:
+  -a, --agent <AGENT>  Agent that produced this session (for tool name normalization)
+  -h, --help           Print help

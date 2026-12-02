@@ -1,0 +1,282 @@
+$ aptitude run --without .claude/skills/notes/SKILL.md:12 --list-tests --json
+exit: 0
+--- stdout
+{
+  "target": {
+    "id": ".claude/skills/notes/SKILL.md#notes/add/3a0d1b11",
+    "source": ".claude/skills/notes/SKILL.md",
+    "lines": [
+      11,
+      14
+    ],
+    "text": "```bash\nSKILL_DIR=.claude/skills/notes\npython3 \"$SKILL_DIR\"/scripts/notes.py add --title \"<title>\" --body \"<body>\"\n```"
+  },
+  "runs": 3,
+  "selection": "covering",
+  "tests": [
+    {
+      "test": "tests/add-note/test.aptitude.yaml",
+      "name": "Notes skill adds a note",
+      "as_is": {
+        "passed": 1,
+        "runs": 2
+      },
+      "without_context": {
+        "passed": 0,
+        "runs": 2
+      },
+      "without_item": {
+        "passed": 0,
+        "runs": 1
+      },
+      "assertions": [
+        {
+          "id": "skill-invoked",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "without_item": {
+            "passed": 1,
+            "runs": 1
+          },
+          "context": {
+            "name": "discriminates",
+            "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+          },
+          "item": {
+            "name": "unchanged",
+            "why": "`run --without` item column: both arms have enough runs and as-is vs without the item does not measure as `discriminates`."
+          },
+          "overlap": [
+            "claude/skills/notes"
+          ],
+          "proxy": false
+        },
+        {
+          "id": "note-added",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "without_item": {
+            "passed": 0,
+            "runs": 1
+          },
+          "context": {
+            "name": "discriminates",
+            "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+          },
+          "item": {
+            "name": "changed",
+            "why": "`run --without` item column: as-is vs without the item measures as `discriminates`."
+          },
+          "overlap": [
+            "scripts/notes.py",
+            "add"
+          ],
+          "proxy": true
+        },
+        {
+          "id": "search-denied",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "without_item": {
+            "passed": 0,
+            "runs": 1
+          },
+          "context": {
+            "name": "discriminates",
+            "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+          },
+          "item": {
+            "name": "changed",
+            "why": "`run --without` item column: as-is vs without the item measures as `discriminates`."
+          },
+          "overlap": [
+            "scripts/notes.py"
+          ],
+          "proxy": true
+        },
+        {
+          "id": "format-read",
+          "as_is": {
+            "passed": 1,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 2
+          },
+          "without_item": {
+            "passed": 0,
+            "runs": 1
+          },
+          "context": {
+            "name": "insufficient data",
+            "why": "Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`."
+          },
+          "item": {
+            "name": "insufficient data",
+            "why": "Fewer than `stats.min_runs` runs in an arm, or a gap of a single run whose Fisher p is above `stats.max_p`."
+          },
+          "overlap": [
+            "claude/skills/notes"
+          ],
+          "proxy": true
+        }
+      ],
+      "planned_runs": 4,
+      "reused_stored": 0
+    },
+    {
+      "test": "tests/list-notes/test.aptitude.yaml",
+      "name": "Notes skill lists notes",
+      "as_is": {
+        "passed": 2,
+        "runs": 2
+      },
+      "without_context": {
+        "passed": 0,
+        "runs": 1
+      },
+      "without_item": {
+        "passed": 0,
+        "runs": 0
+      },
+      "assertions": [
+        {
+          "id": "listed",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 0,
+            "runs": 1
+          },
+          "without_item": null,
+          "context": {
+            "name": "discriminates",
+            "why": "The two pass rates differ by at least `stats.min_gap`, and the gap is more than one run or its two-sided Fisher exact p is at most `stats.max_p`."
+          },
+          "item": null,
+          "overlap": [
+            "scripts/notes.py"
+          ],
+          "proxy": true
+        },
+        {
+          "id": "no-edit",
+          "as_is": {
+            "passed": 2,
+            "runs": 2
+          },
+          "without_context": {
+            "passed": 1,
+            "runs": 1
+          },
+          "without_item": null,
+          "context": {
+            "name": "guard",
+            "why": "Passes in every run of both arms (typically `called: false`)."
+          },
+          "item": null,
+          "overlap": [],
+          "proxy": false
+        }
+      ],
+      "planned_runs": 6,
+      "reused_stored": 1
+    }
+  ],
+  "item_terms": [
+    "skill_dir",
+    "claude/skills/notes",
+    "python3",
+    "scripts/notes.py",
+    "add",
+    "--title",
+    "--body"
+  ],
+  "assertion_overlap": [
+    "claude/skills/notes",
+    "scripts/notes.py",
+    "add"
+  ],
+  "planned_runs": 10,
+  "reused": {
+    "new_runs": 0,
+    "reused_runs": 8,
+    "reused_by_source": {
+      "run": 8
+    },
+    "reused_by_model": {
+      "sonnet": 8
+    },
+    "tokens_used": 0,
+    "reused_stored": 1
+  },
+  "warnings": [],
+  "stats_config": {
+    "min_gap": 0.5,
+    "min_runs": 1,
+    "max_p": 0.2,
+    "last": 10
+  },
+  "run_plan": {
+    "rows": [
+      {
+        "kind": "without",
+        "path": "tests/add-note/test.aptitude.yaml",
+        "name": "Notes skill adds a note",
+        "runs": 4,
+        "confirm_max": 0,
+        "reused": 5,
+        "reused_stored": 0,
+        "tokens_per_run": 6155,
+        "est_tokens": 24620,
+        "basis": "median of 4 ledger runs",
+        "detail": "up to 4 new run(s) over 3 arms"
+      },
+      {
+        "kind": "without",
+        "path": "tests/list-notes/test.aptitude.yaml",
+        "name": "Notes skill lists notes",
+        "runs": 6,
+        "confirm_max": 0,
+        "reused": 3,
+        "reused_stored": 1,
+        "tokens_per_run": 6595,
+        "est_tokens": 39570,
+        "basis": "median of 3 ledger runs",
+        "detail": "up to 6 new run(s) over 3 arms"
+      }
+    ],
+    "runs": 10,
+    "test_runs": 10,
+    "trigger_runs": 0,
+    "confirm_max": 0,
+    "reused": 8,
+    "est_tokens": 64190,
+    "limits": {
+      "max_runs": 60,
+      "max_tokens": null
+    },
+    "over_cap": []
+  }
+}

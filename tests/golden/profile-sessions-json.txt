@@ -1,0 +1,208 @@
+$ aptitude profile <TMP>/project --sessions <TMP>/sessions/*.jsonl --projects-dir <TMP>/projects --json
+exit: 0
+--- stdout
+{
+  "version": 2,
+  "root": "<TMP>/project",
+  "sessions": {
+    "user": 2,
+    "runs": 0,
+    "total": 2
+  },
+  "gathered": {
+    "user_from": [
+      "<TMP>/sessions/*.jsonl"
+    ],
+    "runs_from": null
+  },
+  "totals": {
+    "always_loaded": 86,
+    "from_files": 70,
+    "from_listings": 16
+  },
+  "sources": [
+    {
+      "source": "CLAUDE.md",
+      "kind": "claude_md",
+      "load": "always",
+      "mem_type": "Project",
+      "tokens": 70,
+      "measured": {
+        "sessions_loaded": 2,
+        "sessions_startup": 2,
+        "loads": 2
+      }
+    },
+    {
+      "source": ".claude/settings.json",
+      "kind": "settings",
+      "load": "unknown",
+      "tokens": 0
+    }
+  ],
+  "skills": [
+    {
+      "skill": "notes",
+      "in_repo": true,
+      "listing_tokens": 16,
+      "body_tokens": 137,
+      "md_files": 1,
+      "md_tokens": 70,
+      "other_files": 1,
+      "measured": {
+        "listed_sessions": 2,
+        "invoked_sessions": 1,
+        "invocations": 1,
+        "invoked_first": 1,
+        "injected_tokens": 184,
+        "transitive_tokens": null,
+        "then_invoked": {},
+        "trigger_competitors": {}
+      }
+    }
+  ],
+  "other_listed": 2,
+  "skill_files": [
+    {
+      "skill": "notes",
+      "dir": ".claude/skills/notes",
+      "invocations": 1,
+      "files": [
+        {
+          "path": ".claude/skills/notes/references/format.md",
+          "opened": 1,
+          "first_opened": 1,
+          "via": {
+            "Grep": 1,
+            "Read": 1
+          }
+        },
+        {
+          "path": ".claude/skills/notes/scripts/notes.py",
+          "opened": 1,
+          "first_opened": 0,
+          "via": {
+            "Bash-exec": 3
+          }
+        }
+      ]
+    }
+  ],
+  "hot_lines": {
+    "considered": 14,
+    "traced": 8,
+    "ties": 3,
+    "no_match": 3
+  },
+  "findings": {
+    "sessions": 2,
+    "failed_calls": 4,
+    "failures": [
+      {
+        "path": ".claude/skills/notes/SKILL.md",
+        "line": 13,
+        "calls": 1,
+        "from_older": 0,
+        "denied": 1,
+        "errored": 0,
+        "sessions": 1,
+        "decided_by": {
+          "config": 1
+        },
+        "example": "SKILL_DIR=.claude/skills/notes; python3 \"$SKILL_DIR\"/scripts/notes.py add --title Standup --body \"ship it\"",
+        "reason": "A variable set in this command can't be checked before it runs",
+        "lint": {
+          "variable set at :12 (lint: needs-approval)": 1
+        }
+      },
+      {
+        "path": "CLAUDE.md",
+        "line": 5,
+        "calls": 1,
+        "from_older": 0,
+        "denied": 0,
+        "errored": 1,
+        "sessions": 1,
+        "decided_by": {
+          "config": 1
+        },
+        "example": "make check",
+        "reason": "make: *** [check] Error 1"
+      }
+    ],
+    "failed_untraced": 2,
+    "prompted_calls": 2,
+    "prompts": [
+      {
+        "path": ".claude/skills/notes/SKILL.md",
+        "line": 13,
+        "calls": 1,
+        "from_older": 0,
+        "denied": 0,
+        "errored": 0,
+        "sessions": 1,
+        "decided_by": {
+          "user_once": 1
+        },
+        "example": "python3 .claude/skills/notes/scripts/notes.py add --title Standup --body \"ship it\""
+      },
+      {
+        "path": ".claude/skills/notes/SKILL.md",
+        "line": 26,
+        "calls": 1,
+        "from_older": 0,
+        "denied": 0,
+        "errored": 0,
+        "sessions": 1,
+        "decided_by": {
+          "user_session": 1
+        },
+        "example": "python3 .claude/skills/notes/scripts/notes.py search --tag work"
+      }
+    ],
+    "prompted_untraced": 0,
+    "costly_sections": [
+      {
+        "path": "CLAUDE.md",
+        "heading": "## Layout",
+        "line": 7,
+        "tokens": 36,
+        "weighted": 152,
+        "effect": null,
+        "tested_items": 0,
+        "largest_item": "CLAUDE.md:9"
+      },
+      {
+        "path": "CLAUDE.md",
+        "heading": "## Releases",
+        "line": 12,
+        "tokens": 17,
+        "weighted": 72,
+        "effect": null,
+        "tested_items": 0,
+        "largest_item": "CLAUDE.md:14"
+      },
+      {
+        "path": "CLAUDE.md",
+        "heading": "## Build",
+        "line": 3,
+        "tokens": 11,
+        "weighted": 46,
+        "effect": null,
+        "tested_items": 0,
+        "largest_item": "CLAUDE.md:5"
+      },
+      {
+        "path": "CLAUDE.md",
+        "heading": "# Notes project",
+        "line": 1,
+        "tokens": 4,
+        "weighted": 16,
+        "effect": null,
+        "tested_items": 0,
+        "largest_item": null
+      }
+    ],
+    "unopened": []
+  }
+}

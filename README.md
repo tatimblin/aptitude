@@ -180,7 +180,7 @@ aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item 
 aptitude run --changed[=<ref>]                         # only what covers steering changed since <ref>
 aptitude run --stats [--by context]                    # per steering version: pass, calls, denials, tokens
 aptitude run ... --list-tests                          # the plan: runs, reused runs, est. tokens
-aptitude profile [path]                                # sources, load mode, cost; usage from logs
+aptitude profile [path]                                # findings from your logs, then sources, load mode, cost
 aptitude profile --pprof profile.pb.gz                 # flame graph: skill › file › heading › item
 aptitude profile --pprof p.pb.gz --pprof-base main     # + static profiles at main and now, for -diff_base
 aptitude profile --installed                           # + this repo's skills used in other projects
@@ -190,6 +190,11 @@ aptitude log "<prompt>" [-w DIR] [--model M]           # just print the tool cal
 aptitude agents                                        # which agents are installed
 ```
 
+`aptitude profile` starts from your own session history, with no test runs: the failed
+calls (denied or errored) and the permission prompts you approved, each traced to the steering
+line that prescribed it, with the reason Claude Code gave; the always-loaded sections that
+cost the most; and skill files no invocation opened.
+
 CI runs `aptitude lint --base main && aptitude run --changed`. With `--base`, lint shows only
 the findings the change introduced (`--all` shows every finding); the exit code counts only
 what is shown.
@@ -197,8 +202,8 @@ what is shown.
 `aptitude profile --pprof profile.pb.gz` writes a real pprof profile: open it with
 `go tool pprof -http=: profile.pb.gz` from the repo root and the flame graph goes from each
 skill into its files, their headings and the lines under them, weighted by tokens (or
-invocations, opens, loads, the tool calls and reads traced to each line, residency cost, and
-the measured effect of removing an item). Files reached through a reference hang under the
+invocations, opens, loads, the tool calls, failures, approved prompts and reads traced to
+each line, residency cost, and the measured effect of removing an item). Files reached through a reference hang under the
 reference line; the source view shows the values on the markdown lines; samples are labeled
 by origin, test and arm (`-tagfocus=arm=as_is`). See [docs/profile.md](docs/profile.md#pprof).
 

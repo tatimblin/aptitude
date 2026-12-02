@@ -10,6 +10,13 @@
 //!   the skill name it equally, the one inside the section (deepest heading) of the skill's
 //!   most recent hot line, if exactly one is; else the closest heading enclosing them all.
 //!
+//! - calls: per line, the failed calls (denied, errored) and the permission prompts the
+//!   user answered with an approval (`decided_by` `user_*`), with the sessions, commands and
+//!   reasons behind them: what `profile`'s findings list. A hit in a session whose copy of
+//!   the file (the logged `instructions`/`nested_memory` content, or the injected SKILL.md
+//!   body) differs from the working tree is kept under the file only (line `None`): its line
+//!   numbers belong to another version.
+//!
 //! Facts only: a call is attributed only when one line is the unique best match; ambiguous
 //! calls are counted in `unattributed`, never guessed.
 //!
@@ -40,13 +47,13 @@
 //! - **Skill.** Skipped: an invocation, not an action a line prescribes.
 //! - **Other tools.** Not considered.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::measure::{is_build_artifact, Context, PathMap};
-use super::session::{Call, Session};
+use super::session::{skill_body, text_hash, Call, Session};
 use crate::evidence::{flags_after, mentions_script, prescription_score, subcommand_after};
 use crate::parser::ToolOutcome;
 use crate::steering::{ItemKind, RefKind, SourceKind};
@@ -96,6 +103,65 @@ pub struct LineHits {
     pub errors: u64,
     /// Times this line was read (a `Read` covering it, whole-file or ranged; a `Grep` content hit).
     pub reads: u64,
+    /// Of the attributed calls, those the user approved at a permission prompt.
+    pub prompts: u64,
+}
+
+/// Failed calls or answered permission prompts that landed on one line (or, line `None`, on
+/// another version of the file).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CallTally {
+    /// Calls.
+    pub calls: u64,
+    /// Of those, denied.
+    pub denied: u64,
+    /// Of those, errored.
+    pub errored: u64,
+    /// Sessions (log paths) with at least one.
+    pub sessions: BTreeSet<PathBuf>,
+    /// By decision (`user_once`, `config`, ...).
+    pub decided_by: BTreeMap<String, u64>,
+    /// By command (Bash) or target path, as called.
+    pub targets: BTreeMap<String, u64>,
+    /// By reason (first line of the result text of a failed call).
+    pub reasons: BTreeMap<String, u64>,
+}
+
+/// `text` with the session's cwd written as `.` (and `./` dropped), in both macOS forms
+/// (`/private/var/...` and `/var/...`): run workspaces are temp dirs.
+fn relative_to_cwd(text: &str, cwd: Option<&str>) -> String {
+    let Some(cwd) = cwd.map(|c| c.trim_end_matches('/')).filter(|c| c.len() > 1) else { return text.to_string() };
+    let mut out = text.to_string();
+    let mut forms = vec![cwd.to_string()];
+    if let Some(short) = cwd.strip_prefix("/private") {
+        forms.push(short.to_string());
+    }
+    for f in forms {
+        out = out.replace(&format!("{f}/"), "").replace(&f, ".");
+    }
+    out
+}
+
+impl CallTally {
+    fn add(&mut self, s: &Session, c: &Call) {
+        self.calls += 1;
+        match c.outcome {
+            Some(ToolOutcome::Denied) => self.denied += 1,
+            Some(ToolOutcome::Error) => self.errored += 1,
+            _ => {}
+        }
+        self.sessions.insert(s.path.clone());
+        if let Some(d) = c.decided_by {
+            *self.decided_by.entry(d.as_str().to_string()).or_default() += 1;
+        }
+        let target = c.input.get("command").or_else(|| c.input.get("file_path")).or_else(|| c.input.get("path"));
+        if let Some(t) = target.and_then(Value::as_str) {
+            *self.targets.entry(relative_to_cwd(t, s.cwd.as_deref())).or_default() += 1;
+        }
+        if let Some(r) = &c.reason {
+            *self.reasons.entry(r.clone()).or_default() += 1;
+        }
+    }
 }
 
 /// How long a loaded file stayed in context.
@@ -104,10 +170,8 @@ pub struct Residency {
     /// Times it entered context.
     pub loads: u64,
     /// Sum over loads of (file tokens × API calls from the load to the session's end or the
-    /// next compaction, inclusive).
-    pub token_calls: u64,
-    /// The same, priced in input-token equivalents: the first call writes the cache (1.25),
-    /// each later call reads it (0.1).
+    /// next compaction, inclusive), priced in input-token equivalents: the first call writes
+    /// the cache (1.25), each later call reads it (0.1).
     pub weighted: u64,
 }
 
@@ -127,12 +191,23 @@ pub struct Attribution {
     pub considered: u64,
     /// Of `unattributed`, the calls where two or more lines tied for the best match.
     pub ties: u64,
+    /// `(repo-relative path, line)` → failed calls (denied or errored) attributed there; line
+    /// `None`: the session had another version of the file.
+    pub failures: BTreeMap<(String, Option<u32>), CallTally>,
+    /// The same for calls the user approved at a permission prompt.
+    pub prompts: BTreeMap<(String, Option<u32>), CallTally>,
+    /// Failed calls (denied or errored) in all sessions, attributed or not.
+    pub failed_calls: u64,
+    /// Calls the user approved at a permission prompt, attributed or not.
+    pub prompted_calls: u64,
 }
 
 /// One steering source as attribution sees it.
 struct Src {
     /// Repo-relative path (the key).
     key: String,
+    /// [`text_hash`] of the working-tree text (for SKILL.md: of its body).
+    hash: u64,
     kind: SourceKind,
     tokens: u32,
     /// Repo-relative directory of the owning skill.
@@ -483,8 +558,10 @@ impl<'a> Index<'a> {
                 }
             }
             by_key.insert(key.clone(), srcs.len());
+            let hash = if s.kind == SourceKind::Skill { text_hash(skill_body(&text)) } else { text_hash(&text) };
             srcs.push(Src {
                 key,
+                hash,
                 kind: s.kind,
                 tokens: s.tokens,
                 skill_dir,
@@ -840,7 +917,6 @@ fn calls_resident(s: &Session, ts: &str) -> u64 {
 fn add_residency(out: &mut Attribution, key: &str, tokens: u64, calls: u64) {
     let r = out.residency.entry(key.to_string()).or_default();
     r.loads += 1;
-    r.token_calls += tokens * calls;
     if calls > 0 {
         r.weighted += (tokens * 125 + tokens * 10 * (calls - 1)).div_ceil(100);
     }
@@ -884,9 +960,21 @@ struct Walk<'s> {
     active: Vec<usize>,
     /// Per skill dir: the most recent line a call was attributed to.
     hot: HashMap<PathBuf, (usize, u32)>,
+    /// Source indices whose in-session copy (the latest one logged) differs from the
+    /// working tree.
+    other_version: std::collections::HashSet<usize>,
 }
 
 impl Walk<'_> {
+    /// Source `i` entered context with logged text of hash `hash`.
+    fn version(&mut self, ix: &Index, i: usize, hash: u64) {
+        if ix.srcs[i].hash == hash {
+            self.other_version.remove(&i);
+        } else {
+            self.other_version.insert(i);
+        }
+    }
+
     fn activate(&mut self, i: usize) {
         if !self.active.contains(&i) {
             self.active.push(i);
@@ -937,8 +1025,8 @@ impl Walk<'_> {
 
 fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
     let cwd = s.cwd.as_deref();
-    let mut w = Walk { s, active: Vec::new(), hot: HashMap::new() };
-    let mut loads: Vec<(String, usize, u32)> = Vec::new();
+    let mut w = Walk { s, active: Vec::new(), hot: HashMap::new(), other_version: Default::default() };
+    let mut loads: Vec<(String, usize, u64)> = Vec::new();
     for l in &s.loads {
         let (key, repo) = ix.map.key(&l.path, s);
         if !repo {
@@ -948,7 +1036,7 @@ fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
         let tokens = idx.map_or(l.tokens, |i| ix.srcs[i].tokens);
         add_residency(out, &key, u64::from(tokens), calls_resident(s, &l.ts));
         if let Some(i) = idx {
-            loads.push((l.ts.clone(), i, tokens));
+            loads.push((l.ts.clone(), i, l.hash));
         }
     }
     loads.sort_by(|a, b| a.0.cmp(&b.0));
@@ -961,9 +1049,15 @@ fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
 
     for c in &s.calls {
         while next_load < loads.len() && loads[next_load].0 <= c.ts {
-            w.activate(loads[next_load].1);
+            let (_, i, hash) = loads[next_load];
+            w.version(ix, i, hash);
+            w.activate(i);
             next_load += 1;
         }
+        let failed = matches!(c.outcome, Some(ToolOutcome::Denied) | Some(ToolOutcome::Error));
+        let prompted = c.decided_by.is_some_and(|d| d.is_user_approval());
+        out.failed_calls += u64::from(failed);
+        out.prompted_calls += u64::from(prompted);
         // Hot line.
         let m = if c.name == "Bash" {
             c.input.get("command").and_then(Value::as_str).map_or(Match::None, |cmd| bash_match(ix, &w.active, cmd))
@@ -995,6 +1089,14 @@ fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
                         Some(ToolOutcome::Denied) => h.denials += 1,
                         Some(ToolOutcome::Error) => h.errors += 1,
                         _ => {}
+                    }
+                    h.prompts += u64::from(prompted);
+                    let key = (ix.srcs[a].key.clone(), (!w.other_version.contains(&a)).then_some(l));
+                    if failed {
+                        out.failures.entry(key.clone()).or_default().add(s, c);
+                    }
+                    if prompted {
+                        out.prompts.entry(key).or_default().add(s, c);
                     }
                     hot_now.push((a, l));
                 }
@@ -1034,6 +1136,9 @@ fn attribute_one(ix: &Index, s: &Session, out: &mut Attribution) {
         // A skill's body enters context at its invocation.
         if c.name == "Skill" && c.outcome != Some(ToolOutcome::Denied) {
             if let Some(i) = ix.skill_md_of(c, s) {
+                if let Some(&h) = s.injected_hash.get(&c.id) {
+                    w.version(ix, i, h);
+                }
                 if !c.subagent {
                     let tokens = u64::from(ix.srcs[i].tokens);
                     add_residency(out, &ix.srcs[i].key, tokens, calls_resident(s, &c.ts));
@@ -1118,6 +1223,17 @@ mod tests {
             self.call(id, "Skill", json!({"skill":"foo","args":args}), "ok", "Launching skill: foo");
             self.push(json!({"type":"user","isMeta":true,"sourceToolUseID":id,"message":{"role":"user","content":[{"type":"text","text":format!("Base directory for this skill: {base}\n\nbody")}]}}));
         }
+        /// A Bash call resolved by `decision` (a `permissionDecision` object).
+        fn decided(&mut self, id: &str, cmd: &str, decision: Value, result: &str) {
+            let reject = decision["decision"] == "reject";
+            self.push(json!({"type":"assistant","message":{"id":format!("msg-{id}"),"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":cmd}}]}}));
+            self.push(json!({"type":"user","toolUseResult":{},"permissionDecision":decision,
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":result,"is_error":reject}]}}));
+        }
+        fn invoke_body(&mut self, id: &str, base: &str, body: &str) {
+            self.call(id, "Skill", json!({"skill":"foo"}), "ok", "Launching skill: foo");
+            self.push(json!({"type":"user","isMeta":true,"sourceToolUseID":id,"message":{"role":"user","content":[{"type":"text","text":format!("Base directory for this skill: {base}\n\n{body}\n\nARGUMENTS: x")}]}}));
+        }
         fn api(&mut self, id: &str) {
             self.push(json!({"type":"assistant","message":{"id":id,"content":[{"type":"text","text":"x"}]}}));
         }
@@ -1131,6 +1247,77 @@ mod tests {
 
     fn hits(a: &Attribution, path: &str, line: u32) -> LineHits {
         a.lines.get(&(path.to_string(), line, "main".to_string())).copied().unwrap_or_default()
+    }
+
+    fn current_body() -> &'static str {
+        crate::profile::session::skill_body(SKILL_MD)
+    }
+
+    #[test]
+    fn decisions_land_as_prompts_and_failures_on_lines() {
+        use crate::parser::DecidedBy;
+        let (_d, root) = repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke_body("s1", &format!("{r}/skills/foo"), current_body());
+        let once = json!({"decision":"accept","source":"user_temporary","grantScope":"once"});
+        let session = json!({"decision":"accept","source":"user_temporary","grantScope":"session"});
+        let config = json!({"decision":"accept","source":"config","reasonType":"rule"});
+        let reject = json!({"decision":"reject","source":"config","reasonCode":"bashMiss:assigned-variable"});
+        l.decided("b1", "python3 scripts/run.py add --at 4", once, "ok");
+        l.decided("b2", "python3 scripts/run.py add --at 5", session, "ok");
+        l.decided("b3", "python3 scripts/run.py list", config, "ok");
+        l.decided("b4", &format!("D={r}/skills/foo; python3 $D/scripts/run.py add"), reject.clone(), "A variable set in this command can't be checked before it runs");
+        l.decided("b5", "ls /nowhere", reject, "A variable set in this command can't be checked before it runs");
+        l.call("b6", "Bash", json!({"command":"python3 scripts/run.py list --x"}), "error", "Exit code 2\nboom: no such list");
+        let s = l.session();
+        let by: Vec<Option<DecidedBy>> = s.calls.iter().map(|c| c.decided_by).collect();
+        assert_eq!(
+            by,
+            [None, Some(DecidedBy::UserOnce), Some(DecidedBy::UserSession), Some(DecidedBy::Config), Some(DecidedBy::Config), Some(DecidedBy::Config), None]
+        );
+        assert_eq!(s.calls[6].reason.as_deref(), Some("boom: no such list"));
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[s]));
+        assert_eq!((a.failed_calls, a.prompted_calls), (3, 2));
+        let md = "skills/foo/SKILL.md".to_string();
+        assert_eq!(hits(&a, &md, 8).prompts, 2);
+        let p = &a.prompts[&(md.clone(), Some(8))];
+        assert_eq!((p.calls, p.sessions.len()), (2, 1));
+        assert_eq!(p.decided_by, BTreeMap::from([("user_once".into(), 1), ("user_session".into(), 1)]));
+        let f = &a.failures[&(md.clone(), Some(8))];
+        assert_eq!((f.denied, f.errored), (1, 0));
+        // The session's cwd reads as `.`; the reason is the result's first line.
+        assert_eq!(f.targets.keys().next().unwrap(), "D=skills/foo; python3 $D/scripts/run.py add");
+        assert_eq!(f.reasons.keys().next().unwrap(), "A variable set in this command can't be checked before it runs");
+        let e = &a.failures[&(md.clone(), Some(9))];
+        assert_eq!((e.denied, e.errored, e.reasons.keys().next().map(String::as_str)), (0, 1, Some("boom: no such list")));
+        // `ls /nowhere` failed but names no line: counted, not placed.
+        assert_eq!(a.failures.values().map(|t| t.calls).sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn hits_from_an_older_version_stay_off_current_lines() {
+        let (_d, root) = repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        let reject = json!({"decision":"reject","source":"user_reject"});
+        // Old SKILL.md body, then the current one; old CLAUDE.md content at startup.
+        l.startup(&format!("{r}/CLAUDE.md"), "# Proj\n\nRun `make check` first.\n");
+        l.invoke_body("s1", &format!("{r}/skills/foo"), "# Foo\n\nan older body");
+        l.decided("b1", "python3 scripts/run.py add --at 1", reject.clone(), "no");
+        l.decided("m1", "make check", reject.clone(), "no");
+        l.invoke_body("s2", &format!("{r}/skills/foo"), current_body());
+        l.decided("b2", "python3 scripts/run.py add --at 2", reject, "no");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        let md = "skills/foo/SKILL.md".to_string();
+        assert_eq!(a.failures[&(md.clone(), None)].calls, 1, "{:?}", a.failures.keys().collect::<Vec<_>>());
+        assert_eq!(a.failures[&(md.clone(), Some(8))].calls, 1);
+        assert_eq!(a.failures[&("CLAUDE.md".to_string(), None)].calls, 1);
+        assert!(!a.failures.contains_key(&("CLAUDE.md".to_string(), Some(3))));
+        // pprof's hot lines are unchanged: both denials on line 8.
+        assert_eq!(hits(&a, &md, 8).denials, 2);
+        // A user rejection is a failure, not an approved prompt.
+        assert_eq!(a.prompted_calls, 0);
     }
 
     #[test]
@@ -1232,10 +1419,10 @@ mod tests {
             (attribute(ctx, &[s]), tok("CLAUDE.md"), tok("skills/foo/SKILL.md"))
         });
         let c = a.residency["CLAUDE.md"];
-        assert_eq!((c.loads, c.token_calls), (1, claude * 2), "m1, m2; cut at the compaction");
-        assert_eq!(c.weighted, (claude * 125 + claude * 10).div_ceil(100));
+        assert_eq!(c.loads, 1);
+        assert_eq!(c.weighted, (claude * 125 + claude * 10).div_ceil(100), "m1, m2; cut at the compaction");
         let k = a.residency["skills/foo/SKILL.md"];
-        assert_eq!((k.loads, k.token_calls), (1, skill), "only m4 after the Skill call's API call");
+        assert_eq!((k.loads, k.weighted), (1, (skill * 125).div_ceil(100)), "only m4 after the Skill call's API call");
     }
 
     #[test]
@@ -1468,7 +1655,7 @@ mod tests {
         let mut res: Vec<_> = a.residency.iter().collect();
         res.sort_by_key(|x| std::cmp::Reverse(x.1.weighted));
         for (k, r) in res.iter().take(5) {
-            eprintln!("resident {k}: loads {} token_calls {} weighted {}", r.loads, r.token_calls, r.weighted);
+            eprintln!("resident {k}: loads {} weighted {}", r.loads, r.weighted);
         }
         for ((f, l, t), n) in a.edges.iter() {
             eprintln!("edge {f}:{l} -> {t}: {n}");

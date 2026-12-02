@@ -10,6 +10,7 @@
 
 pub mod attrib;
 pub mod collect;
+pub mod findings;
 pub mod measure;
 pub mod pprof;
 pub mod render;

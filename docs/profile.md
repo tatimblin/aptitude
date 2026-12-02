@@ -32,6 +32,51 @@ Both sources are optional and merged (the header shows how many of each):
 
 All tokens are estimates (`chars / steering.chars_per_token`).
 
+### Findings
+
+With logs, the report starts with findings: facts that point at a steering line.
+
+```
+findings (41 sessions: 12 yours, 29 runs)
+  failed calls by steering line (162 failed calls in all):
+    skills/local-routine/SKILL.md:70  5 denied in 4/41 sessions  `D=skills/local-routine; claude plugin …`
+        [This Bash command contains multiple operations. The following part requires approval: …]
+    (older version of skills/refresh-calendar/SKILL.md)  5 denied in 3/41 sessions  `SKILL_DIR=…`
+  permission prompts you answered, by steering line (6 approved in all):
+    skills/x/SKILL.md:30  4 prompts (approved once) in 2/41 sessions  `python3 scripts/x.py add`
+  costliest always-loaded sections (weighted tokens):
+    CLAUDE.md ## Architecture  254k  (effect: untested → aptitude run --without CLAUDE.md:160)
+  skill files never opened: skills/volo-sports/references/auth.md (0/3 invocations)
+```
+
+- **Failed calls**: denied or errored tool calls, on the line the call was traced to (the
+  hot-line attribution below: the unique best-matching line in context). Per line: denied
+  and errored counts, the sessions they happened in, the most frequent command (the
+  session's cwd written as `.`), and in brackets the most frequent reason: the first line of
+  the tool result, which for a denial is Claude Code's message (for an error, the line
+  after `Exit code N`). The header counts every failed call, traced or not.
+- **Permission prompts you answered**: calls whose `permissionDecision.source` says the user
+  approved them (`user_temporary`, once or for the session; `user_permanent`, saved as a
+  rule). Rejections count as failed calls. Calls allowed by a rule, the permission mode or
+  the classifier (`source: config`) are not prompts.
+- **Costliest always-loaded sections**: each always-loaded file's residency in weighted
+  tokens (`weighted_cost` below), split over its sections by token share. Sections are cut
+  at the top heading level, or the next one when the top level is a single title. `effect`
+  is the largest measured `run --without` effect of an item in the section; untested
+  sections name the `run --without` command for their largest item.
+- **Skill files never opened**: files of an invoked skill that no invocation's turn opened.
+
+Older versions: line numbers are only meaningful against the text the session saw. A hit is
+placed on a line only when the session's copy of the file matches the working tree: the
+logged `instructions` / `nested_memory` content for loaded files, the injected body for
+SKILL.md (frontmatter stripped, `ARGUMENTS:` dropped). Otherwise it is counted under
+`(older version of <file>)`. Other skill files have no logged text and count as current.
+
+Each list shows its top 5 (by calls, then sessions); `--files` prints all of them before the
+file table, and `--json` has them all under `findings`.
+
+### Tables
+
 1. **Steering files**: every non-skill source (CLAUDE.md, rules, AGENTS.md, settings) with
    kind, declared load mode and tokens, always-loaded first. With logs: sessions it loaded
    in, sessions it loaded at startup, times it entered context (re-attachments after
@@ -54,18 +99,21 @@ All tokens are estimates (`chars / steering.chars_per_token`).
 
 The last line is the always-loaded total: always-loaded files plus skill listings.
 
-With logs, the header also says how many tool calls the hot-line attribution (pprof's
-`actions` and `reads`, below) could place: `hot lines: 62 of 112 tool calls traced to a
-steering line (15 ties, 35 no match)`. Only Bash and the path tools are considered; a call
-is traced when one line is its unique best match, and the rest are ties (two or more lines
-matched equally) or no match.
+The hot-line attribution (the findings, and pprof's `actions` and `reads`, below) considers
+only Bash and the path tools; a call is traced when one line is its unique best match, and
+the rest are ties (two or more lines matched equally) or no match. How many were traced is
+in `--json` (`hot_lines`) and in the pprof comment, e.g. `hot lines: 62 of 112 tool calls
+traced to a steering line (15 ties, 35 no match)`.
 
 `--files` lists every steering file (`path kind load tokens items`), plus a `used` column
 with logs: `loaded in N/M sessions`, `invoked N times` (SKILL.md) or `opened in N/M
-invocations` (skill files).
+invocations` (skill files). With logs, all findings come first.
 
 `--json` prints the summary above (sources, skills, skill files, totals, session counts),
-not the item model. With logs it adds `hot_lines`: `{considered, traced, ties, no_match}`.
+not the item model. With logs it adds `hot_lines`: `{considered, traced, ties, no_match}`,
+and `findings`: `{sessions, failed_calls, failures, prompted_calls, prompts,
+costly_sections, unopened}`, each line entry with `path`, `line` (`null` for an older
+version), `calls`, `denied`, `errored`, `sessions`, `decided_by`, `example` and `reason`.
 
 ## Other projects (`--installed`)
 
@@ -99,8 +147,8 @@ report: the steering model, plus whatever sessions were read (your sessions, led
 and other projects with `--installed`; nothing else), plus the run ledger for `effect`.
 Without logs it is the static view. The text and `--json` output do not change. The
 profile's comment (`-comments`, or the header of `-top`) carries the session counts and the
-hot-line share. After writing, aptitude prints the `go tool pprof` commands that open what
-it wrote.
+hot-line share. After writing, aptitude prints two `go tool pprof` commands: the web UI, and
+`-list` of the file the top finding points at (by `denials`, `errors` or `prompts`).
 
 ### Stacks
 
@@ -172,11 +220,11 @@ unused ones are zero.
 | `denials` | count | of those, denied. |
 | `errors` | count | of those, errored. |
 | `reads` | count | times the line was read: a `Read` covering it (whole file or `offset`/`limit`), a `Grep` content hit. |
-| `token_calls` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), spread over the file's items by their tokens. |
-| `weighted_cost` | tokens | the same in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1). |
+| `prompts` | count | of the traced calls, those the user approved at a permission prompt (`decided_by` `user_once`, `user_session`, `user_permanent`). |
+| `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
 | `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
 
-`actions`/`denials`/`errors`/`reads` carry a string label `agent` (`main` or `subagent`).
+`actions`/`denials`/`errors`/`reads`/`prompts` carry a string label `agent` (`main` or `subagent`).
 A call is attributed only when one line is its unique best match; the rest are counted, not
 placed.
 
@@ -236,7 +284,7 @@ comes from other tests (trigger files), so it is never paired with `as_is`.
 ### What is not measurable
 
 - **Attention.** Session logs show what entered context and what the agent did, not what it
-  read closely or weighed. `tokens`, `token_calls` and `weighted_cost` are exposure, not
+  read closely or weighed. `tokens` and `weighted_cost` are exposure, not
   influence.
 - **Hot lines are acted-on instructions, not causes.** `actions` says a tool call matches the
   line that names it; the agent may have done it anyway. `reads` says the line was read.

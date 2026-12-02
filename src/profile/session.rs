@@ -10,7 +10,8 @@
 //!
 //! - a tool call's outcome: the joined `tool_result` (`is_error`, or a denial marked by
 //!   `permissionDecision.decision == "reject"` / `toolDenialKind` on the result line, as in
-//!   `crate::parser`);
+//!   `crate::parser`); who decided it, from the same line's `permissionDecision.source` /
+//!   `grantScope` ([`DecidedBy`]); for a failed call, the first line of the result text;
 //! - API calls: assistant lines, one per `message.id` (one response spans several lines);
 //! - compaction: a `system` line with `subtype == "compact_boundary"` (else, in older logs,
 //!   an `isCompactSummary` user line).
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::parser::ToolOutcome;
+use crate::parser::{DecidedBy, ToolOutcome};
 use crate::steering::cost::tokens;
 
 /// `~/.claude/projects`, where Claude Code keeps session logs.
@@ -70,6 +71,8 @@ pub struct LoadEvent {
     pub tokens: u32,
     /// Timestamp of the attachment line.
     pub ts: String,
+    /// [`text_hash`] of the loaded content (compared with the working tree's file).
+    pub hash: u64,
 }
 
 /// One tool call.
@@ -87,6 +90,11 @@ pub struct Call {
     pub subagent: bool,
     /// How it resolved, from the joined tool_result (`None`: no result in the log).
     pub outcome: Option<ToolOutcome>,
+    /// Who allowed or refused it (`permissionDecision` on the result line).
+    pub decided_by: Option<DecidedBy>,
+    /// For a denied or errored call: the first line of the result text (Claude Code's
+    /// denial message, or the error), at most 160 characters.
+    pub reason: Option<String>,
     /// For a `Grep` with `output_mode: content`: the `(absolute path, 1-based line)` of each
     /// match line in the result (`path:line:` forms, or `line:` when `path` is one file).
     /// Paths and numbers only; the matched text is never kept.
@@ -120,6 +128,8 @@ pub struct Session {
     pub injected: HashMap<String, u32>,
     /// The `Base directory for this skill:` value, by Skill tool_use id.
     pub base_dirs: HashMap<String, String>,
+    /// [`text_hash`] of the injected SKILL.md body ([`injected_body`]), by Skill tool_use id.
+    pub injected_hash: HashMap<String, u64>,
     /// Timestamps of the main session's API calls (assistant messages, deduplicated by
     /// `message.id`, first line's timestamp), sorted. Subagent API calls are not included.
     pub api_calls: Vec<String>,
@@ -188,6 +198,48 @@ fn is_prompt(o: &Value) -> bool {
     }
 }
 
+/// A stable hash of steering text, ignoring trailing whitespace and `\r`: compares a
+/// session's copy of a file with the working tree's.
+pub fn text_hash(text: &str) -> u64 {
+    // FNV-1a, so the value does not depend on the process.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.replace("\r\n", "\n").trim_end().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// A SKILL.md file's body as Claude Code injects it: without the frontmatter, trimmed.
+pub fn skill_body(file: &str) -> &str {
+    let t = file.trim_start_matches('\u{feff}');
+    if let Some(rest) = t.strip_prefix("---\n").or_else(|| t.strip_prefix("---\r\n")) {
+        if let Some(end) = rest.find("\n---") {
+            let after = &rest[end + 4..];
+            return after.split_once('\n').map_or("", |(_, b)| b).trim();
+        }
+    }
+    t.trim()
+}
+
+/// The body of an injected skill line (`Base directory for this skill: <dir>\n\n<body>`,
+/// optionally followed by `\n\nARGUMENTS: <args>`), trimmed.
+pub fn injected_body(text: &str) -> &str {
+    let body = text.split_once('\n').map_or("", |(_, b)| b);
+    let body = body.rfind("\n\nARGUMENTS: ").map_or(body, |i| &body[..i]);
+    body.trim()
+}
+
+/// The first informative line of a failed call's result text: Claude Code's denial message,
+/// or the first error line (an `Exit code N` line is skipped when more follows).
+fn reason_of(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let line = if first.starts_with("Exit code ") { lines.next().unwrap_or(first) } else { first };
+    let line = line.trim_start_matches("Error: ");
+    Some(if line.chars().count() > 160 { format!("{}…", line.chars().take(159).collect::<String>()) } else { line.to_string() })
+}
+
 #[derive(Default)]
 struct Acc {
     seen_uuid: HashSet<String>,
@@ -196,12 +248,14 @@ struct Acc {
     /// Grep calls in content mode: id → (search path, cwd of the log).
     grep: HashMap<String, (Option<String>, Option<String>)>,
     outcomes: HashMap<String, ToolOutcome>,
+    decisions: HashMap<String, DecidedBy>,
+    reasons: HashMap<String, String>,
     hits: HashMap<String, Vec<(String, u32)>>,
     summaries: Vec<String>,
 }
 
 /// `(tool_use_id, outcome, result text)` for each tool_result on a user line. The denial
-/// markers are line-level (see `crate::parser`).
+/// markers and the permission decision are line-level (see `crate::parser`).
 fn tool_results(o: &Value) -> Vec<(String, ToolOutcome, String)> {
     let Some(blocks) = o.pointer("/message/content").and_then(Value::as_array) else { return Vec::new() };
     let denied = o.pointer("/permissionDecision/decision").and_then(Value::as_str) == Some("reject")
@@ -290,6 +344,7 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                                 how: LoadHow::Startup,
                                 tokens: tokens(content, cpt),
                                 ts: ts.clone(),
+                                hash: text_hash(content),
                             });
                         }
                     }
@@ -310,6 +365,7 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                             how: LoadHow::Nested,
                             tokens: tokens(content, cpt),
                             ts: ts.clone(),
+                            hash: text_hash(content),
                         });
                     }
                     Some("skill_listing") => {
@@ -323,8 +379,17 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                 }
             }
             Some("user") => {
+                let decided = DecidedBy::of_line(&o);
                 for (id, outcome, text) in tool_results(&o) {
                     acc.outcomes.entry(id.clone()).or_insert(outcome);
+                    if let Some(d) = decided {
+                        acc.decisions.entry(id.clone()).or_insert(d);
+                    }
+                    if outcome != ToolOutcome::Success && !acc.reasons.contains_key(&id) {
+                        if let Some(r) = reason_of(&text) {
+                            acc.reasons.insert(id.clone(), r);
+                        }
+                    }
                     if let Some((path, cwd)) = acc.grep.get(&id) {
                         if outcome == ToolOutcome::Success && !acc.hits.contains_key(&id) {
                             let h = grep_hits(&text, path.as_deref(), cwd.as_deref());
@@ -341,6 +406,7 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                         if let Some(rest) = t.strip_prefix("Base directory for this skill:") {
                             let dir = rest.lines().next().unwrap_or("").trim().to_string();
                             s.base_dirs.insert(src.to_string(), dir);
+                            s.injected_hash.insert(src.to_string(), text_hash(injected_body(&t)));
                         }
                         *s.injected.entry(src.to_string()).or_insert(0) += tokens(&t, cpt);
                         continue;
@@ -380,6 +446,8 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                         input,
                         subagent: !main,
                         outcome: None,
+                        decided_by: None,
+                        reason: None,
                         grep_hits: Vec::new(),
                     });
                 }
@@ -402,6 +470,7 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
         calls: Vec::new(),
         injected: HashMap::new(),
         base_dirs: HashMap::new(),
+        injected_hash: HashMap::new(),
         altered: false,
         api_calls: Vec::new(),
         compactions: Vec::new(),
@@ -417,6 +486,8 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
     s.prompts.sort();
     for c in &mut s.calls {
         c.outcome = acc.outcomes.get(&c.id).copied();
+        c.decided_by = acc.decisions.get(&c.id).copied();
+        c.reason = acc.reasons.remove(&c.id);
         if let Some(h) = acc.hits.remove(&c.id) {
             c.grep_hits = h;
         }

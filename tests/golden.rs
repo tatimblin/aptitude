@@ -90,7 +90,8 @@ impl Scratch {
         for (from, to) in &self.subs {
             s = s.replace(from.as_str(), to);
         }
-        s
+        // aptitude's own version (pprof comments): a release must not churn the goldens.
+        s.replace(concat!("aptitude ", env!("CARGO_PKG_VERSION")), "aptitude <VERSION>")
     }
 
     fn cmd(&self, cwd: &Path, args: &[&str]) -> Output {

@@ -49,7 +49,7 @@ wrote 3 file(s), one per arm: <TMP>/runs.arm-as_is.pb.gz, <TMP>/runs.arm-variant
 === runs.arm-as_is.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
 default sample type: tokens
-comment: aptitude 0.5.0 profile: arm=as_is; tokens are estimates
+comment: aptitude <VERSION> profile: arm=as_is; tokens are estimates
 mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
 samples: 149
 sample 0:
@@ -1387,7 +1387,7 @@ sample 148:
 === runs.arm-variant.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
 default sample type: tokens
-comment: aptitude 0.5.0 profile: arm=variant; tokens are estimates
+comment: aptitude <VERSION> profile: arm=variant; tokens are estimates
 mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
 samples: 26
 sample 0:
@@ -1598,7 +1598,7 @@ sample 25:
 === runs.arm-without_context.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
 default sample type: tokens
-comment: aptitude 0.5.0 profile: arm=without_context; tokens are estimates
+comment: aptitude <VERSION> profile: arm=without_context; tokens are estimates
 mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
 samples: 10
 sample 0:
@@ -1664,7 +1664,7 @@ sample 9:
 === runs.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
 default sample type: tokens
-comment: aptitude 0.5.0 profile: 11 sessions (0 user, 11 runs, 0 other projects); hot lines: 12 of 19 tool calls traced to a steering line (0 ties, 7 no match); tokens are estimates
+comment: aptitude <VERSION> profile: 11 sessions (0 user, 11 runs, 0 other projects); hot lines: 12 of 19 tool calls traced to a steering line (0 ties, 7 no match); tokens are estimates
 mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
 samples: 180
 sample 0:

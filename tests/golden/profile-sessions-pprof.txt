@@ -47,7 +47,7 @@ wrote <TMP>/user.pb.gz; from the repo root:
 --- pprof user.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
 default sample type: tokens
-comment: aptitude 0.5.0 profile: 2 sessions (2 user, 0 runs, 0 other projects); hot lines: 8 of 14 tool calls traced to a steering line (3 ties, 3 no match); tokens are estimates
+comment: aptitude <VERSION> profile: 2 sessions (2 user, 0 runs, 0 other projects); hot lines: 8 of 14 tool calls traced to a steering line (3 ties, 3 no match); tokens are estimates
 mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
 samples: 62
 sample 0:

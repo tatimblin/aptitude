@@ -4,6 +4,12 @@
 
 ### Changed
 - `.aptitude.yaml` is read by one config loader. A key with an invalid value now fails every command that reads the config, with the same error text. Before, some commands ignored keys they didn't use (for example `lint` ignored a bad `recursive`).
+- Shell commands in steering and in session logs are read by one lexer. In edge cases this changes findings and attribution:
+  - comments and heredoc bodies are never commands;
+  - `(cd a && rm x)` and `{ cd a; rm x; }` are reported by `needs-approval` as cd with a write;
+  - a `cd` applies only inside its own subshell;
+  - scripts run inside `$(...)` are found;
+  - a quoted path with spaces is one word.
 - `cache_ttl` for a test run comes from the run's config, which `--config` can override. A nested `.aptitude.yaml` next to a test no longer sets it.
 
 ## 0.6.0

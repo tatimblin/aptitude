@@ -99,9 +99,10 @@ assertions are written against canonical names regardless of which agent produce
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
 - **execute.rs** *(feature `yaml`)* — `execute_test(&Test, path, &RunOptions) -> TestReport`:
   resolves options (CLI > test > config), prepares the fixture workspace (applying
-  `--without-context` transforms), snapshots before/after, runs the agent, re-parses the
-  session log (`parse_session`, so outcomes + subagents are present), evaluates assertions.
-  Never prints; progress goes to the `on_event` callback.
+  `--without-context` transforms), snapshots before/after, runs the agent, decodes the
+  session log once (a `Trace`, so outcomes + subagents are present) and hands it to the
+  assertions, evidence, usage and ledger facts. Never prints; progress goes to the `on_event`
+  callback.
 - **workspace.rs** — `prepare(fixture, &[Transform], &PrepareOptions) -> Workspace`: copies a
   fixture to a unique temp dir (dotfiles yes, `.git` and test files no, escaping/absolute
   symlinks resolved), applies `Transform::Remove/Replace`, optional `git init` + commit,
@@ -118,11 +119,17 @@ assertions are written against canonical names regardless of which agent produce
 - **fmt.rs** — Shared text formatting helpers (`thousands` digit grouping, `truncate_chars`).
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
   `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
-- **parser.rs** — Parses Claude Code JSONL session logs into
-  `ToolCall { name, params, timestamp, id, outcome, agent }`. Joins `tool_result`s by
-  `tool_use_id` into `ToolOutcome` (`Success`/`Error`/`Denied`), and loads
-  `<session>/subagents/agent-*.jsonl` (+ `.meta.json`) tagging calls with `AgentRef`.
-  `parse_line_internal` is reused by the streaming module.
+- **trace/** — The one session-log decoder. `decode_claude(main, subagent logs)` /
+  `read_claude(path, settle)` read a Claude Code session (main JSONL plus
+  `<session>/subagents/agent-*.jsonl` + `.meta.json`) once into
+  `Trace { meta, events, texts }`: `Event::{Call, Load, Listing, Api, Prompt, Compaction,
+  Injected, MaxTurns}`, calls with `Outcome { status, decided_by, reason_code (refined by
+  reasons::code), text }`. `derive.rs` holds what readers take from it (`usage`,
+  `total_tokens`, `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, ...);
+  `Trace::tool_calls` is the assertions' view. Kiro gets `Trace::from_calls` (no outcomes).
+- **parser.rs** — `ToolCall { name, params, timestamp, id, outcome, agent }` (`ToolOutcome`
+  `Success`/`Error`/`Denied`, `AgentRef`), a projection of the `Trace`; `parse_jsonl_*` and
+  `parse_line_internal` (streaming) decode through `trace/`.
 - **config.rs** — The one reader of `.aptitude.yaml`: `Config` (`Config::find`, loaded once and
   passed down) holds every key: discovery (pattern, recursion, excludes), the run side
   (`defaults:` of `RunSettings`, `ledger`, `run:` incl. `cache_ttl`, `prune:`, `trigger:`) and
@@ -165,7 +172,7 @@ assertions are written against canonical names regardless of which agent produce
   `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
   `trigger.min_should` / `trigger.max_should_not` breaches.
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
-  logs (skills listed/invoked, skill files opened); `session.rs` reads logs; `versions.rs`
+  logs (skills listed/invoked, skill files opened); `session.rs` is the profile's view of a `Trace`; `versions.rs`
   maps a session's line numbers onto the working tree (logged text, else git; line diff); `pprof.rs` writes
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
@@ -188,7 +195,8 @@ Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FA
   exposes grading. `ExecutionOutput` / `NormalizedResult` are the normalized results.
 - **claude.rs** — `ClaudeAdapter`. Runs `claude --print` (mapping `AgentOptions` to
   `--permission-mode`, `--allowedTools`, ...), locates the resulting session log under
-  `~/.claude/projects/`, parses it (with subagents) via `parser.rs`. Supports streaming.
+  `~/.claude/projects/`, decodes it (with subagents) via `trace/` (`Agent::parse_trace`;
+  `AgentHarness::execute_trace` / `collect_trace` / `parse_session_trace`). Supports streaming.
 - **kiro.rs** *(feature `kiro`)* — `KiroAdapter`. Runs `kiro chat --no-interactive`; Kiro stores
   session data in a SQLite database (`rusqlite`) rather than JSONL, so it has its own parsing path.
   Supports only the `model` and extra-args options; others are an error. No outcomes.

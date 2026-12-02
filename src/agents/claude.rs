@@ -165,7 +165,7 @@ pub(crate) const SESSION_FILE_GRACE: Duration = Duration::from_millis(1500);
 /// The directory may not exist yet (e.g. Claude has never run); the session
 /// locator handles that by reporting a missing session after the run.
 pub(crate) fn get_claude_projects_dir() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Could not find home directory")?;
+    let home = std::env::home_dir().context("Could not find home directory")?;
     Ok(home.join(".claude").join("projects"))
 }
 

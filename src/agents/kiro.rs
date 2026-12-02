@@ -66,11 +66,25 @@ struct KiroConversation {
 // Helper functions for Kiro database access
 // =========================================================================
 
+/// The platform data directory, as the `dirs` crate's `data_dir()` gave it.
+fn data_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        std::env::home_dir().map(|h| h.join("Library/Application Support"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")))
+    }
+}
+
 /// Get the path to Kiro's SQLite database.
 ///
 /// Resolution order:
 /// 1. `KIRO_DB_PATH` environment variable (for testing and custom installs)
-/// 2. Platform data directory via `dirs::data_dir()`:
+/// 2. Platform data directory via [`data_dir`]:
 ///    - macOS: `~/Library/Application Support/kiro-cli/data.sqlite3`
 ///    - Linux: `$XDG_DATA_HOME/kiro-cli/data.sqlite3` (or `~/.local/share/...`)
 ///    - Windows: `{FOLDERID_RoamingAppData}/kiro-cli/data.sqlite3`
@@ -88,7 +102,7 @@ fn get_kiro_db_path() -> Result<PathBuf> {
     }
 
     let data_dir =
-        dirs::data_dir().ok_or_else(|| anyhow!("Could not determine platform data directory"))?;
+        data_dir().ok_or_else(|| anyhow!("Could not determine platform data directory"))?;
 
     let db_path = data_dir.join("kiro-cli").join("data.sqlite3");
 

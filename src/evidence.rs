@@ -488,7 +488,7 @@ fn scripts_in(cmd: &str, skills: &[(&InstalledSkill, Vec<String>)]) -> Vec<(Stri
 }
 
 fn home_dir() -> Option<String> {
-    dirs::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string())
+    std::env::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string())
 }
 
 /// `path` with the home directory written as `~`.

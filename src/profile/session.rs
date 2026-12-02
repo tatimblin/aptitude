@@ -21,7 +21,7 @@ pub use crate::trace::{text_hash, LoadHow};
 /// `~/.claude/projects`, where Claude Code keeps session logs.
 pub fn default_projects_dir() -> anyhow::Result<PathBuf> {
     use anyhow::Context;
-    let home = dirs::home_dir().context("could not determine the home directory")?;
+    let home = std::env::home_dir().context("could not determine the home directory")?;
     Ok(home.join(".claude").join("projects"))
 }
 

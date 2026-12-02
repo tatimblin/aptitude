@@ -768,7 +768,7 @@ mod tests {
         let md = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
         assert!(md.contains("scripts/missing.sh"), "{md}");
 
-        let projects = dirs::home_dir().unwrap().join(".claude/projects");
+        let projects = std::env::home_dir().unwrap().join(".claude/projects");
         let session = std::fs::read_dir(&projects)
             .unwrap()
             .filter_map(Result::ok)

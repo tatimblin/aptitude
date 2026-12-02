@@ -110,7 +110,7 @@ fn is_executable(p: &Path) -> bool {
 /// `~/.claude/settings.json` when `user`.
 pub fn settings_path(user: bool) -> anyhow::Result<PathBuf> {
     let base = if user {
-        dirs::home_dir().context("Failed to determine the home directory")?
+        std::env::home_dir().context("Failed to determine the home directory")?
     } else {
         super::lint::repo_root(&std::env::current_dir()?)
     };

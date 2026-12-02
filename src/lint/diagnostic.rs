@@ -1,5 +1,4 @@
-//! Diagnostics, the typed [`Edit`], and the [`Rule`] trait that every lint rule (built-in or not)
-//! implements.
+//! Diagnostics and the [`Rule`] trait that every lint rule (built-in or not) implements.
 
 use std::path::{Path, PathBuf};
 
@@ -54,18 +53,6 @@ pub struct Diagnostic {
     pub message: String,
     /// Supporting detail lines (e.g. "same rule as CLAUDE.md:4").
     pub evidence: Vec<String>,
-}
-
-/// A typed edit on steering, addressed by item ID (used by `aptitude run --without`).
-/// Serialized with tag `"op"`: `{"op": "remove", "item": "..."}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Edit {
-    /// Delete the item.
-    Remove {
-        /// Item ID.
-        item: String,
-    },
 }
 
 /// The resolved configuration of one enabled rule.
@@ -172,11 +159,5 @@ mod tests {
         assert_eq!(rc.params::<P>().unwrap(), P::default());
         rc.params = serde_yaml::from_str("limit: 7").unwrap();
         assert_eq!(rc.params::<P>().unwrap(), P { limit: 7 });
-    }
-
-    #[test]
-    fn edit_serializes_with_op_tag() {
-        let v = serde_json::to_value(Edit::Remove { item: "x".into() }).unwrap();
-        assert_eq!(v, serde_json::json!({"op": "remove", "item": "x"}));
     }
 }

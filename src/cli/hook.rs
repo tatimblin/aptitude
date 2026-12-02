@@ -69,10 +69,6 @@ pub fn run_uninstall(user: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// The bare hook command an earlier version installed (resolved through `$PATH`); still
-/// recognized as ours, so re-installing replaces it in place.
-pub const BARE_COMMAND: &str = "aptitude lint --hook";
-
 /// Pick the hook command: always the absolute path of `exe`, the binary doing the install,
 /// so the hook runs the aptitude the user just ran rather than whatever `$PATH` resolves to
 /// later. When a different `aptitude` is on `$PATH` (`on_path`), the note names it; it is
@@ -110,7 +106,7 @@ fn is_executable(p: &Path) -> bool {
 /// `~/.claude/settings.json` when `user`.
 pub fn settings_path(user: bool) -> anyhow::Result<PathBuf> {
     let base = if user {
-        dirs::home_dir().context("Failed to determine the home directory")?
+        std::env::home_dir().context("Failed to determine the home directory")?
     } else {
         super::lint::repo_root(&std::env::current_dir()?)
     };
@@ -277,6 +273,8 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/hook");
     const CMD: &str = "/opt/bin/aptitude lint --hook";
+    /// The bare command an earlier version installed; still recognized as ours.
+    const BARE_COMMAND: &str = "aptitude lint --hook";
 
     fn read(p: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()

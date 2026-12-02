@@ -1,0 +1,28 @@
+$ aptitude lint --base base --all
+exit: 1
+--- stdout
+CLAUDE.md
+   0  info     budget     always-loaded steering ~98 tokens per session, over your budget of 50 (a threshold you set, not a defect — trim only if the content isn't needed)  (.aptitude.yaml)
+                            CLAUDE.md: ~98 tokens
+   8  info     stale-ref  `scripts/deploy.sh` doesn't exist  (.aptitude.yaml)
+                            never existed in git history; may be a placeholder or runtime path
+  20  info     duplicate  same as CLAUDE.md:9 (similarity 1.00)  (aptitude:facts)
+
+skills/seeded-skill/SKILL.md
+   2  error    skill-frontmatter  name "wrong-name" does not match the directory "seeded-skill"  (aptitude:facts)
+   3  info     section-removed    removed sections `Troubleshooting`, `Planted fixture` but the unchanged description still names "fixture", "planted", "testing"  (aptitude:facts)
+                                    the body no longer mentions these; 6 lines gone
+  14  warning  needs-approval     sets `SKILL_DIR`; Claude Code asks: "A variable set in this command can't be checked before it runs" (assigned-variable, claude 2.1.334)  (aptitude:facts)
+                                    command: SKILL_DIR=/opt/seeded; "$SKILL_DIR"/scripts/run.sh
+  19  info     steps-reordered    step `Ship the build to staging.` moved from position 3 to 1 of 3, now first  (aptitude:facts)
+                                    base order: `Build the project with make build.` → `Run the checks with the run script.` → `Ship the build to staging.`
+
+skills/seeded-skill/references/guide.md
+  7  info     moved-to-reference  3 lines moved from SKILL.md (loads on invoke) to references/guide.md (loads only when opened)  (aptitude:facts)
+                                    e.g. "If the run script fails, delete the cache directory and retry it."
+
+skills/seeded-skill/references/orphan.md
+  0  info     orphan-file  `references/orphan.md` isn't mentioned by SKILL.md or anything it links to; the agent may never find it  (aptitude:facts)
+                             skill: wrong-name
+
+1 error, 1 warning, 7 info

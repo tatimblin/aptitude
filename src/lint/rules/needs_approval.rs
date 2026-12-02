@@ -8,6 +8,7 @@ use std::path::Path;
 use super::{is_md, read, FACTS};
 use crate::lint::diagnostic::{Ctx, Diagnostic, Layer, Rule, Severity};
 use crate::steering::shell::{self, Ask, AskKind, CLAUDE_VERSION};
+use crate::steering::markdown::LineIndex;
 use crate::steering::SourceKind;
 
 const NAME: &str = "needs-approval";
@@ -48,13 +49,11 @@ impl Rule for NeedsApproval {
                 continue;
             }
             let Some(text) = read(ctx, &src.path) else { continue };
-            let lines: Vec<&str> = text.lines().collect();
+            let ix = LineIndex::markdown(&text);
             // Variables set in one fenced block are one finding: (block, first line, asks).
-            let block_of: std::collections::HashMap<usize, usize> =
-                shell::fenced_lines(&text).into_iter().map(|l| (l.line, l.block)).collect();
             let mut groups: Vec<(Option<usize>, usize, Vec<Ask>)> = Vec::new();
             for (line, ask) in shell::doc_asks(&text) {
-                let block = block_of.get(&line).copied();
+                let block = ix.fence_at(line as u32);
                 let open = groups.iter_mut().find(|g| {
                     ask.kind == AskKind::AssignedVariable && g.0 == block && g.2[0].kind == AskKind::AssignedVariable
                 });
@@ -65,7 +64,7 @@ impl Rule for NeedsApproval {
                 }
             }
             for (_, line, asks) in groups {
-                let text = lines.get(line - 1).copied().unwrap_or("");
+                let text = ix.lines.get(line - 1).map_or("", String::as_str);
                 let mut d = diag(ctx, &src.path, line, &asks, text);
                 d.item_id = ctx.model.item_at(&src.path, line as u32).map(|i| i.id.clone());
                 out.push(d);

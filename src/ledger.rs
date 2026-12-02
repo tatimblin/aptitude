@@ -12,9 +12,9 @@
 //! v1 lines read with `usage: None`. v3 added `input_hash` / `inputs` (what the agent saw,
 //! split into prompt, fixture, context and settings; assertions and the test name are not
 //! part of it), `facts` (tool calls by outcome, API calls, denials by command shape, the
-//! Claude Code version and model id) and `truncated`. Older lines read with these empty;
-//! [`RunFacts::from_session`] derives the facts from a session log that still exists, and
-//! readers do that lazily: the ledger file is never rewritten.
+//! Claude Code version and model id). Older lines read with these empty; [`RunFacts::of`]
+//! derives the facts from a session log that still exists, and readers do that lazily: the
+//! ledger file is never rewritten. [`migrate`] reads every line shape ever written.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -93,8 +93,9 @@ pub struct RunRecord {
     pub skill_invoked: Option<bool>,
     /// Skills invoked during the run (Skill tool `skill` values), in order.
     pub skills_invoked: Vec<String>,
-    /// Total tokens (input + cache + output), deduplicated by message id. Kept for v1
-    /// readers; [`RunRecord::usage`] has the split.
+    /// Raw total tokens of v1/v2 lines: read, never written. [`RunRecord::usage`] has the
+    /// split; [`RunRecord::raw_tokens`] reads either.
+    #[serde(default, skip_serializing)]
     pub tokens: Option<u64>,
     /// Token usage by kind, from the session log (v2; `None` in v1 lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,16 +107,44 @@ pub struct RunRecord {
     /// The parts of `input_hash` (v3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Inputs>,
-    /// Facts from the session log (v3; derive them for older lines with
-    /// [`RunFacts::from_session`]).
+    /// Facts from the session log (v3; derive them for older lines with [`RunFacts::of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<RunFacts>,
-    /// The run was stopped early (reserved; always false so far).
-    #[serde(default)]
-    pub truncated: bool,
 }
 
 impl RunRecord {
+    /// A record of a run that finished now, at [`VERSION`]: which command made it
+    /// (`source`), what ran (`test_path`, `test_name`, `arm`, `steering_hash`, `model`).
+    /// The caller fills in the results, the session (log, usage, [`RunFacts::of`]) and the
+    /// inputs.
+    pub fn new(source: &str, test_path: PathBuf, test_name: String, arm: Arm, steering_hash: String, model: Option<String>) -> Self {
+        RunRecord {
+            v: VERSION,
+            ts: crate::template::now_secs(),
+            source: source.to_string(),
+            test_path,
+            test_name,
+            arm,
+            steering_hash,
+            model,
+            session_log: None,
+            passed: false,
+            assertions: Vec::new(),
+            skill_invoked: None,
+            skills_invoked: Vec::new(),
+            tokens: None,
+            usage: None,
+            input_hash: None,
+            inputs: None,
+            facts: None,
+        }
+    }
+
+    /// Whether assertion `id` passed in this run (a run without it counts as a failure).
+    pub fn assertion_passed(&self, id: &str) -> bool {
+        self.assertions.iter().any(|a| a.id == id && a.passed)
+    }
+
     /// The steering version of the run: `input_hash` when recorded (v3), else the older
     /// `steering_hash`.
     pub fn version(&self) -> &str {
@@ -130,6 +159,11 @@ impl RunRecord {
         }
         let log = std::fs::read_to_string(self.session_log.as_deref()?).ok()?;
         model_of_log(&log)
+    }
+
+    /// Raw total tokens: the recorded `tokens` of older lines, else [`Usage::total`].
+    pub fn raw_tokens(&self) -> Option<u64> {
+        self.tokens.or_else(|| self.usage.map(|u| u.total()))
     }
 
     /// [`Usage::weighted`] of the run at its [`RunRecord::model_id`]: the recorded usage, or
@@ -212,50 +246,16 @@ pub struct RunFacts {
 }
 
 impl RunFacts {
-    /// Facts of `calls` (parsed with outcomes) and the session JSONL `texts` (main log first,
-    /// then subagent logs).
-    pub fn from_parts(calls: &[crate::parser::ToolCall], texts: &[String]) -> RunFacts {
+    /// Facts of a session's `trace`, whose calls (with outcomes) are `calls`
+    /// ([`crate::trace::Trace::tool_calls`]).
+    pub fn from_trace(trace: &crate::trace::Trace, calls: &[crate::parser::ToolCall]) -> RunFacts {
         use crate::parser::ToolOutcome;
-        let mut f = RunFacts::default();
-        let mut ids = std::collections::HashSet::new();
-        let mut codes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for line in texts.iter().flat_map(|t| t.lines()) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            if f.claude_version.is_none() {
-                f.claude_version = v.get("version").and_then(|x| x.as_str()).map(str::to_string);
-            }
-            match v.get("type").and_then(|t| t.as_str()) {
-                Some("assistant") => {
-                    let msg = &v["message"];
-                    if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
-                        ids.insert(id.to_string());
-                    }
-                    if f.model_id.is_none() {
-                        f.model_id =
-                            msg.get("model").and_then(|m| m.as_str()).filter(|m| !m.starts_with('<')).map(str::to_string);
-                    }
-                }
-                Some("user") => {
-                    let Some(code) = v.pointer("/permissionDecision/reasonCode").and_then(|c| c.as_str()) else {
-                        continue;
-                    };
-                    for b in v.pointer("/message/content").and_then(|c| c.as_array()).into_iter().flatten() {
-                        if let Some(id) = b.get("tool_use_id").and_then(|i| i.as_str()) {
-                            let text = match b.get("content") {
-                                Some(serde_json::Value::String(s)) => s.clone(),
-                                Some(c) => c.to_string(),
-                                None => String::new(),
-                            };
-                            if let Some(code) = crate::reasons::code(Some(code), &text) {
-                                codes.insert(id.to_string(), code);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        f.api_calls = ids.len() as u32;
+        let mut f = RunFacts {
+            api_calls: trace.api_calls() as u32,
+            claude_version: trace.meta.agent_version.clone(),
+            model_id: trace.first_model_id().map(str::to_string),
+            ..Default::default()
+        };
         for c in calls {
             f.calls.total += 1;
             match c.outcome {
@@ -264,7 +264,7 @@ impl RunFacts {
                     f.denials.push(DenialFact {
                         tool: c.name.clone(),
                         shape: call_shape(c),
-                        reason_code: c.id.as_ref().and_then(|i| codes.get(i)).cloned(),
+                        reason_code: c.id.as_deref().and_then(|i| trace.outcome(i)?.reason_code.clone()),
                     });
                 }
                 Some(ToolOutcome::Error) => f.calls.errored += 1,
@@ -274,31 +274,12 @@ impl RunFacts {
         f
     }
 
-    /// Facts of a Claude Code session log (subagent logs included); `None` when it cannot be
-    /// read or parsed.
-    pub fn from_session(log: &Path) -> Option<RunFacts> {
-        let texts = session_texts(log)?;
-        let calls = crate::agents::AgentHarness::new()
-            .parse_session_file(Some(crate::agents::AgentType::Claude), log)
-            .ok()?;
-        Some(RunFacts::from_parts(&calls, &texts))
+    /// Facts of a decoded session (subagent logs included); `None` when its calls cannot
+    /// all be read ([`crate::trace::Trace::tool_calls`]).
+    pub fn of(trace: &crate::trace::Trace) -> Option<RunFacts> {
+        Some(RunFacts::from_trace(trace, &trace.tool_calls().ok()?))
     }
-}
 
-/// The text of a session log, then of each `<session>/subagents/*.jsonl` (sorted); `None`
-/// when the log cannot be read.
-pub fn session_texts(log: &Path) -> Option<Vec<String>> {
-    let mut out = vec![std::fs::read_to_string(log).ok()?];
-    if let Ok(rd) = std::fs::read_dir(log.with_extension("").join("subagents")) {
-        let mut files: Vec<PathBuf> = rd
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-            .collect();
-        files.sort();
-        out.extend(files.iter().filter_map(|f| std::fs::read_to_string(f).ok()));
-    }
-    Some(out)
 }
 
 /// The shape of a call, for grouping denials: [`command_shape`] for Bash, the file name of
@@ -311,61 +292,13 @@ pub fn call_shape(call: &crate::parser::ToolCall) -> String {
     t.rsplit('/').next().unwrap_or(t).chars().take(60).collect()
 }
 
-const SCRIPT_EXTS: [&str; 8] = [".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".pl", ".bash"];
 
 /// The shape of a shell command, never its arguments: the first script it runs (by file
 /// name) plus its subcommand when the next word is one (`local_routine.py add`), else the
 /// first command word (`grep`). `, variable set` is appended when a statement assigns a
 /// shell variable.
 pub fn command_shape(cmd: &str) -> String {
-    fn unquote(t: &str) -> String {
-        t.chars().filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '`')).collect()
-    }
-    fn is_assign(t: &str) -> bool {
-        let Some((name, _)) = t.split_once('=') else { return false };
-        name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    }
-    fn base(w: &str) -> String {
-        w.rsplit('/').next().unwrap_or(w).to_string()
-    }
-    let statements: Vec<Vec<String>> = cmd
-        .split(['\n', ';', '|', '&'])
-        .map(|seg| seg.split_whitespace().map(unquote).filter(|w| !w.is_empty()).collect::<Vec<_>>())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let assigns = statements.iter().any(|w| {
-        let first = if w[0] == "export" { w.get(1).map(String::as_str).unwrap_or("") } else { w[0].as_str() };
-        is_assign(first)
-    });
-    let script = statements.iter().find_map(|words| {
-        words.iter().enumerate().find_map(|(i, w)| {
-            let b = base(w);
-            if is_assign(w) || !SCRIPT_EXTS.iter().any(|e| b.ends_with(e)) {
-                return None;
-            }
-            let sub = words.get(i + 1).filter(|n| {
-                n.starts_with(|c: char| c.is_ascii_lowercase())
-                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            });
-            Some(match sub {
-                Some(s) => format!("{b} {s}"),
-                None => b,
-            })
-        })
-    });
-    let mut shape = script.unwrap_or_else(|| {
-        statements
-            .iter()
-            .flatten()
-            .find(|w| !is_assign(w) && w.as_str() != "export")
-            .map(|w| base(w))
-            .unwrap_or_default()
-    });
-    if assigns {
-        shape.push_str(", variable set");
-    }
-    shape
+    crate::command::Script::parse(cmd).shape()
 }
 
 /// Token usage of one run, by kind, summed over API calls (deduplicated by message id),
@@ -385,27 +318,20 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Weights relative to one uncached input token, in field order: input 1, cache read
-    /// (the default; [`cache_read_weight`] has the price by model), 5m cache write 1.25, 1h
-    /// cache write 2, output 5.
-    pub const WEIGHTS: [f64; 5] = [1.0, 0.1, 1.25, 2.0, 5.0];
-
     fn parts(&self) -> [u64; 5] {
         [self.input, self.cache_read, self.cache_write_5m, self.cache_write_1h, self.output]
     }
 
     /// Weighted tokens (input-token equivalents) for `model_id`: each kind times its
-    /// [`Usage::WEIGHTS`] entry, with the cache-read weight of the model from
-    /// [`cache_read_weight`], rounded. The one weighting every token number uses: per-run
-    /// lines, trigger reports, plan estimates, `--stats`.
+    /// [`PRICES`] weight at that model, rounded. The one weighting every token number uses:
+    /// per-run lines, trigger reports, plan estimates, `--stats`.
     pub fn weighted(&self, model_id: Option<&str>) -> u64 {
-        let mut w = Self::WEIGHTS;
-        w[1] = cache_read_weight(model_id).0;
+        let w = PRICES.weights(model_id);
         self.parts().iter().zip(w).map(|(n, w)| *n as f64 * w).sum::<f64>().round() as u64
     }
 
     /// Raw sum of every kind (the v1 `tokens` value).
-    pub fn raw(&self) -> u64 {
+    pub fn total(&self) -> u64 {
         self.parts().iter().sum()
     }
 
@@ -436,84 +362,78 @@ impl Usage {
         )
     }
 
-    /// Usage of session JSONL text: every `assistant` line's `message.usage`, once per
-    /// `message.id`. Cache writes are split by
-    /// `usage.cache_creation.ephemeral_{5m,1h}_input_tokens`; writes not covered by that
-    /// split count as 5m writes.
-    pub fn from_log(log: &str) -> Usage {
-        let mut out = Usage::default();
-        let mut seen = std::collections::HashSet::new();
-        for line in log.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-                continue;
-            }
-            let msg = &v["message"];
-            let Some(u) = msg.get("usage") else { continue };
-            if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
-                if !seen.insert(id.to_string()) {
-                    continue;
-                }
-            }
-            let n = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-            out.input += n(u, "input_tokens");
-            out.cache_read += n(u, "cache_read_input_tokens");
-            out.output += n(u, "output_tokens");
-            let write = n(u, "cache_creation_input_tokens");
-            let cc = &u["cache_creation"];
-            let (m5, h1) = (n(cc, "ephemeral_5m_input_tokens"), n(cc, "ephemeral_1h_input_tokens"));
-            out.cache_write_5m += m5 + write.saturating_sub(m5 + h1);
-            out.cache_write_1h += h1;
-        }
-        out
+    /// Usage of the main log of a decoded session (its subagent logs left out).
+    pub fn of_main_log(trace: &crate::trace::Trace) -> Usage {
+        let events = trace.events.iter().filter(|e| matches!(e, crate::trace::Event::Api(a) if a.file == 0)).cloned().collect();
+        crate::trace::Trace { events, ..Default::default() }.usage()
     }
 
     /// Usage of a session log plus its `<session>/subagents/*.jsonl`; `None` when the log
     /// cannot be read.
     pub fn from_session(log: &Path) -> Option<Usage> {
-        let mut out = Usage::from_log(&std::fs::read_to_string(log).ok()?);
-        let sub = log.with_extension("").join("subagents");
-        if let Ok(rd) = std::fs::read_dir(&sub) {
-            let mut files: Vec<PathBuf> = rd
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-                .collect();
-            files.sort();
-            for f in files {
-                if let Ok(t) = std::fs::read_to_string(&f) {
-                    out.add(&Usage::from_log(&t));
-                }
-            }
-        }
-        Some(out)
+        Some(crate::trace::read_claude(log, std::time::Duration::ZERO).ok()?.usage())
     }
 }
 
-/// Cache-read price relative to uncached input, by model id (matched by substring, first
-/// match wins). Anthropic pricing, checked 2026-12-01. Cache writes (1.25x 5m, 2x 1h) and
-/// output (5x) are the same for all of these. Haiku 5.5 is not listed: its cache-read price
-/// was not known, so it gets the default 0.1.
-pub const CACHE_READ_WEIGHTS: &[(&str, f64)] = &[
-    ("fable-5-1", 0.025),
-    ("fable-5-2", 0.025),
-    ("mythos-5-1", 0.025),
-    ("mythos-5-2", 0.025),
-    ("sonnet-5-5", 0.05),
-    ("opus-5-5", 0.05),
-    ("sonnet-5", 0.1),
-    ("opus-5", 0.1),
-    ("sonnet-4", 0.1),
-    ("opus-4", 0.1),
-    ("haiku-4-5", 0.1),
-];
+/// Token prices relative to one uncached input token. Only the cache-read price differs by
+/// model; [`PRICES`] is the one table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceTable {
+    /// Uncached input.
+    pub input: f64,
+    /// Cache write with the 5-minute TTL.
+    pub cache_write_5m: f64,
+    /// Cache write with the 1-hour TTL.
+    pub cache_write_1h: f64,
+    /// Output (thinking included).
+    pub output: f64,
+    /// Cache read for models not in `cache_read` (and an unknown model).
+    pub cache_read_default: f64,
+    /// Cache read by model id substring, first match wins.
+    pub cache_read: &'static [(&'static str, f64)],
+}
 
-/// The cache-read weight of `model_id` and whether it is listed in [`CACHE_READ_WEIGHTS`];
-/// unknown models (and `None`) get 0.1.
+/// Anthropic pricing, checked 2026-12-01. Cache writes (1.25x 5m, 2x 1h) and output (5x)
+/// are the same for every listed model. Haiku 5.5 is not listed: its cache-read price was
+/// not known, so it gets the default 0.1.
+pub const PRICES: PriceTable = PriceTable {
+    input: 1.0,
+    cache_write_5m: 1.25,
+    cache_write_1h: 2.0,
+    output: 5.0,
+    cache_read_default: 0.1,
+    cache_read: &[
+        ("fable-5-1", 0.025),
+        ("fable-5-2", 0.025),
+        ("mythos-5-1", 0.025),
+        ("mythos-5-2", 0.025),
+        ("sonnet-5-5", 0.05),
+        ("opus-5-5", 0.05),
+        ("sonnet-5", 0.1),
+        ("opus-5", 0.1),
+        ("sonnet-4", 0.1),
+        ("opus-4", 0.1),
+        ("haiku-4-5", 0.1),
+    ],
+};
+
+impl PriceTable {
+    /// The cache-read weight of `model_id` and whether the model is listed.
+    pub fn cache_read_weight(&self, model_id: Option<&str>) -> (f64, bool) {
+        model_id
+            .and_then(|m| self.cache_read.iter().find(|(p, _)| m.contains(p)))
+            .map_or((self.cache_read_default, false), |(_, w)| (*w, true))
+    }
+
+    /// Weights in [`Usage`] field order: input, cache read, 5m write, 1h write, output.
+    pub fn weights(&self, model_id: Option<&str>) -> [f64; 5] {
+        [self.input, self.cache_read_weight(model_id).0, self.cache_write_5m, self.cache_write_1h, self.output]
+    }
+}
+
+/// [`PriceTable::cache_read_weight`] of [`PRICES`]; unknown models (and `None`) get 0.1.
 pub fn cache_read_weight(model_id: Option<&str>) -> (f64, bool) {
-    model_id
-        .and_then(|m| CACHE_READ_WEIGHTS.iter().find(|(p, _)| m.contains(p)))
-        .map_or((Usage::WEIGHTS[1], false), |(_, w)| (*w, true))
+    PRICES.cache_read_weight(model_id)
 }
 
 /// The model a weighting was priced at: its id, `<id>, not in the price table` (priced at
@@ -529,13 +449,7 @@ pub fn price_label(model_id: Option<&str>) -> String {
 /// The model id of a session JSONL text: the first assistant `message.model` that is not a
 /// placeholder (`<synthetic>`).
 pub fn model_of_log(text: &str) -> Option<String> {
-    text.lines().filter(|l| l.contains("\"assistant\"")).find_map(|l| {
-        let v: serde_json::Value = serde_json::from_str(l).ok()?;
-        if v.get("type")?.as_str()? != "assistant" {
-            return None;
-        }
-        v.pointer("/message/model")?.as_str().filter(|m| !m.starts_with('<')).map(str::to_string)
-    })
+    crate::trace::decode_claude(text, Some(&[])).meta.model_id
 }
 
 /// `<root>/.aptitude/runs.jsonl`.
@@ -566,13 +480,28 @@ pub fn append(root: &Path, record: &RunRecord) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// All parseable records, oldest first. A missing ledger is an empty list.
+/// One ledger line as a [`RunRecord`], whichever version wrote it; `None` for a line that
+/// is not a record (readers skip it). The shapes:
+///
+/// - v1: no `usage`; the raw total is `tokens` ([`RunRecord::raw_tokens`] reads it).
+/// - v2: `usage` added; `tokens` still written.
+/// - v3: `input_hash`, `inputs`, `facts`; `tokens` no longer written; early v3 lines
+///   carry `truncated` (always false, never read), which is dropped.
+/// - every version: `steering_hash` (the version of v1/v2 lines, see
+///   [`RunRecord::version`]) and `source` as written, older commands' `check` and `prune`
+///   included (`run --without` shows it in its reuse line).
+pub fn migrate(mut line: serde_json::Value) -> Option<RunRecord> {
+    line.as_object_mut()?.remove("truncated");
+    serde_json::from_value(line).ok()
+}
+
+/// All parseable records ([`migrate`]), oldest first. A missing ledger is an empty list.
 pub fn read(root: &Path) -> Vec<RunRecord> {
     let Ok(text) = std::fs::read_to_string(path(root)) else {
         return Vec::new();
     };
     text.lines()
-        .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
+        .filter_map(|l| migrate(serde_json::from_str(l).ok()?))
         .collect()
 }
 
@@ -588,7 +517,7 @@ pub struct LedgerTarget {
 /// Whether the ledger is on for `root`: `ledger: false` in `.aptitude.yaml` turns it off. A
 /// config that fails to parse leaves it on (the run reports the config error elsewhere).
 pub fn enabled(root: &Path) -> bool {
-    crate::config::Config::discover(root).is_none_or(|(c, _)| c.ledger)
+    crate::config::Config::find(root).map_or(true, |c| c.ledger)
 }
 
 /// Append `record` unless the ledger is off; on failure return a warning instead of failing
@@ -827,17 +756,31 @@ mod tests {
     }
 
     #[test]
-    fn cache_read_weight_by_model() {
-        assert_eq!(cache_read_weight(Some("claude-sonnet-5-5")), (0.05, true));
-        assert_eq!(cache_read_weight(Some("claude-opus-5-5-20261101")), (0.05, true));
-        assert_eq!(cache_read_weight(Some("claude-fable-5-2")), (0.025, true));
-        assert_eq!(cache_read_weight(Some("claude-sonnet-5")), (0.1, true));
-        assert_eq!(cache_read_weight(Some("claude-haiku-4-5")), (0.1, true));
-        assert_eq!(cache_read_weight(Some("claude-haiku-5-5")), (0.1, false));
-        assert_eq!(cache_read_weight(None), (0.1, false));
-        let u = Usage { input: 100, cache_read: 10_000, output: 10, ..Default::default() };
-        assert_eq!(u.weighted(None), 100 + 1000 + 50);
-        assert_eq!(u.weighted(Some("claude-sonnet-5-5")), 100 + 500 + 50);
+    fn prices_by_model_family() {
+        let u = Usage { input: 100, cache_read: 10_000, cache_write_5m: 40, cache_write_1h: 10, output: 10 };
+        // input 100 + writes 50 + 20 + output 50 = 220, plus cache reads at the family's weight.
+        let at = |m: Option<&str>| u.weighted(m);
+        // Sonnet / Opus 5.5: 0.05.
+        for m in ["claude-sonnet-5-5", "claude-opus-5-5-20261101"] {
+            assert_eq!(cache_read_weight(Some(m)), (0.05, true), "{m}");
+            assert_eq!(at(Some(m)), 220 + 500, "{m}");
+        }
+        // Fable / Mythos 5.1 and 5.2: 0.025.
+        for m in ["claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2"] {
+            assert_eq!(cache_read_weight(Some(m)), (0.025, true), "{m}");
+            assert_eq!(at(Some(m)), 220 + 250, "{m}");
+        }
+        // Older listed models: 0.1.
+        for m in ["claude-sonnet-5", "claude-opus-5", "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"] {
+            assert_eq!(cache_read_weight(Some(m)), (0.1, true), "{m}");
+            assert_eq!(at(Some(m)), 220 + 1000, "{m}");
+        }
+        // Unknown models and Haiku 5.5 (price not known): the default 0.1, unlisted.
+        for m in [Some("claude-haiku-5-5"), Some("gpt-x"), None] {
+            assert_eq!(cache_read_weight(m), (0.1, false), "{m:?}");
+            assert_eq!(at(m), 220 + 1000, "{m:?}");
+        }
+        assert_eq!(PRICES.weights(None), [1.0, 0.1, 1.25, 2.0, 5.0]);
         assert_eq!(price_label(Some("claude-haiku-5-5")), "claude-haiku-5-5, not in the price table");
         assert_eq!(price_label(None), "unknown model");
     }
@@ -855,7 +798,7 @@ mod tests {
                 ("Read", serde_json::json!({"file_path": "/w/notes/a.md"}), "ok"),
             ],
         );
-        let f = RunFacts::from_session(&log).unwrap();
+        let f = RunFacts::of(&crate::trace::read_claude(&log, std::time::Duration::ZERO).unwrap()).unwrap();
         assert_eq!(f.calls, Calls { total: 3, denied: 1, errored: 1 });
         assert_eq!(f.api_calls, 3);
         assert_eq!(
@@ -867,27 +810,57 @@ mod tests {
             }]
         );
         assert_eq!((f.claude_version.as_deref(), f.model_id.as_deref()), (Some("2.1.334"), Some("claude-sonnet-5-5")));
-        assert!(RunFacts::from_session(&d.path().join("gone.jsonl")).is_none());
+    }
+
+    fn line(json: &str) -> Option<RunRecord> {
+        migrate(serde_json::from_str(json).unwrap())
     }
 
     #[test]
-    fn v2_lines_read_without_v3_fields_and_v3_round_trips() {
-        let line = r#"{"v":2,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"abcd1234","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}}"#;
-        let r: RunRecord = serde_json::from_str(line).unwrap();
-        assert_eq!((r.input_hash.as_deref(), r.facts.as_ref(), r.truncated), (None, None, false));
-        assert_eq!(r.version(), "abcd1234");
+    fn migrate_reads_v1_lines() {
+        let r = line(r#"{"v":1,"ts":1,"source":"check","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"x","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5}"#).unwrap();
+        assert_eq!((r.v, r.tokens, r.usage, r.raw_tokens()), (1, Some(5), None, Some(5)));
+        assert_eq!((r.source.as_str(), r.version()), ("check", "x"));
+        assert_eq!((r.input_hash.as_ref(), r.facts.as_ref()), (None, None));
+    }
+
+    #[test]
+    fn migrate_reads_v2_lines() {
+        let r = line(r#"{"v":2,"ts":1,"source":"prune","test_path":"t","test_name":"t","arm":{"kind":"variant","item_id":"i"},"steering_hash":"abcd1234","model":"sonnet","session_log":null,"passed":true,"assertions":[{"id":"a","passed":true}],"skill_invoked":null,"skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}}"#).unwrap();
+        assert_eq!((r.tokens, r.raw_tokens()), (Some(5), Some(5)));
+        assert_eq!(r.usage, Some(Usage { input: 1, ..Default::default() }));
+        assert_eq!((r.source.as_str(), r.version()), ("prune", "abcd1234"));
+        assert_eq!((r.input_hash.as_deref(), r.facts.as_ref()), (None, None));
+        assert_eq!(r.arm, Arm::Variant { item_id: "i".into() });
+    }
+
+    #[test]
+    fn migrate_reads_v3_lines_with_and_without_truncated() {
         let inputs = Inputs { prompt: "1".into(), fixture: "2".into(), context: "3".into(), settings: "4".into() };
-        let mut r3 = r.clone();
-        r3.v = VERSION;
-        r3.input_hash = Some(inputs.hash());
-        r3.inputs = Some(inputs.clone());
-        r3.facts = Some(RunFacts { api_calls: 2, ..Default::default() });
-        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r3).unwrap()).unwrap();
-        assert_eq!(back, r3);
-        assert_eq!(back.version(), inputs.hash());
+        let early = format!(
+            r#"{{"v":3,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{{"kind":"without_context"}},"steering_hash":"abcd1234","model":null,"session_log":null,"passed":false,"assertions":[],"skill_invoked":null,"skills_invoked":[],"usage":{{"input":2,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}},"input_hash":"{}","inputs":{},"facts":{{"calls":{{"total":1,"denied":0,"errored":0}},"api_calls":2,"denials":[]}},"truncated":false}}"#,
+            inputs.hash(),
+            serde_json::to_string(&inputs).unwrap()
+        );
+        let r = line(&early).unwrap();
+        assert_eq!((r.version(), r.inputs.as_ref()), (inputs.hash().as_str(), Some(&inputs)));
+        assert_eq!((r.tokens, r.raw_tokens()), (None, Some(2)));
+        assert_eq!(r.facts.as_ref().map(|f| f.api_calls), Some(2));
+        // What this build writes reads back the same, without `truncated` or `tokens`.
+        let written = serde_json::to_string(&r).unwrap();
+        assert!(!written.contains("truncated") && !written.contains("\"tokens\""), "{written}");
+        assert_eq!(line(&written).unwrap(), r);
         let other = Inputs { context: "9".into(), settings: "8".into(), ..inputs.clone() };
         assert_eq!(other.changed(&inputs), ["context", "settings"]);
         assert_ne!(other.hash(), inputs.hash());
+    }
+
+    #[test]
+    fn migrate_skips_lines_that_are_not_records() {
+        assert!(line("[1]").is_none());
+        assert!(line(r#"{"v":3}"#).is_none());
+        // A record without `steering_hash` was never written; it is not read either.
+        assert!(line(r#"{"v":1,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[]}"#).is_none());
     }
 
     #[test]
@@ -928,25 +901,11 @@ mod tests {
 
     fn rec(arm: Arm, passed: bool) -> RunRecord {
         RunRecord {
-            v: VERSION,
             ts: 1,
-            source: "run".into(),
-            test_path: "tests/x/t.aptitude.yaml".into(),
-            test_name: "t".into(),
-            arm,
-            steering_hash: "0000abcd".into(),
-            model: Some("sonnet".into()),
-            session_log: None,
             passed,
             assertions: vec![AssertionResult { id: "a".into(), passed }],
             skill_invoked: Some(passed),
-            skills_invoked: vec![],
-            tokens: Some(10),
-            usage: None,
-            input_hash: None,
-            inputs: None,
-            facts: None,
-            truncated: false,
+            ..RunRecord::new("run", "tests/x/t.aptitude.yaml".into(), "t".into(), arm, "0000abcd".into(), Some("sonnet".into()))
         }
     }
 
@@ -960,9 +919,9 @@ mod tests {
             r#"{"type":"user","message":{"usage":{"input_tokens":99}}}"#,
         ]
         .join("\n");
-        let u = Usage::from_log(&log);
+        let u = crate::trace::decode_claude(&log, Some(&[])).usage();
         assert_eq!(u, Usage { input: 12, cache_read: 20000, cache_write_5m: 400, cache_write_1h: 1000, output: 120 });
-        assert_eq!(u.raw(), 21532);
+        assert_eq!(u.total(), 21532);
         // 12 + 2000 + 500 + 2000 + 600
         assert_eq!(u.weighted(None), 5112);
         assert_eq!(
@@ -974,17 +933,6 @@ mod tests {
             u.describe(Some("claude-sonnet-5-5")),
             "4,112 weighted at claude-sonnet-5-5 (input 12, cache read 20,000 ×0.05, cache write 400 5m + 1,000 1h, output 120)"
         );
-    }
-
-    #[test]
-    fn v1_lines_read_without_usage() {
-        let line = r#"{"v":1,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"x","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5}"#;
-        let r: RunRecord = serde_json::from_str(line).unwrap();
-        assert_eq!((r.tokens, r.usage), (Some(5), None));
-        let mut r2 = r.clone();
-        r2.usage = Some(Usage { input: 1, ..Default::default() });
-        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r2).unwrap()).unwrap();
-        assert_eq!(back, r2);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::collect::{self, encode_dir, Sources};
 use super::measure::{self, bash_execs, disagreement, Context};
-use super::session::{parse_texts, Origin};
+use super::session::{Origin, Session};
 use crate::steering::{self, Load, SteeringConfig};
 
 fn line(v: serde_json::Value) -> String {
@@ -82,7 +82,7 @@ fn repo() -> tempfile::TempDir {
 
 #[test]
 fn parse_dedupes_and_splits_turns() {
-    let s = parse_texts(Path::new("s.jsonl"), Origin::User, &session_log("/w/p"), &[], 4.0);
+    let s = Session::from_trace(&crate::trace::decode_claude(&session_log("/w/p"), Some(&[])), Path::new("s.jsonl"), Origin::User, 4.0);
     assert_eq!(s.cwd.as_deref(), Some("/w/p"));
     assert_eq!(s.loads.len(), 3);
     assert_eq!(s.loads[0].tokens, 10);
@@ -123,7 +123,7 @@ fn static_view_without_sessions() {
     assert!(foo.measured.is_none());
     assert!(p.totals.from_listings > 0);
 
-    let text = super::render::text(&p);
+    let text = super::render::text(&p, None);
     assert!(text.contains(": static view"), "{text}");
     assert!(!text.contains("loaded in") && !text.contains("skill files"), "{text}");
     assert!(text.ends_with("from skill listings)\n"), "{text}");
@@ -184,7 +184,7 @@ fn measures_loads_skills_and_files() {
     assert!(get("skills/foo/SKILL.md").is_none(), "SKILL.md is never listed as not opened");
     assert!(files.files.iter().all(|r| !r.path.contains("__pycache__")));
 
-    let text = super::render::text(&p);
+    let text = super::render::text(&p, None);
     assert!(text.contains("not opened in any of 1 invocations: skills/foo/references/never.md"), "{text}");
     assert!(!text.contains("SKILL.md, ") && !text.contains(".pyc"), "{text}");
     assert!(text.contains("loaded in"), "{text}");
@@ -247,6 +247,10 @@ fn bash_exec_targets() {
     assert_eq!(bash_execs("uv run scripts/d.py"), ["scripts/d.py"]);
     assert!(bash_execs("git status; ls -la").is_empty());
     assert!(bash_execs("python3 $DIR/x.py").is_empty());
+    // A cd keeps to its subshell; quoted paths stay whole; substitutions run too.
+    assert_eq!(bash_execs("(cd sub && python3 a.py); python3 b.py"), ["sub/a.py", "b.py"]);
+    assert_eq!(bash_execs("node \"scripts/my x.js\" # scripts/c.sh"), ["scripts/my x.js"]);
+    assert_eq!(bash_execs("echo \"$(python3 c.py)\""), ["c.py"]);
 }
 
 #[test]
@@ -302,7 +306,7 @@ fn installed_attributes_symlinked_skills_and_keeps_no_text() {
     let files = &p.skill_files[0];
     assert_eq!(files.files.iter().find(|f| f.path == "skills/foo/references/a.md").unwrap().opened, 1);
     let json = serde_json::to_string(&p).unwrap();
-    let text = super::render::text(&p);
+    let text = super::render::text(&p, None);
     for out in [&json, &text] {
         assert!(!out.contains("secret") && !out.contains("other-proj"), "{out}");
     }
@@ -573,7 +577,7 @@ fn installed_attributes_plugin_cache_copies_by_history() {
     let p = profile_of(&root, &sessions, g);
     let files = p.skill_files.iter().find(|f| f.skill == "foo").unwrap();
     assert_eq!(files.files.iter().find(|f| f.path == "skills/foo/references/a.md").unwrap().opened, 1);
-    let text = super::render::text(&p);
+    let text = super::render::text(&p, None);
     assert!(text.contains(&format!("foo: 1 invocation via plugin cache (matches repo@{})", &first[..12])), "{text}");
     assert!(!text.contains("secret") && !text.contains("other-proj"), "{text}");
 }
@@ -623,7 +627,7 @@ fn findings_lead_the_report_sorted_and_capped() {
     for (n, (cmd, dec, outcome, text)) in calls.into_iter().enumerate() {
         lines.extend(decided(n as u32 + 1, cmd, dec.clone(), outcome, text));
     }
-    let s = parse_texts(Path::new("s.jsonl"), Origin::User, &lines.join("\n"), &[], 4.0);
+    let s = Session::from_trace(&crate::trace::decode_claude(&lines.join("\n"), Some(&[])), Path::new("s.jsonl"), Origin::User, 4.0);
     let sessions = vec![s];
 
     let model = steering::build(&root, &SteeringConfig::default()).unwrap();
@@ -647,7 +651,7 @@ fn findings_lead_the_report_sorted_and_capped() {
     assert!(f.costly_sections.iter().all(|s| s.path == "CLAUDE.md" && s.effect.is_none()));
     assert_eq!(f.unopened[0].path, "skills/foo/references/never.md");
 
-    let text = super::render::text_with(&p, Some(&f));
+    let text = super::render::text(&p, Some(&f));
     let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s:?} not in\n{text}"));
     assert!(at("findings (1 sessions: 1 yours, 0 runs)") < at("steering files ("), "findings lead");
     assert!(at("skills/foo/SKILL.md:14") < at("skills/foo/SKILL.md:10"));

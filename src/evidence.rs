@@ -7,7 +7,7 @@
 //!   in an error, even when every assertion passed.
 //! - `denials`: denied tool calls with the reason Claude Code gave; for a Bash call, the
 //!   line of an installed skill's docs (`SKILL.md`, `references/**/*.md`) that prescribed
-//!   it, by [`crate::steering::prescribe`] (the function `profile` attributes with, so the two
+//!   it, by [`crate::attribute`] (the function `profile` attributes with, so the two
 //!   never disagree): each simple command of a compound call on its own line, the first
 //!   primary; and the `needs-approval` lint finding that predicted the denial, only when the
 //!   call exhibits its construct (for a variable, where the docs set it).
@@ -28,11 +28,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::parser::{ToolCall, ToolOutcome};
-use crate::steering::prescribe::{self, Doc};
-pub(crate) use crate::steering::prescribe::{mentions, mentions_script};
+use crate::attribute::{Attributor, DocSpec, InContext, TextStore};
+pub(crate) use crate::attribute::command::{mentions, mentions_script};
+use crate::steering::SourceKind;
 use crate::steering::shell::{self, uses_shell_vars};
 #[cfg(test)]
-use crate::steering::prescribe::subcommand_after;
+use crate::attribute::command::subcommand_after;
 #[cfg(test)]
 use crate::steering::shell::wildcard;
 
@@ -257,7 +258,7 @@ pub struct Evidence {
     /// Of `unused_allow_rules`, the ones that matched only denied calls.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_rules_only_denied: Vec<String>,
-    /// Total tokens, deduplicated by message id (main session and subagents).
+    /// Raw tokens ([`crate::ledger::Usage::total`], main session and subagents).
     pub tokens: Option<u64>,
 }
 
@@ -266,8 +267,8 @@ pub struct Evidence {
 pub struct EvidenceInput<'a> {
     /// Parsed tool calls (canonical names, with outcomes).
     pub calls: &'a [ToolCall],
-    /// The session log (subagent logs are read from `<log stem>/subagents/`).
-    pub session_log: Option<&'a Path>,
+    /// The run's decoded session log (subagent logs included); `None` without one.
+    pub trace: Option<&'a crate::trace::Trace>,
     /// The workspace the agent ran in.
     pub workdir: Option<&'a Path>,
     pub skills: &'a [InstalledSkill],
@@ -275,68 +276,6 @@ pub struct EvidenceInput<'a> {
     pub allowed_tools: &'a [String],
 }
 
-/// What [`analyze`] needs from the raw session JSONL: tool_result text and denial codes
-/// by tool_use id, and the log text itself (for tokens).
-#[derive(Debug, Default)]
-struct LogFacts {
-    results: HashMap<String, (String, Option<String>)>,
-    tokens: Option<u64>,
-}
-
-fn read_log_facts(log: &Path) -> LogFacts {
-    let mut texts = Vec::new();
-    if let Ok(t) = std::fs::read_to_string(log) {
-        texts.push(t);
-    } else {
-        return LogFacts::default();
-    }
-    let sub = log.with_extension("").join("subagents");
-    if let Ok(rd) = std::fs::read_dir(&sub) {
-        let mut files: Vec<PathBuf> = rd
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-            .collect();
-        files.sort();
-        texts.extend(files.iter().filter_map(|f| std::fs::read_to_string(f).ok()));
-    }
-    let all = texts.join("\n");
-    LogFacts { results: tool_results(&all), tokens: Some(crate::trigger::session_tokens(&all)) }
-}
-
-/// `tool_use_id -> (result text, permissionDecision.reasonCode)` from session JSONL.
-fn tool_results(log: &str) -> HashMap<String, (String, Option<String>)> {
-    let mut out = HashMap::new();
-    for line in log.lines() {
-        if !line.contains("\"tool_result\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let code = v
-            .pointer("/permissionDecision/reasonCode")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else { continue };
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else { continue };
-            let text = match b.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(parts)) => parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
-            };
-            let code = crate::reasons::code(code.as_deref(), &text);
-            out.insert(id.to_string(), (text, code));
-        }
-    }
-    out
-}
 
 /// `a, b, c` or `a, b, c and 2 more`.
 fn list_some(items: &[String], n: usize) -> String {
@@ -356,30 +295,20 @@ fn target_of(call: &ToolCall) -> String {
     call.target().to_string()
 }
 
-/// One version of one skill doc, as [`prescribe`] reads it.
-struct DocEntry {
+/// Which skill a doc of the [`TextStore`] is, as run evidence names it.
+struct DocMeta {
     skill: String,
     /// The doc, relative to the skill directory.
     rel: String,
     /// The skill's directory name (to recognize a read of the doc by its path).
     dir: String,
-    /// Index of the working tree's version of this doc.
-    base: usize,
-    doc: Doc,
-    /// Its `needs-approval` constructs ([`shell::doc_asks`]).
-    asks: Vec<(usize, shell::Ask)>,
-    /// For a version the session saw that differs from the working tree's: per line
-    /// (0-based), the current line it is unchanged as ([`crate::profile::versions::line_map`]).
-    map: Option<Vec<Option<u32>>>,
 }
 
 /// The docs of the installed skills, and the versions of them the session saw.
 struct SkillDocs {
-    docs: Vec<DocEntry>,
-    /// Files of the skills, relative to their dirs (`scripts/x.py`, `references/a.md`).
-    scripts: Vec<String>,
-    /// Per skill dir name: its source dir (for git history).
-    sources: HashMap<String, PathBuf>,
+    attr: Attributor,
+    /// Per working-tree doc (store index): which skill file it is.
+    meta: Vec<DocMeta>,
     /// What the session log shows of the docs: by tool_use id, a Skill call's injected
     /// SKILL.md body (`(1, hash, text)`) or a Read's text (`(first line, hash, text)`).
     logged: HashMap<String, (u32, u64, String)>,
@@ -387,9 +316,9 @@ struct SkillDocs {
 
 impl SkillDocs {
     fn new(skills: &[InstalledSkill], session: Option<&crate::profile::session::Session>) -> SkillDocs {
-        let mut docs = Vec::new();
+        let mut store = TextStore::new();
+        let mut meta = Vec::new();
         let mut scripts: Vec<String> = Vec::new();
-        let mut sources = HashMap::new();
         for s in skills {
             for f in s.files() {
                 if f.contains('/') && !scripts.contains(&f) {
@@ -397,19 +326,17 @@ impl SkillDocs {
                 }
             }
             let dir = s.source.file_name().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-            sources.insert(dir.clone(), s.source.clone());
             for rel in s.docs() {
                 let Ok(text) = std::fs::read_to_string(s.source.join(&rel)) else { continue };
-                let base = docs.len();
-                docs.push(DocEntry {
-                    skill: s.name.clone(),
-                    rel,
-                    dir: dir.clone(),
-                    base,
-                    doc: Doc::markdown(&text),
-                    asks: shell::doc_asks(&text),
-                    map: None,
-                });
+                let spec = DocSpec {
+                    key: format!("{dir}/{rel}"),
+                    kind: if rel == "SKILL.md" { SourceKind::Skill } else { SourceKind::SkillFile },
+                    tokens: 0,
+                    skill_dir: Some(s.source.clone()),
+                    git: (s.source.clone(), format!("./{rel}")),
+                };
+                store.add(spec, &text, Default::default());
+                meta.push(DocMeta { skill: s.name.clone(), rel, dir: dir.clone() });
             }
         }
         scripts.sort();
@@ -426,63 +353,31 @@ impl SkillDocs {
                 }
             }
         }
-        SkillDocs { docs, scripts, sources, logged }
+        SkillDocs { attr: Attributor::with_scripts(store, scripts), meta, logged }
     }
 
-    /// The version of doc `base` that `text` (from line `start`) is: the working tree's when
-    /// it agrees with it there, else a new version mapped onto it through a line diff. A
-    /// SKILL.md body is numbered as a file ([`crate::profile::versions::skill_version`]).
-    fn version(&mut self, base: usize, start: u32, hash: u64, text: &str, body: bool) -> usize {
-        use crate::profile::session::{skill_body, text_hash};
-        let cur = &self.docs[base].doc.lines;
-        let (text, start) = if body {
-            let current = cur.join("\n");
-            if text_hash(skill_body(&current)) == hash {
-                return base;
-            }
-            let src = self.sources.get(&self.docs[base].dir).cloned().unwrap_or_default();
-            let mut history = crate::profile::versions::History::new(&src);
-            crate::profile::versions::skill_version(&mut history, "./SKILL.md", hash, text, &current)
-        } else {
-            let off = start.max(1) as usize - 1;
-            if text.lines().enumerate().all(|(k, l)| cur.get(off + k).is_some_and(|c| c.trim_end() == l.trim_end())) {
-                return base;
-            }
-            (text.to_string(), start.max(1))
-        };
-        let full = format!("{}{text}", "\n".repeat(start as usize - 1));
-        let old: Vec<&str> = text.lines().collect();
-        let cur: Vec<&str> = cur.iter().map(String::as_str).collect();
-        let mut map = vec![None; start as usize - 1];
-        map.extend(crate::profile::versions::line_map(&old, &cur));
-        let b = &self.docs[base];
-        let entry = DocEntry {
-            skill: b.skill.clone(),
-            rel: b.rel.clone(),
-            dir: b.dir.clone(),
-            base,
-            doc: Doc::markdown(&full),
-            asks: shell::doc_asks(&full),
-            map: Some(map),
-        };
-        self.docs.push(entry);
-        self.docs.len() - 1
+    fn meta(&self, d: usize) -> &DocMeta {
+        &self.meta[self.attr.store.docs[d].base]
     }
 
     /// The docs `call` (one that ran) brings into context, as `profile` has it: a skill's
     /// `SKILL.md` at its invocation, a doc at a read of it (Read, or a Bash read); each in
-    /// the version the session log shows, when it shows one.
-    fn activate(&mut self, active: &mut Vec<usize>, call: &ToolCall) {
+    /// the version the session log shows, when it shows one (a SKILL.md body numbered as a
+    /// file, [`crate::attribute::versions::skill_version`]).
+    fn activate(&mut self, cx: &mut InContext, call: &ToolCall) {
         let logged = call.id.as_ref().and_then(|id| self.logged.get(id)).cloned();
         let mut bases: Vec<usize> = Vec::new();
         let mut body = false;
         if call.name == "Skill" {
             if let Some(name) = str_param(call, "skill") {
                 let name = name.trim_start_matches('/');
-                bases = (0..self.docs.len())
+                bases = self
+                    .attr
+                    .store
+                    .bases()
                     .filter(|&i| {
-                        let d = &self.docs[i];
-                        d.base == i && d.rel == "SKILL.md" && crate::trigger::skill_matches(name, &d.skill)
+                        let m = &self.meta[i];
+                        m.rel == "SKILL.md" && crate::trigger::skill_matches(name, &m.skill)
                     })
                     .collect();
                 body = true;
@@ -494,9 +389,10 @@ impl SkillDocs {
                 _ => Vec::new(),
             };
             for p in paths {
-                for (i, d) in self.docs.iter().enumerate() {
-                    let tail = format!("{}/{}", d.dir, d.rel);
-                    if d.base == i && (p == tail || p.ends_with(&format!("/{tail}"))) {
+                for i in self.attr.store.bases() {
+                    let m = &self.meta[i];
+                    let tail = format!("{}/{}", m.dir, m.rel);
+                    if p == tail || p.ends_with(&format!("/{tail}")) {
                         bases.push(i);
                     }
                 }
@@ -504,79 +400,60 @@ impl SkillDocs {
         }
         for base in bases {
             let v = match &logged {
-                Some((start, hash, text)) if logs_text(call) => self.version(base, *start, *hash, text, body),
+                Some((_, hash, text)) if logs_text(call) && body => {
+                    self.attr.store.logged(base, *hash, &HashMap::from([(*hash, text.clone())]))
+                }
+                Some((start, _, text)) if logs_text(call) => self.attr.store.read_version(base, None, *start, text),
                 _ => base,
             };
-            active.retain(|&a| self.docs[a].base != base);
-            active.push(v);
-        }
-    }
-
-    /// Line `l` of doc `d` in the working tree: `Some(current line)`, None when changed or
-    /// removed since.
-    fn current(&self, d: usize, l: u32) -> Option<u32> {
-        match &self.docs[d].map {
-            None => Some(l),
-            Some(m) => m.get(l as usize - 1).copied().flatten(),
+            cx.enter(&self.attr.store, base, v);
         }
     }
 
     /// Line `l` of doc `d` as named from a note on skill `skill`: `SKILL.md:77`,
     /// `other:SKILL.md:12`, `SKILL.md old line 53, removed since`.
     fn name(&self, d: usize, l: u32, skill: &str) -> String {
-        let e = &self.docs[d];
-        let f = if e.skill == skill { e.rel.clone() } else { format!("{}:{}", e.skill, e.rel) };
-        match self.current(d, l) {
+        let m = self.meta(d);
+        let f = if m.skill == skill { m.rel.clone() } else { format!("{}:{}", m.skill, m.rel) };
+        match self.attr.store.current(d, l) {
             Some(c) => format!("{f}:{c}"),
             None => format!("{f} old line {l}, removed since"),
         }
     }
 
     /// The prescribing line of denied Bash command `cmd` (`reason`: the denial text and
-    /// code) among the `active` docs, per [`prescribe::prescribe`]; None when no part lands
-    /// on a line.
+    /// code) among the `active` docs, per [`Attributor::bash`]; None when no part lands on a
+    /// line.
     fn prescribed(&self, active: &[usize], cmd: &str, reason: &str) -> (Option<Prescribed>, Vec<String>) {
-        let views: Vec<prescribe::DocRef> = active.iter().map(|&i| self.docs[i].doc.view()).collect();
-        let p = prescribe::prescribe(&views, cmd, &self.scripts);
-        let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
+        let p = self.attr.bash(active, cmd);
+        let lines = p.lines();
         let Some(&(d0, l0)) = lines.first() else {
-            let tied: Vec<(usize, u32)> = p.tied_lines().into_iter().map(|(d, l)| (active[d], l)).collect();
+            let tied = p.tied_lines();
             // One skill: bare file names; several: every name carries its skill.
             let skill = match tied.first() {
-                Some(&(d0, _)) if tied.iter().all(|&(d, _)| self.docs[d].skill == self.docs[d0].skill) => self.docs[d0].skill.clone(),
+                Some(&(d0, _)) if tied.iter().all(|&(d, _)| self.meta(d).skill == self.meta(d0).skill) => {
+                    self.meta(d0).skill.clone()
+                }
                 _ => String::new(),
             };
             return (None, tied.into_iter().map(|(d, l)| self.name(d, l, &skill)).collect());
         };
-        let e0 = &self.docs[d0];
-        let also = lines[1..].iter().map(|&(d, l)| self.name(d, l, &e0.skill)).collect();
-        let others = p.primary_others().into_iter().map(|(d, l)| self.name(active[d], l, &e0.skill)).collect();
+        let skill = self.meta(d0).skill.clone();
+        let also = lines[1..].iter().map(|&(d, l)| self.name(d, l, &skill)).collect();
+        let others = p.primary_others().into_iter().map(|(d, l)| self.name(d, l, &skill)).collect();
         // The lint finding that predicted it: only for a construct the call exhibits.
-        let ex = prescribe::exhibited(cmd, reason);
-        let mut needs_approval = None;
-        let mut needs_approval_at = None;
-        if !ex.is_empty() {
-            let mut seen: Vec<usize> = Vec::new();
-            for &(d, _) in &lines {
-                if seen.contains(&d) {
-                    continue;
-                }
-                seen.push(d);
-                let ls: Vec<u32> = lines.iter().filter(|x| x.0 == d).map(|x| x.1).collect();
-                if let Some((at, ask)) = prescribe::predicted_ask(&ex, &self.docs[d].asks, &ls) {
-                    needs_approval = Some(ask.kind.code().to_string());
-                    if (d, *at as u32) != (d0, l0) {
-                        needs_approval_at = Some(self.name(d, *at as u32, &e0.skill));
-                    }
-                    break;
-                }
+        let (needs_approval, needs_approval_at) = match self.attr.predicted(cmd, reason, &lines) {
+            Some(((d, at), ask)) => {
+                let at = ((d, at) != (d0, l0)).then(|| self.name(d, at, &skill));
+                (Some(ask.kind.code().to_string()), at)
             }
-        }
-        let text = e0.doc.lines[l0 as usize - 1].trim().to_string();
-        let current = self.current(d0, l0);
+            None => (None, None),
+        };
+        let text = self.attr.store.docs[d0].idx.lines[l0 as usize - 1].trim().to_string();
+        let current = self.attr.store.current(d0, l0);
         let prescribed = Some(Prescribed {
-            skill: e0.skill.clone(),
-            file: e0.rel.clone(),
+            skill: skill.clone(),
+            file: self.meta(d0).rel.clone(),
             line: current.unwrap_or(l0) as usize,
             removed: current.is_none(),
             same_shape: uses_shell_vars(&text) == uses_shell_vars(cmd),
@@ -611,7 +488,7 @@ fn scripts_in(cmd: &str, skills: &[(&InstalledSkill, Vec<String>)]) -> Vec<(Stri
 }
 
 fn home_dir() -> Option<String> {
-    dirs::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string())
+    std::env::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string())
 }
 
 /// `path` with the home directory written as `~`.
@@ -665,19 +542,22 @@ fn outside(path: &str, forms: &[String], workdir: &Path) -> Option<String> {
 
 /// Compute the evidence of one run.
 pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
-    let facts = input.session_log.map(read_log_facts).unwrap_or_default();
+    let trace = input.trace;
     let home = home_dir();
     let skill_scripts: Vec<(&InstalledSkill, Vec<String>)> = input.skills.iter().map(|s| (s, s.scripts())).collect();
-    let session = match (input.session_log, input.skills.is_empty()) {
-        (Some(log), false) => crate::profile::session::parse_file(log, crate::profile::session::Origin::Run, 4.0).ok(),
+    let session = match (trace, input.skills.is_empty()) {
+        (Some(t), false) => {
+            let path = t.meta.path.clone().unwrap_or_default();
+            Some(crate::profile::session::Session::from_trace(t, &path, crate::profile::session::Origin::Run, 4.0))
+        }
         _ => None,
     };
     let mut docs = SkillDocs::new(input.skills, session.as_ref());
-    let mut active: Vec<usize> = Vec::new();
+    let mut cx = InContext::default();
 
     let mut ev = Evidence {
         skills_installed: input.skills.iter().map(|s| s.name.clone()).collect(),
-        tokens: facts.tokens,
+        tokens: trace.map(|t| t.usage().total()),
         ..Default::default()
     };
     for call in input.calls {
@@ -709,16 +589,16 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                 let (reason, reason_code) = call
                     .id
                     .as_ref()
-                    .and_then(|id| facts.results.get(id))
-                    .cloned()
+                    .and_then(|id| trace?.outcome(id))
+                    .map(|o| (o.text.clone(), o.reason_code.clone()))
                     .unwrap_or_default();
                 let target = target_of(call);
                 let (prescribed, tied) = cmd
-                    .map(|cmd| docs.prescribed(&active, cmd, &format!("{reason}\n{}", reason_code.as_deref().unwrap_or(""))))
+                    .map(|cmd| docs.prescribed(&cx.active, cmd, &format!("{reason}\n{}", reason_code.as_deref().unwrap_or(""))))
                     .unwrap_or_default();
                 ev.denials.push(Denial { tool: call.name.clone(), target, reason, reason_code, prescribed, tied });
             }
-            _ => docs.activate(&mut active, call),
+            _ => docs.activate(&mut cx, call),
         }
         if let (Some(w), false) = (input.workdir, call.is_denied()) {
             for p in read_paths(call, home.as_deref()) {
@@ -757,15 +637,6 @@ fn short(s: &str, n: usize) -> String {
 }
 
 impl Evidence {
-    /// True when there is nothing to report.
-    pub fn is_quiet(&self) -> bool {
-        !self.skill_not_invoked
-            && self.script_errors.is_empty()
-            && self.denials.is_empty()
-            && self.outside_reads.is_empty()
-            && self.unused_allow_rules.is_empty()
-    }
-
     /// One line per fact, for text output. `passed` is the run's result.
     pub fn notes(&self, passed: bool) -> Vec<String> {
         let mut out = Vec::new();
@@ -840,14 +711,6 @@ impl Evidence {
         }
         out
     }
-}
-
-/// Unix seconds now.
-pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// `path` relative to `root` when inside it.
@@ -929,9 +792,10 @@ mod tests {
             call("Bash", json!({"command": "python3 scripts/plan.pyc"}), Some(ToolOutcome::Error), "t3"),
         ];
         let skills = [s];
+        let trace = crate::trace::read_claude(&log, std::time::Duration::ZERO).unwrap();
         let ev = analyze(EvidenceInput {
             calls: &calls,
-            session_log: Some(&log),
+            trace: Some(&trace),
             workdir: Some(&ws),
             skills: &skills,
             allowed_tools: &[],

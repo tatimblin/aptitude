@@ -14,8 +14,8 @@ pub mod report;
 pub mod run;
 pub mod skills;
 
-pub use detect::{analyze, session_tokens, skill_matches, RunEvidence, BUILTIN_SKILLS};
-pub use prompts::{load_file, load_prompts, parse_prompts, PromptsLocation, TriggerPrompts};
+pub use detect::{skill_matches, RunEvidence, BUILTIN_SKILLS};
+pub use prompts::{load_file, parse_prompts, PromptsLocation, TriggerPrompts};
 pub use report::{render_text, PromptKind, PromptReport, Rate, SkillReport, Thresholds, TriggerReport};
 pub use run::{execute, TriggerPlan, TriggerRunOptions};
 pub use skills::{find_skills, load_skill, TriggerSkill};

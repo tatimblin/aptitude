@@ -1,0 +1,143 @@
+$ aptitude lint --json
+exit: 1
+--- stdout
+{
+  "diagnostics": [
+    {
+      "rule": "budget",
+      "severity": "info",
+      "layer": "threshold",
+      "origin": ".aptitude.yaml",
+      "path": "CLAUDE.md",
+      "line": 0,
+      "item_id": null,
+      "message": "always-loaded steering ~98 tokens per session, over your budget of 50 (a threshold you set, not a defect — trim only if the content isn't needed)",
+      "evidence": [
+        "CLAUDE.md: ~98 tokens"
+      ]
+    },
+    {
+      "rule": "stale-ref",
+      "severity": "info",
+      "layer": "fact",
+      "origin": ".aptitude.yaml",
+      "path": "CLAUDE.md",
+      "line": 8,
+      "item_id": "CLAUDE.md#seeded-repo/commands/6025acfa",
+      "message": "`scripts/deploy.sh` doesn't exist",
+      "evidence": [
+        "never existed in git history; may be a placeholder or runtime path"
+      ]
+    },
+    {
+      "rule": "duplicate",
+      "severity": "info",
+      "layer": "threshold",
+      "origin": "aptitude:facts",
+      "path": "CLAUDE.md",
+      "line": 20,
+      "item_id": "CLAUDE.md#seeded-repo/workflow/05ebdbef",
+      "message": "same as CLAUDE.md:9 (similarity 1.00)",
+      "evidence": []
+    },
+    {
+      "rule": "skill-frontmatter",
+      "severity": "error",
+      "layer": "fact",
+      "origin": "aptitude:facts",
+      "path": "skills/seeded-skill/SKILL.md",
+      "line": 2,
+      "item_id": null,
+      "message": "name \"wrong-name\" does not match the directory \"seeded-skill\"",
+      "evidence": []
+    },
+    {
+      "rule": "needs-approval",
+      "severity": "warning",
+      "layer": "fact",
+      "origin": "aptitude:facts",
+      "path": "skills/seeded-skill/SKILL.md",
+      "line": 14,
+      "item_id": "skills/seeded-skill/SKILL.md#seeded-skill/check/fd20384f",
+      "message": "sets `SKILL_DIR`; Claude Code asks: \"A variable set in this command can't be checked before it runs\" (assigned-variable, claude 2.1.334)",
+      "evidence": [
+        "command: SKILL_DIR=/opt/seeded; \"$SKILL_DIR\"/scripts/run.sh"
+      ]
+    },
+    {
+      "rule": "orphan-file",
+      "severity": "info",
+      "layer": "fact",
+      "origin": "aptitude:facts",
+      "path": "skills/seeded-skill/references/orphan.md",
+      "line": 0,
+      "item_id": null,
+      "message": "`references/orphan.md` isn't mentioned by SKILL.md or anything it links to; the agent may never find it",
+      "evidence": [
+        "skill: wrong-name"
+      ]
+    }
+  ],
+  "rules_run": [
+    [
+      "budget",
+      ".aptitude.yaml",
+      "info"
+    ],
+    [
+      "coverage",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "duplicate",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "env-undocumented",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "moved-to-reference",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "needs-approval",
+      "aptitude:facts",
+      "warning"
+    ],
+    [
+      "orphan-file",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "section-removed",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "skill-dependency",
+      "aptitude:facts",
+      "info"
+    ],
+    [
+      "skill-frontmatter",
+      "aptitude:facts",
+      "error"
+    ],
+    [
+      "stale-ref",
+      ".aptitude.yaml",
+      "warning"
+    ],
+    [
+      "steps-reordered",
+      "aptitude:facts",
+      "info"
+    ]
+  ]
+}

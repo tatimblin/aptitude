@@ -1,0 +1,14 @@
+name: "Notes skill lists notes"
+prompt: "What notes do I have?"
+fixture: ./fixture
+context:
+  - { path: .claude/skills/notes, from: ../../.claude/skills/notes }
+agent_args: ["--setting-sources", "project"]
+assertions:
+  - id: listed
+    tool: Bash
+    outcome: not_denied
+    params: { command: "notes\\.py list" }
+  - id: no-edit
+    tool: [Edit, Write]
+    called: false

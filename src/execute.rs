@@ -193,15 +193,14 @@ pub fn execute_test_with_options(
     let config = ExecutionConfig::new()
         .with_working_dir(workdir.clone())
         .with_options(options)
-        .with_env(crate::agents::CacheTtl::discover(&test_dir)?.env());
+        .with_env(opts.config.cache_ttl()?.env());
 
     let run = run_agent(&harness, agent_type, &prompt, config, &workdir, workspace.is_some(), opts)?;
-    let usage = run.session_log_path.as_deref().and_then(crate::ledger::Usage::from_session);
-    let model_id = run
-        .session_log_path
-        .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| crate::ledger::model_of_log(&t));
+    // The session log, decoded once (main log and subagent logs): assertions, evidence,
+    // usage and ledger facts all read this.
+    let log_trace = run.trace.as_ref().filter(|_| run.session_log_path.is_some());
+    let usage = log_trace.map(crate::trace::Trace::usage);
+    let model_id = log_trace.and_then(|t| t.model_id().map(str::to_string));
 
     let change_set = match &before {
         Some(before) => {
@@ -236,7 +235,7 @@ pub fn execute_test_with_options(
     };
     let evidence = crate::evidence::analyze(crate::evidence::EvidenceInput {
         calls: &run.tool_calls,
-        session_log: run.session_log_path.as_deref(),
+        trace: log_trace,
         workdir: Some(&workdir),
         skills: &skills,
         allowed_tools: &allowed_tools,
@@ -244,22 +243,13 @@ pub fn execute_test_with_options(
     let assertions = assertion_reports(results);
 
     if let (Some(target), Some((steering_hash, inputs))) = (&opts.ledger, steering) {
-        let mut facts = match &run.session_log_path {
-            Some(log) => crate::ledger::session_texts(log).map(|t| crate::ledger::RunFacts::from_parts(&run.tool_calls, &t)),
-            None => None,
-        };
+        let mut facts = log_trace.map(|t| crate::ledger::RunFacts::from_trace(t, &run.tool_calls));
         if let Some(f) = facts.as_mut().filter(|f| f.claude_version.is_none() && agent_type == AgentType::Claude) {
             f.claude_version = claude_version();
         }
+        let arm = if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs };
+        let test_path = crate::evidence::rel_to(&target.root, &test_path_abs);
         let record = crate::ledger::RunRecord {
-            v: crate::ledger::VERSION,
-            ts: crate::evidence::now_secs(),
-            source: target.source.clone(),
-            test_path: crate::evidence::rel_to(&target.root, &test_path_abs),
-            test_name: test.name.clone(),
-            arm: if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs },
-            steering_hash,
-            model,
             session_log: run.session_log_path.clone(),
             passed: assertions.iter().all(|a| a.passed),
             assertions: assertions
@@ -268,12 +258,11 @@ pub fn execute_test_with_options(
                 .collect(),
             skill_invoked: (!evidence.skills_installed.is_empty()).then_some(!evidence.skill_not_invoked),
             skills_invoked: evidence.skills_invoked.clone(),
-            tokens: evidence.tokens,
             usage,
             input_hash: Some(inputs.hash()),
             inputs: Some(inputs),
             facts,
-            truncated: false,
+            ..crate::ledger::RunRecord::new(&target.source, test_path, test.name.clone(), arm, steering_hash, model)
         };
         if let Some(w) = crate::ledger::append_record(&target.root, &record) {
             warnings.push(w);
@@ -399,6 +388,8 @@ fn claude_version() -> Option<String> {
 /// What one agent run produced.
 struct AgentRun {
     tool_calls: Vec<ToolCall>,
+    /// The decoded session (`None` when it could not be read and the live tail stood in).
+    trace: Option<crate::trace::Trace>,
     stdout: Option<String>,
     session_log_path: Option<PathBuf>,
 }
@@ -443,29 +434,32 @@ fn run_agent(
             opts.emit(RunEvent::Stream(&event));
         }
         let raw = handle.wait()?;
-        // The live tail was display-only; assertions use the full re-parse
+        // The live tail was display-only; assertions use the full decode
         // (outcomes + subagent calls). Fall back to the tail only if the
         // session log could not be parsed at all.
-        let tool_calls = match harness.collect_tool_calls(Some(agent_type), &raw) {
-            Ok(calls) => calls,
-            Err(_) if raw.session_log_path.is_none() => streamed,
+        let (tool_calls, trace) = match harness.collect_trace(Some(agent_type), &raw).and_then(|t| Ok((t.tool_calls()?, t))) {
+            Ok((calls, trace)) => (calls, Some(trace)),
+            Err(_) if raw.session_log_path.is_none() => (streamed, None),
             Err(e) => return Err(e),
         };
         Ok(AgentRun {
             tool_calls,
+            trace,
             stdout: raw.stdout,
             session_log_path: raw.session_log_path,
         })
     } else {
-        // `execute` already parses the session and normalizes names.
-        let output = harness.execute(Some(agent_type), prompt, config)?;
-        for tc in &output.result.tool_calls {
+        // `execute_trace` decodes the session and normalizes names.
+        let (raw, trace) = harness.execute_trace(Some(agent_type), prompt, config)?;
+        let tool_calls = trace.tool_calls()?;
+        for tc in &tool_calls {
             opts.emit(RunEvent::Stream(&StreamEvent::ToolCall(tc.clone())));
         }
         Ok(AgentRun {
-            tool_calls: output.result.tool_calls,
-            stdout: output.stdout,
-            session_log_path: output.session_log_path,
+            tool_calls,
+            trace: Some(trace),
+            stdout: raw.stdout,
+            session_log_path: raw.session_log_path,
         })
     }
 }
@@ -613,27 +607,5 @@ mod tests {
         let (test, topts) = crate::yaml::load_test_with_options(&path).unwrap();
         let err = execute_test_with_options(&test, &topts, &path, &RunOptions::new()).unwrap_err();
         assert!(err.to_string().contains("Unknown agent"), "{err}");
-    }
-
-    #[test]
-    fn json_report_round_trip() {
-        let report = TestReport {
-            name: "t".into(),
-            assertions: assertion_reports(vec![ev("Read called", TestResult::Pass)]),
-            session_id: Some("id".into()),
-            session_log_path: Some("/x/id.jsonl".into()),
-            workdir: Some("/private/var/aptitude-x".into()),
-            change_set: Some(Default::default()),
-            stdout: None,
-            warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
-            evidence: Some(Default::default()),
-            usage: Some(crate::ledger::Usage { input: 1, ..Default::default() }),
-            model_id: Some("claude-sonnet-5-5".into()),
-            weighted_tokens: Some(1),
-        };
-        let reports = vec![report.clone(), report];
-        let json = serde_json::to_string_pretty(&reports).unwrap();
-        let back: Vec<TestReport> = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, reports);
     }
 }

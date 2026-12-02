@@ -1,0 +1,21 @@
+$ aptitude lint --help
+exit: 0
+--- stdout
+Is my steering broken? Lint steering files (static, no agent runs)
+
+Usage: aptitude lint [OPTIONS] [PATHS]...
+
+Arguments:
+  [PATHS]...  Steering files or directories to lint (default: the whole repo)
+
+Options:
+      --json                         Print the result as JSON
+      --max-warnings <MAX_WARNINGS>  Exit non-zero when there are more than this many warnings
+      --rule <RULE>                  Only run these rules (repeatable)
+      --hook                         Hook mode: read a PostToolUse hook JSON payload on stdin and lint the written file
+      --base <REF>                   Compare with the steering at this commit: enables the diff rules (section-removed, moved-to-reference, steps-reordered). The base is extracted to a temp directory; the working tree is not touched
+      --all                          With --base: show every finding, not only the ones the base commit does not have
+      --install-hook                 Add a Claude Code PostToolUse hook that runs `aptitude lint --hook` on steering writes, to the project's .claude/settings.json (or the user's with --user)
+      --uninstall-hook               Remove the hook added by --install-hook (from the user's settings with --user)
+      --user                         With --install-hook / --uninstall-hook: use ~/.claude/settings.json
+  -h, --help                         Print help

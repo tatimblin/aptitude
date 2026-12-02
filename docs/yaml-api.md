@@ -741,7 +741,7 @@ log is gone keeps its stored results, and is reused only while the test file is 
 the plan says how many: "5 reusable (re-evaluated on logs, 2 stored (logs gone))".
 
 Weighted tokens are input-token equivalents for the run's model: input 1, cache write 1.25
-(5m) / 2 (1h), output 5, and cache reads at the model's price (`CACHE_READ_WEIGHTS` in
+(5m) / 2 (1h), output 5, and cache reads at the model's price (`PRICES` in
 `src/ledger.rs`, Anthropic pricing checked 2026-12-01: Sonnet / Opus 5.5 0.05, Fable /
 Mythos 5.1–5.2 0.025, older models 0.1; an unknown model id, Haiku 5.5 included, 0.1). The
 model is the session log's `message.model`. Every token number uses this one weighting: the

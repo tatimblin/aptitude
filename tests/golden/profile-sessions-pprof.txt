@@ -1,0 +1,623 @@
+$ aptitude profile <TMP>/project --sessions <TMP>/sessions/*.jsonl --projects-dir <TMP>/projects --pprof <TMP>/user.pb.gz
+exit: 0
+--- stdout
+profile of <TMP>/project: 2 sessions (2 yours, 0 aptitude runs)
+Measured columns are counts from session logs.
+Tokens are estimates (chars / steering.chars_per_token).
+
+findings (2 sessions: 2 yours, 0 runs)
+  failed calls by steering line (4 failed calls in all; each on one line, a compound command on its first part's):
+    .claude/skills/notes/SKILL.md:13  1 denied in 1/2 sessions (variable set at :12 (lint: needs-approval))  `SKILL_DIR=.claude/skills/notes; python3 "$SKILL_DIR"/script…`
+        [A variable set in this command can't be checked before it runs]
+    CLAUDE.md:5                       1 errored in 1/2 sessions                                              `make check`
+        [make: *** [check] Error 1]
+    + 2 calls traced to no line (no match, or a tie)
+  permission prompts you answered, by steering line (2 approved in all):
+    .claude/skills/notes/SKILL.md:13  1 prompt (approved once) in 1/2 sessions             `python3 .claude/skills/notes/scripts/notes.py add --title S…`
+    .claude/skills/notes/SKILL.md:26  1 prompt (approved for the session) in 1/2 sessions  `python3 .claude/skills/notes/scripts/notes.py search --tag …`
+  costliest always-loaded sections (weighted tokens):
+    CLAUDE.md ## Layout        152  (effect: untested → aptitude run --without CLAUDE.md:9)
+    CLAUDE.md ## Releases       72  (effect: untested → aptitude run --without CLAUDE.md:14)
+    CLAUDE.md ## Build          46  (effect: untested → aptitude run --without CLAUDE.md:5)
+    CLAUDE.md # Notes project   16  (effect: untested)
+
+steering files (2)
+  path                   kind       load     tokens  loaded in  at startup  loads  note
+  CLAUDE.md              claude_md  always       70          2           2      2
+  .claude/settings.json  settings   unknown       0
+
+skills (1)
+  skill  listing  body  md files (tokens)  other files  listed  invoked  calls  first  injected  +transitive  then invoked
+  notes       16   137             1 (70)            1       2        1      1    1/1       184            -
+  + 2 other skills listed (not in the repo), never invoked
+
+skill files (opened in the turn after an invocation: Read, Grep, Bash reads, Bash exec)
+  notes (1 invocations)
+    file                                       opened  first  via
+    .claude/skills/notes/references/format.md     1/1      1  Grep (1), Read (1)
+    .claude/skills/notes/scripts/notes.py         1/1      0  Bash-exec (3)
+
+always loaded: 86 tokens (70 from always-loaded files, 16 from skill listings)
+
+--- stderr
+wrote <TMP>/user.pb.gz; from the repo root:
+  go tool pprof -http=: <TMP>/user.pb.gz
+  go tool pprof -list . -sample_index=denials -show='\.claude/skills/notes/SKILL\.md$' <TMP>/user.pb.gz
+
+--- pprof user.pb.gz
+sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent
+default sample type: tokens
+comment: aptitude <VERSION> profile: 2 sessions (2 user, 0 runs, 0 other projects); hot lines: 8 of 14 tool calls traced to a steering line (3 ties, 3 no match); tokens are estimates
+mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
+samples: 62
+sample 0:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Build @ CLAUDE.md (start 3) :3
+          Run `make check` before you commit․ @ CLAUDE.md (start 5) :5
+  values: 0 0 0 0 2 0 1 0 0 0 0
+  labels: agent=main, origin=user
+
+sample 1:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Build @ CLAUDE.md (start 3) :3
+          Run `make check` before you commit․ @ CLAUDE.md (start 5) :5
+  values: 18 0 0 0 0 0 0 0 0 38 0
+  labels: origin=user
+
+sample 2:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Build @ CLAUDE.md (start 3) :3
+  values: 4 0 0 0 0 0 0 0 0 8 0
+  labels: origin=user
+
+sample 3:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Layout @ CLAUDE.md (start 7) :7
+          Notes live in `notes/`, one markdown file per note… @ CLAUDE.md (start 9) :10
+  values: 0 0 0 0 2 0 0 0 0 0 0
+  labels: agent=main, origin=user
+
+sample 4:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Layout @ CLAUDE.md (start 7) :7
+          Notes live in `notes/`, one markdown file per note… @ CLAUDE.md (start 9) :10
+  values: 40 0 0 0 0 0 0 0 0 85 0
+  labels: origin=user
+
+sample 5:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Layout @ CLAUDE.md (start 7) :7
+          Notes live in `notes/`, one markdown file per note… @ CLAUDE.md (start 9) :9
+  values: 26 0 0 0 0 0 0 0 0 55 0
+  labels: origin=user
+
+sample 6:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Layout @ CLAUDE.md (start 7) :7
+  values: 6 0 0 0 0 0 0 0 0 13 0
+  labels: origin=user
+
+sample 7:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Releases @ CLAUDE.md (start 12) :12
+          Tag releases with `git tag -s vX․Y․Z` and push the… @ CLAUDE.md (start 14) :14
+  values: 0 0 0 0 1 0 0 0 0 0 0
+  labels: agent=main, origin=user
+
+sample 8:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Releases @ CLAUDE.md (start 12) :12
+          Tag releases with `git tag -s vX․Y․Z` and push the… @ CLAUDE.md (start 14) :14
+  values: 28 0 0 0 0 0 0 0 0 59 0
+  labels: origin=user
+
+sample 9:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+        ## Releases @ CLAUDE.md (start 12) :12
+  values: 6 0 0 0 0 0 0 0 0 13 0
+  labels: origin=user
+
+sample 10:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+      # Notes project @ CLAUDE.md (start 1) :1
+  values: 8 0 0 0 0 0 0 0 0 17 0
+  labels: origin=user
+
+sample 11:
+  loaded @  (start 0) :0
+    CLAUDE․md @ CLAUDE.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: origin=user
+
+sample 12:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 2 0 0 0 0 0 0 0
+  labels: origin=user
+
+sample 13:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    (listing) @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 32 0 0 0 0 0 0 0 0 0 0
+  labels: origin=user
+
+sample 14:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 0 0 0 0 0 0 0 0 0 0 50
+  labels: n=1 runs, n_as_is=2 runs, origin=run, test=tests/add-note/test.aptitude.yaml
+
+sample 15:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 5 0
+  labels: origin=user
+
+sample 16:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :12
+  values: 8 0 0 0 0 0 0 0 0 22 0
+  labels: origin=user
+
+sample 17:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 0 0 0 0 2 1 0 0 1 0 0
+  labels: agent=main, origin=user
+
+sample 18:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :13
+  values: 19 0 0 0 0 0 0 0 0 52 0
+  labels: origin=user
+
+sample 19:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+          $ SKILL_DIR=․claude/skills/notes @ .claude/skills/notes/SKILL.md (start 11) :14
+  values: 1 0 0 0 0 0 0 0 0 3 0
+  labels: origin=user
+
+sample 20:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Add @ .claude/skills/notes/SKILL.md (start 9) :9
+  values: 2 0 0 0 0 0 0 0 0 6 0
+  labels: origin=user
+
+sample 21:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+          Run `python3 scripts/notes․py export --out notes․z… @ .claude/skills/notes/SKILL.md (start 31) :31
+  values: 19 0 0 0 0 0 0 0 0 52 0
+  labels: origin=user
+
+sample 22:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Export @ .claude/skills/notes/SKILL.md (start 29) :29
+  values: 3 0 0 0 0 0 0 0 0 8 0
+  labels: origin=user
+
+sample 23:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :18
+  values: 2 0 0 0 0 0 0 0 0 5 0
+  labels: origin=user
+
+sample 24:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :19
+  values: 9 0 0 0 0 0 0 0 0 25 0
+  labels: origin=user
+
+sample 25:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :20
+  values: 10 0 0 0 0 0 0 0 0 27 0
+  labels: origin=user
+
+sample 26:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+          $ python3 scripts/notes․py list --all @ .claude/skills/notes/SKILL.md (start 18) :21
+  values: 1 0 0 0 0 0 0 0 0 3 0
+  labels: origin=user
+
+sample 27:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## List @ .claude/skills/notes/SKILL.md (start 16) :16
+  values: 2 0 0 0 0 0 0 0 0 5 0
+  labels: origin=user
+
+sample 28:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :25
+  values: 2 0 0 0 0 0 0 0 0 5 0
+  labels: origin=user
+
+sample 29:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 0 0 0 0 1 0 0 0 1 0 0
+  labels: agent=main, origin=user
+
+sample 30:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :26
+  values: 11 0 0 0 0 0 0 0 0 30 0
+  labels: origin=user
+
+sample 31:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+          $ python3 scripts/notes․py search --tag <tag> @ .claude/skills/notes/SKILL.md (start 25) :27
+  values: 1 0 0 0 0 0 0 0 0 3 0
+  labels: origin=user
+
+sample 32:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        ## Search @ .claude/skills/notes/SKILL.md (start 23) :23
+  values: 3 0 0 0 0 0 0 0 0 8 0
+  labels: origin=user
+
+sample 33:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        Read [the format](references/format․md) before add… @ .claude/skills/notes/SKILL.md (start 7) :7
+  values: 16 0 0 0 0 0 0 0 0 44 0
+  labels: origin=user
+
+sample 34:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 35:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :13
+  values: 12 0 0 0 0 0 0 0 0 34 0
+  labels: origin=user
+
+sample 36:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 37:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+                Plain markdown․ Keep each note under 200 lines․ @ .claude/skills/notes/references/format.md (start 13) :14
+  values: 8 0 0 0 0 0 0 0 0 23 0
+  labels: origin=user
+
+sample 38:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 39:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Body @ .claude/skills/notes/references/format.md (start 11) :11
+  values: 2 0 0 0 0 0 0 0 0 6 0
+  labels: origin=user
+
+sample 40:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 41:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `created:` the date, YYYY-MM-DD․ @ .claude/skills/notes/references/format.md (start 9) :9
+  values: 9 0 0 0 0 0 0 0 0 26 0
+  labels: origin=user
+
+sample 42:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 43:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `tags:` a list of lowercase tags․ @ .claude/skills/notes/references/format.md (start 8) :8
+  values: 9 0 0 0 0 0 0 0 0 26 0
+  labels: origin=user
+
+sample 44:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 0 0 0 0 0 0 0 3 0 0 0
+  labels: agent=main, origin=user
+
+sample 45:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+                - `title:` the note's title, one line․ @ .claude/skills/notes/references/format.md (start 7) :7
+  values: 10 0 0 0 0 0 0 0 0 29 0
+  labels: origin=user
+
+sample 46:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 47:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              ## Front matter @ .claude/skills/notes/references/format.md (start 5) :5
+  values: 4 0 0 0 0 0 0 0 0 11 0
+  labels: origin=user
+
+sample 48:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, origin=user
+
+sample 49:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+              Each note is one markdown file under `notes/`․ @ .claude/skills/notes/references/format.md (start 3) :3
+  values: 12 0 0 0 0 0 0 0 0 34 0
+  labels: origin=user
+
+sample 50:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, origin=user
+
+sample 51:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+            # Note format @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 4 0 0 0 0 0 0 0 0 12 0
+  labels: origin=user
+
+sample 52:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: origin=user
+
+sample 53:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :10
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, origin=user
+
+sample 54:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :12
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 55:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :2
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, origin=user
+
+sample 56:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :4
+  values: 0 0 0 0 0 0 0 1 0 0 0
+  labels: agent=main, origin=user
+
+sample 57:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+        → references/format․md @ .claude/skills/notes/SKILL.md (start 7) :7
+          ․claude/skills/notes/references/format․md @ .claude/skills/notes/references/format.md (start 1) :6
+  values: 0 0 0 0 0 0 0 2 0 0 0
+  labels: agent=main, origin=user
+
+sample 58:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+      # Notes @ .claude/skills/notes/SKILL.md (start 5) :5
+  values: 2 0 0 0 0 0 0 0 0 6 0
+  labels: origin=user
+
+sample 59:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/SKILL․md @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 0 0 1 0 0 0 0 0 0 0
+  labels: origin=user
+
+sample 60:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+    ․claude/skills/notes/scripts/notes․py @ .claude/skills/notes/scripts/notes.py (start 1) :1
+  values: 0 0 1 0 0 0 0 0 0 0 0
+  labels: origin=user
+
+sample 61:
+  skill:notes @ .claude/skills/notes/SKILL.md (start 1) :1
+  values: 0 1 0 0 0 0 0 0 0 0 0
+  labels: origin=user
+

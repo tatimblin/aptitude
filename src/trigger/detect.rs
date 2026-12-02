@@ -1,7 +1,6 @@
 //! Reading one run's session: was the skill triggered, which other skills ran, what was
 //! listed, and how many tokens it cost. Facts per `tests/fixtures/claude-2.1.332/FACTS.md`.
 
-use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +42,7 @@ pub struct RunEvidence {
     pub skills_invoked: Vec<String>,
     /// Skill names from the `skill_listing` attachments, in order, deduplicated.
     pub listed: Vec<String>,
-    /// Tokens used (input + cache creation + cache read + output), deduplicated by message id.
+    /// Raw tokens of the main session log ([`crate::ledger::Usage::total`]).
     pub tokens: u64,
     /// The run hit `--max-turns` (a normal stop, not a failure).
     pub max_turns_reached: bool,
@@ -56,8 +55,8 @@ impl RunEvidence {
     }
 }
 
-/// Analyze a run: `calls` are the parsed tool calls, `log` the raw session JSONL.
-pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
+/// Analyze a run: `calls` are the parsed tool calls, `trace` the decoded session.
+pub fn analyze_trace(calls: &[ToolCall], trace: &crate::trace::Trace, name: &str) -> RunEvidence {
     let skill_md_suffix = format!(".claude/skills/{name}/SKILL.md");
     let mut ev = RunEvidence::default();
     for call in calls {
@@ -80,7 +79,7 @@ pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
             _ => {}
         }
     }
-    let log = scan_log(log);
+    let log = LogScan::of(trace);
     ev.listed = log.listed;
     ev.tokens = log.tokens;
     ev.max_turns_reached = log.max_turns_reached;
@@ -95,58 +94,22 @@ pub(crate) struct LogScan {
     pub max_turns_reached: bool,
 }
 
-/// Scan session JSONL for skill listings, usage and max-turns. Unknown and malformed lines
-/// are skipped.
-pub(crate) fn scan_log(log: &str) -> LogScan {
-    let mut out = LogScan::default();
-    let mut seen_listed = HashSet::new();
-    let mut seen_msgs = HashSet::new();
-    for line in log.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        match v.get("type").and_then(Value::as_str) {
-            Some("attachment") => {
-                let att = &v["attachment"];
-                match att.get("type").and_then(Value::as_str) {
-                    Some("skill_listing") => {
-                        for n in att["names"].as_array().into_iter().flatten() {
-                            if let Some(n) = n.as_str() {
-                                if seen_listed.insert(n.to_string()) {
-                                    out.listed.push(n.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Some("max_turns_reached") => out.max_turns_reached = true,
-                    _ => {}
-                }
-            }
-            Some("assistant") => {
-                let msg = &v["message"];
-                let Some(usage) = msg.get("usage") else { continue };
-                if let Some(id) = msg.get("id").and_then(Value::as_str) {
-                    if !seen_msgs.insert(id.to_string()) {
-                        continue;
-                    }
-                }
-                out.tokens += [
-                    "input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                    "output_tokens",
-                ]
-                .iter()
-                .filter_map(|k| usage.get(k).and_then(Value::as_u64))
-                .sum::<u64>();
-            }
-            _ => {}
+impl LogScan {
+    /// Skill listings, the main log's raw tokens, and max-turns of a decoded session.
+    pub(crate) fn of(t: &crate::trace::Trace) -> LogScan {
+        LogScan {
+            listed: t.listed(),
+            tokens: crate::ledger::Usage::of_main_log(t).total(),
+            max_turns_reached: t.max_turns_reached(),
         }
     }
-    out
 }
 
-/// Total tokens of a session log, deduplicated by `message.id`.
-pub fn session_tokens(log: &str) -> u64 {
-    scan_log(log).tokens
+/// Scan session JSONL for skill listings, usage and max-turns. Unknown and malformed lines
+/// are skipped.
+#[cfg(test)]
+pub(crate) fn scan_log(log: &str) -> LogScan {
+    LogScan::of(&crate::trace::decode_claude(log, Some(&[])))
 }
 
 /// The listed names that are Claude Code built-ins.
@@ -158,6 +121,10 @@ pub fn builtins_in(listed: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
+        analyze_trace(calls, &crate::trace::decode_claude(log, Some(&[])), name)
+    }
 
     fn fixture(rel: &str) -> String {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(rel);
@@ -252,8 +219,8 @@ mod tests {
     #[test]
     fn tokens_dedupe_by_message_id() {
         // msg_A (repeated): 2+100+1000+10; msg_B: 3+0+2000+5.
-        assert_eq!(session_tokens(&fixture("trigger/usage-dedupe.jsonl")), 1112 + 2008);
+        assert_eq!(scan_log(&fixture("trigger/usage-dedupe.jsonl")).tokens, 1112 + 2008);
         // usage.jsonl: one line, 2 + 11782 + 11416 + 142.
-        assert_eq!(session_tokens(&fixture("claude-2.1.332/load/usage.jsonl")), 23342);
+        assert_eq!(scan_log(&fixture("claude-2.1.332/load/usage.jsonl")).tokens, 23342);
     }
 }

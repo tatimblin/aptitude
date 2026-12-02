@@ -1,0 +1,91 @@
+$ aptitude run --help
+exit: 0
+--- stdout
+Does my steering work? Run tests and trigger files (executes the agent)
+
+Usage: aptitude run [OPTIONS] [PATH]...
+
+Arguments:
+  [PATH]...
+          Test files, trigger files or directories (default: the current directory)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+Test selection:
+  -p, --pattern <PATTERN>
+          Test file pattern (overrides config; trigger files are skipped when set)
+
+  -r, --root <ROOT>
+          Root directory for test discovery (overrides config)
+
+      --no-recursive
+          Disable recursive directory scanning
+
+  -c, --config <CONFIG>
+          Path to config file (default: auto-discover)
+
+      --changed [<REF>]
+          Only the tests and trigger files covering steering changed since REF (default: the merge-base with origin/HEAD, main or master)
+
+      --list-tests
+          Print the plan (runs, reused runs, estimated tokens and their basis) and stop
+
+      --max-runs <N>
+          Most new agent runs this invocation may start (default: `run.max_runs`, 60). Over it, print the plan, run nothing and exit 2
+
+Steering variants:
+      --without-context
+          Remove/replace the tests' `context:` paths in the workspace before running
+
+      --without <ITEM>
+          Measure one steering item (`path:line` or item id): run as-is, without context and without the item, and compare per assertion. No PATH: the covering tests
+
+      --runs <N>
+          Runs per test (default 1; `prune.runs` with --without; `trigger.runs` for trigger files). With --without, ledger runs of the same steering count toward N
+
+      --stats
+          Print the as-is runs per steering version (pass, calls, denials, API calls, tokens; current assertions evaluated on stored logs) and assertion discrimination (as-is vs --without-context) from the run ledger; run nothing
+
+      --by <test|context>
+          With --stats: one table per test (default), or per group of tests sharing a context hash, their runs pooled
+
+          Possible values:
+          - test:    One table per test, a row per steering version of the test
+          - context: One table per group of tests sharing a context hash, a row per context version (runs of every test in the group pooled)
+
+Agent options:
+  -a, --agent <AGENT>
+          Agent to use (overrides the test file)
+
+  -m, --model <MODEL>
+          Model for the agent
+
+      --permission-mode <PERMISSION_MODE>
+          Agent permission mode (e.g. acceptEdits)
+
+      --allowed-tools <ALLOWED_TOOLS>
+          Tools the agent may use without prompting (comma-separated or repeatable)
+
+      --disallowed-tools <DISALLOWED_TOOLS>
+          Tools the agent may not use (comma-separated or repeatable)
+
+      --agent-arg <AGENT_ARGS>
+          Extra raw argument for the agent CLI (repeatable; appended)
+
+  -w, --workdir <WORKDIR>
+          Working directory for the agent (when the test has no fixture)
+
+      --fixture <FIXTURE>
+          Fixture directory to copy into the temp workdir (overrides the test's `fixture:`)
+
+      --keep-workdir
+          Keep the temp workdir after the run
+
+Output:
+  -v, --verbose
+          Verbose output (show tool calls as they happen)
+
+      --json
+          Print the result as JSON; no other stdout output

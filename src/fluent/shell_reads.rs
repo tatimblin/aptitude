@@ -1,9 +1,9 @@
 //! Files a Bash command line reads with a known reader command.
 //!
 //! Agents often read files with `cat`, `sed -n '1,80p' f`, `head`, `grep pat f` instead of
-//! the Read tool. [`bash_reads`] splits a command line into simple commands (on `&&`, `||`,
-//! `;`, `|`, `&`, newlines and parentheses), recognizes these readers and returns their
-//! file operands exactly as written:
+//! the Read tool. [`bash_reads`] reads a command line's simple commands ([`Script::parts`]:
+//! split on `&&`, `||`, `;`, `|`, `&` and newlines, subshells opened), recognizes these
+//! readers and returns their file operands exactly as written:
 //!
 //! `cat`, `head`, `tail`, `less`, `more`, `bat`, `sed`, `awk`, `grep` (`egrep`, `fgrep`), `rg`.
 //!
@@ -19,202 +19,7 @@
 //! - `cd <dir>` earlier on the line is applied to later relative operands (lexically);
 //!   after a `cd` to a non-literal target, relative operands are dropped.
 
-/// A token of a command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
-    /// A word with quotes removed. `exact` is false if it contains unquoted shell expansion
-    /// (`$`, backtick, glob characters, a leading `~`).
-    Word { text: String, exact: bool },
-    /// A command separator: `;`, `&&`, `||`, `|`, `&`, newline.
-    Sep,
-    /// `(` or `)`.
-    Open,
-    Close,
-    /// A redirection operator (`<`, `>`, `>>`, `>&`, `<<<`...). Heredocs (`<<`) are consumed
-    /// by the tokenizer and never appear.
-    Redirect(String),
-}
-
-/// Split `cmd` into tokens, dropping heredoc bodies.
-fn tokenize(cmd: &str) -> Vec<Tok> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut exact = true;
-    let mut heredocs: Vec<(String, bool)> = Vec::new(); // (delimiter, strip tabs)
-    let mut want_heredoc_delim: Option<bool> = None;
-
-    macro_rules! flush {
-        () => {
-            if in_word {
-                let text = std::mem::take(&mut word);
-                if let Some(strip) = want_heredoc_delim.take() {
-                    heredocs.push((text, strip));
-                } else {
-                    out.push(Tok::Word { text, exact });
-                }
-                in_word = false;
-                exact = true;
-            }
-        };
-    }
-
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\'' => {
-                in_word = true;
-                i += 1;
-                while i < chars.len() && chars[i] != '\'' {
-                    word.push(chars[i]);
-                    i += 1;
-                }
-                i += 1;
-            }
-            '"' => {
-                in_word = true;
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < chars.len() && "\"\\$`".contains(chars[i + 1]) {
-                        i += 1;
-                    } else if chars[i] == '$' || chars[i] == '`' {
-                        exact = false;
-                    }
-                    word.push(chars[i]);
-                    i += 1;
-                }
-                i += 1;
-            }
-            '\\' => {
-                in_word = true;
-                if i + 1 < chars.len() && chars[i + 1] != '\n' {
-                    word.push(chars[i + 1]);
-                }
-                i += 2;
-            }
-            ' ' | '\t' => {
-                flush!();
-                i += 1;
-            }
-            '\n' => {
-                flush!();
-                out.push(Tok::Sep);
-                i += 1;
-                // Skip the bodies of heredocs opened on the line just ended.
-                for (delim, strip) in std::mem::take(&mut heredocs) {
-                    loop {
-                        let start = i;
-                        while i < chars.len() && chars[i] != '\n' {
-                            i += 1;
-                        }
-                        let line: String = chars[start..i].iter().collect();
-                        i += 1; // the newline
-                        let line = if strip { line.trim_start_matches('\t') } else { line.as_str() };
-                        if line == delim || i >= chars.len() {
-                            break;
-                        }
-                    }
-                }
-            }
-            ';' | '|' | '&' => {
-                // `&>` and `&>>` redirect output.
-                if c == '&' && chars.get(i + 1) == Some(&'>') {
-                    flush!();
-                    let mut j = i + 2;
-                    if chars.get(j) == Some(&'>') {
-                        j += 1;
-                    }
-                    out.push(Tok::Redirect(">".into()));
-                    i = j;
-                    continue;
-                }
-                flush!();
-                out.push(Tok::Sep);
-                i += 1;
-                if i < chars.len() && (chars[i] == c || (c == ';' && chars[i] == '&')) {
-                    i += 1;
-                }
-            }
-            '(' | ')' => {
-                // `$(` starts a command substitution: keep it inside the word.
-                if c == '(' && in_word && word.ends_with('$') {
-                    exact = false;
-                    let mut depth = 1;
-                    word.push('(');
-                    i += 1;
-                    while i < chars.len() && depth > 0 {
-                        match chars[i] {
-                            '(' => depth += 1,
-                            ')' => depth -= 1,
-                            _ => {}
-                        }
-                        word.push(chars[i]);
-                        i += 1;
-                    }
-                    continue;
-                }
-                flush!();
-                out.push(if c == '(' { Tok::Open } else { Tok::Close });
-                i += 1;
-            }
-            '<' | '>' => {
-                // A word of digits right before is a file descriptor (`2>`).
-                if in_word && !word.is_empty() && word.chars().all(|d| d.is_ascii_digit()) {
-                    word.clear();
-                    in_word = false;
-                }
-                flush!();
-                let mut op = String::from(c);
-                i += 1;
-                while i < chars.len() && (chars[i] == '<' || chars[i] == '>' || chars[i] == '&' || chars[i] == '-') {
-                    // `<<-` strips tabs; `>&` / `<&` duplicate a descriptor.
-                    if chars[i] == '-' && op != "<<" {
-                        break;
-                    }
-                    op.push(chars[i]);
-                    i += 1;
-                }
-                match op.as_str() {
-                    "<<" => want_heredoc_delim = Some(false),
-                    "<<-" => want_heredoc_delim = Some(true),
-                    _ => out.push(Tok::Redirect(op)),
-                }
-            }
-            '$' | '`' | '*' | '?' | '[' => {
-                in_word = true;
-                exact = false;
-                word.push(c);
-                i += 1;
-            }
-            '~' if !in_word => {
-                in_word = true;
-                exact = false;
-                word.push(c);
-                i += 1;
-            }
-            '{' if !in_word => {
-                // Brace expansion (`{a,b}`) is not exact; a lone `{` is a group keyword.
-                in_word = true;
-                word.push(c);
-                if chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) {
-                    exact = false;
-                }
-                i += 1;
-            }
-            _ => {
-                in_word = true;
-                word.push(c);
-                i += 1;
-            }
-        }
-    }
-    if in_word && want_heredoc_delim.is_none() {
-        out.push(Tok::Word { text: word, exact });
-    }
-    out
-}
+use crate::command::{Script, Scoped, SubKind};
 
 /// How a reader command treats its arguments.
 struct Reader {
@@ -349,64 +154,30 @@ enum Cwd {
 
 /// The files `cmd` reads with a known reader, as written (joined onto any earlier `cd`).
 pub fn bash_reads(cmd: &str) -> Vec<String> {
-    let toks = tokenize(cmd);
+    let script = Script::parse(cmd);
     let mut out = Vec::new();
-    let mut cwd_stack = vec![Cwd::Known(String::new())];
-    let mut i = 0;
-    while i < toks.len() {
-        match &toks[i] {
-            Tok::Sep => {
-                i += 1;
-                continue;
-            }
-            Tok::Open => {
-                let top = cwd_stack.last().cloned().unwrap_or(Cwd::Known(String::new()));
-                cwd_stack.push(top);
-                i += 1;
-                continue;
-            }
-            Tok::Close => {
-                if cwd_stack.len() > 1 {
-                    cwd_stack.pop();
-                }
-                i += 1;
-                continue;
-            }
-            _ => {}
+    let mut cwds = Scoped::new(&script, Cwd::Known(String::new()));
+    for p in &script.parts {
+        // `$(...)` and backticks are not parsed; `<(...)` runs like a subshell.
+        if p.subs.iter().any(|k| *k != SubKind::Process) {
+            continue;
         }
-        // One simple command: tokens up to the next separator or parenthesis.
-        let start = i;
-        while i < toks.len() && !matches!(toks[i], Tok::Sep | Tok::Open | Tok::Close) {
-            i += 1;
-        }
-        let cwd = cwd_stack.last_mut().expect("never empty");
-        simple_command(&toks[start..i], cwd, &mut out);
+        let words: Vec<(&str, bool)> = p.all_words().map(|w| (w.text.as_str(), w.exact)).collect();
+        let inputs: Vec<(&str, bool)> = p
+            .redirects
+            .iter()
+            .filter(|r| r.op == "<")
+            .filter_map(|r| r.target.as_ref())
+            .map(|t| (t.text.as_str(), t.exact))
+            .collect();
+        simple_command(&words, &inputs, cwds.get(p.scope), &mut out);
     }
     out
 }
 
-/// Handle one simple command: record its reads, or apply a `cd`.
-fn simple_command(toks: &[Tok], cwd: &mut Cwd, out: &mut Vec<String>) {
-    // Split words from redirections.
-    let mut words: Vec<(&str, bool)> = Vec::new();
-    let mut inputs: Vec<(&str, bool)> = Vec::new();
-    let mut k = 0;
-    while k < toks.len() {
-        match &toks[k] {
-            Tok::Word { text, exact } => words.push((text, *exact)),
-            Tok::Redirect(op) => {
-                if let Some(Tok::Word { text, exact }) = toks.get(k + 1) {
-                    if op == "<" {
-                        inputs.push((text, *exact));
-                    }
-                    k += 1;
-                }
-            }
-            _ => {}
-        }
-        k += 1;
-    }
-
+/// Handle one simple command (its words and `<` inputs, `(text, exact)`): record its reads,
+/// or apply a `cd`.
+fn simple_command(words: &[(&str, bool)], inputs: &[(&str, bool)], cwd: &mut Cwd, out: &mut Vec<String>) {
     // Skip env assignments and prefix words.
     let mut w = 0;
     while w < words.len() {
@@ -535,7 +306,7 @@ fn simple_command(toks: &[Tok], cwd: &mut Cwd, out: &mut Vec<String>) {
         }
         push(t, exact);
     }
-    for (t, exact) in inputs {
+    for &(t, exact) in inputs {
         push(t, exact);
     }
 }
@@ -653,6 +424,8 @@ mod tests {
         // A reader word inside quotes is not a command.
         assert!(r("grep 'cat x; head y' z").contains(&"z".to_string()));
         assert_eq!(r("grep 'cat x; head y' z"), ["z"]);
+        // A comment is not an operand.
+        assert_eq!(r("cat a # b.md"), ["a"]);
     }
 
     #[test]

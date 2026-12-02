@@ -1,0 +1,17 @@
+$ aptitude run --list-tests examples
+exit: 0
+--- stdout
+plan:
+  examples/claude-skill/all-providers.aptitude.yaml  1 run  ~50k tokens (50k/run: no history)
+  examples/claude-skill/aws.aptitude.yaml            1 run  ~50k tokens (50k/run: no history)
+  examples/golden/test.aptitude.yaml                 1 run  ~50k tokens (50k/run: no history)
+  examples/kiro-increment/test.aptitude.yaml         1 run  ~50k tokens (50k/run: no history)
+  examples/pii/test.aptitude.yaml                    1 run  ~50k tokens (50k/run: no history)
+  examples/pnpm/test.aptitude.yaml                   1 run  ~50k tokens (50k/run: no history)
+  examples/reply/test.aptitude.yaml                  1 run  ~50k tokens (50k/run: no history)
+  examples/skill-followed/test.aptitude.yaml         1 run  ~50k tokens (50k/run: no history)
+  examples/skill-negative/test.aptitude.yaml         1 run  ~50k tokens (50k/run: no history)
+  examples/skill-trigger/test.aptitude.yaml          1 run  ~50k tokens (50k/run: no history)
+  examples/subagent/test.aptitude.yaml               1 run  ~50k tokens (50k/run: no history)
+  examples/tdd/test.aptitude.yaml                    1 run  ~50k tokens (50k/run: no history)
+total: 12 new run(s) of a cap of 60, 0 reused, ~600k tokens est.

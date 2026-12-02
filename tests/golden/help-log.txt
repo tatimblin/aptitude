@@ -1,0 +1,15 @@
+$ aptitude log --help
+exit: 0
+--- stdout
+Execute an agent with a prompt and display its tool calls (no assertions)
+
+Usage: aptitude log [OPTIONS] <PROMPT>
+
+Arguments:
+  <PROMPT>  The prompt to send to the agent
+
+Options:
+  -w, --workdir <WORKDIR>  Working directory for agent execution
+  -a, --agent <AGENT>      Agent to use (default: claude)
+  -m, --model <MODEL>      Model to use (passed to the agent via --model)
+  -h, --help               Print help

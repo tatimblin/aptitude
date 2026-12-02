@@ -10,14 +10,3 @@ pub mod lint_hook;
 pub mod profile;
 pub mod run;
 
-/// The steering config for `root`, with the repo's test fixture directories excluded:
-/// fixtures are sample projects for tests, not this repo's steering.
-pub fn steering_config(
-    root: &std::path::Path,
-    cfg: &crate::steering::SteeringConfig,
-) -> crate::steering::SteeringConfig {
-    let mut out = cfg.clone();
-    let config = crate::config::Config::discover(root).map(|(c, _)| c).unwrap_or_default();
-    out.exclude.extend(crate::experiment::coverage::fixture_excludes(root, &config));
-    out
-}

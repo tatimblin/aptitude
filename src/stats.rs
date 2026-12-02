@@ -13,10 +13,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{Arm, AssertionResult, RunFacts, RunRecord, Usage};
+use crate::ledger::{Arm, AssertionResult, RunFacts, RunRecord};
 use crate::parser::ToolCall;
 use crate::yaml::{Assertion, Test};
 
@@ -44,28 +43,16 @@ impl Default for StatsConfig {
 }
 
 impl StatsConfig {
-    /// Read `stats:` from the config file at `path` (other keys are ignored).
+    /// Read `stats:` from the config file at `path` ([`Config::load`], then
+    /// [`Config::stats`]); the defaults without a file.
+    ///
+    /// [`Config::load`]: crate::config::Config::load
+    /// [`Config::stats`]: crate::config::Config::stats
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct File {
-            stats: StatsConfig,
+        match path {
+            None => Ok(Self::default()),
+            Some(p) => crate::config::Config::load(p)?.stats(),
         }
-        let Some(path) = path else { return Ok(Self::default()) };
-        let text = std::fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-        if text.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        let s = serde_yaml::from_str::<File>(&text)
-            .with_context(|| format!("Failed to parse {}", path.display()))?
-            .stats;
-        if !(0.0..=1.0).contains(&s.min_gap) {
-            anyhow::bail!("{}: stats.min_gap must be between 0 and 1", path.display());
-        }
-        if !(0.0..=1.0).contains(&s.max_p) {
-            anyhow::bail!("{}: stats.max_p must be between 0 and 1", path.display());
-        }
-        Ok(s)
     }
 }
 
@@ -428,7 +415,7 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
         let passed = if stored { r.passed } else { assertions.iter().all(|a| a.passed) };
         let (facts, expected) = match &read {
             Some(l) => {
-                let f = RunFacts::from_parts(&l.calls, &l.texts);
+                let f = RunFacts::from_trace(&l.trace, &l.calls);
                 let expected = l
                     .calls
                     .iter()
@@ -442,30 +429,17 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
                 (r.facts.clone(), vec![false; n])
             }
         };
-        let usage = r.usage.or_else(|| {
-            read.as_ref().map(|l| {
-                let mut u = Usage::default();
-                for t in &l.texts {
-                    u.add(&Usage::from_log(t));
-                }
-                u
-            })
-        });
+        let usage = r.usage.or_else(|| read.as_ref().map(|l| l.trace.usage()));
         let model_id = facts.as_ref().and_then(|f| f.model_id.clone()).or_else(|| r.model_id());
         let wtok = usage.map(|u| u.weighted(model_id.as_deref()));
         let context = r
             .inputs
             .as_ref()
             .map(|i| i.context.clone())
-            .or_else(|| read.as_ref().and_then(|l| l.seen_context()).map(|h| format!("~{h}")));
+            .or_else(|| read.as_ref().and_then(|l| l.trace.seen_context()).map(|h| format!("~{h}")));
         out.push(View { r, assertions, passed, stored, facts, expected, wtok, context });
     }
     out
-}
-
-/// Stats for every test in the ledger (or only `tests`, repo-relative), in path order.
-pub fn compute(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cfg: &StatsConfig) -> Vec<TestStats> {
-    report(root, records, tests, cfg, By::Test).tests
 }
 
 /// The version tables (grouped `by`) and the discrimination stats.
@@ -751,54 +725,21 @@ impl DenialSummary {
     }
 }
 
-/// A session log read for the stats: parsed calls (with outcomes and subagents), the
-/// workdir (`cwd`) and the JSONL texts (main log, then subagent logs).
+/// A session log read for the stats: its [`crate::trace::Trace`], the calls (with outcomes
+/// and subagents) and the workdir (`cwd`).
 pub struct LogRead {
     pub calls: Vec<ToolCall>,
     pub workdir: Option<PathBuf>,
-    pub texts: Vec<String>,
+    pub trace: crate::trace::Trace,
 }
 
 impl LogRead {
-    /// Read and parse a Claude Code session log; `None` when it is gone or unreadable.
+    /// Read and decode a Claude Code session log; `None` when it is gone or unreadable.
     pub fn open(log: &Path) -> Option<LogRead> {
-        let texts = crate::ledger::session_texts(log)?;
-        let calls = crate::agents::AgentHarness::new()
-            .parse_session_file(Some(crate::agents::AgentType::Claude), log)
-            .ok()?;
-        let workdir = texts[0].lines().find_map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).ok()?;
-            v.get("cwd")?.as_str().map(PathBuf::from)
-        });
-        Some(LogRead { calls, workdir, texts })
-    }
-
-    /// Hash of the skill text the session loaded (the `Base directory for this skill:`
-    /// messages, minus that first line, which names the temp workspace); `None` when no
-    /// skill was loaded.
-    pub fn seen_context(&self) -> Option<String> {
-        const MARK: &str = "Base directory for this skill:";
-        let mut loaded: Vec<String> = Vec::new();
-        for line in self.texts[0].lines().filter(|l| l.contains(MARK)) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            let content = &v["message"]["content"];
-            let texts: Vec<&str> = match content {
-                serde_json::Value::String(s) => vec![s.as_str()],
-                serde_json::Value::Array(a) => a.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect(),
-                _ => Vec::new(),
-            };
-            for t in texts.into_iter().filter(|t| t.starts_with(MARK)) {
-                // Claude Code appends the invocation's `ARGUMENTS:`; they are the agent's.
-                let body = t.split_once('\n').map_or("", |(_, rest)| rest);
-                let body = body.rfind("\nARGUMENTS: ").map_or(body, |i| &body[..i]);
-                loaded.push(body.trim_end().to_string());
-            }
-        }
-        if loaded.is_empty() {
-            return None;
-        }
-        let refs: Vec<&str> = loaded.iter().map(String::as_str).collect();
-        Some(crate::ledger::content_hash(&refs, &[]))
+        let trace = crate::trace::read_claude(log, std::time::Duration::ZERO).ok()?;
+        let calls = trace.tool_calls().ok()?;
+        let workdir = trace.cwd().map(PathBuf::from);
+        Some(LogRead { calls, workdir, trace })
     }
 }
 
@@ -824,8 +765,8 @@ impl LogEval {
         let (mut test, opts) = crate::yaml::load_test_with_options(path).ok()?;
         let defaults = path
             .parent()
-            .and_then(crate::config::Config::discover)
-            .map(|(c, _)| c.defaults)
+            .and_then(|p| crate::config::Config::find(p).ok())
+            .map(|c| c.defaults)
             .unwrap_or_default();
         let allowed_tools = defaults.merged_with(&opts.run_settings()).allowed_tools.unwrap_or_default();
         let decided = |a: &Assertion| {
@@ -882,13 +823,6 @@ impl LogEval {
                 && a.params.as_ref().is_none_or(|p| crate::fluent::params_match_in(p, &call.params, workdir))
         })
     }
-}
-
-/// Evaluate the current assertions of the test at `test_path` on a stored session log
-/// (`stored`: the run's recorded results, kept for assertions a log cannot decide). `None`
-/// when the test does not load or the log is gone.
-pub fn reevaluate(test_path: &Path, log: &Path, stored: &[AssertionResult]) -> Option<Vec<AssertionResult>> {
-    LogEval::load(test_path)?.on_log(log, stored)
 }
 
 /// Ids (from `ids`, the ledger's ids in assertion order) of the test's positive assertions
@@ -1145,7 +1079,6 @@ mod tests {
             input_hash: None,
             inputs: None,
             facts: None,
-            truncated: false,
         }
     }
 
@@ -1247,9 +1180,9 @@ mod tests {
             rec("tests/other.aptitude.yaml", Arm::AsIs, "h", &[("z", true)]),
         ];
         let d = tempfile::tempdir().unwrap();
-        let all = compute(d.path(), &records, None, &lax());
+        let all = report(d.path(), &records, None, &lax(), By::Test).tests;
         assert_eq!(all.len(), 2);
-        let only = compute(d.path(), &records, Some(&[PathBuf::from(x)]), &lax());
+        let only = report(d.path(), &records, Some(&[PathBuf::from(x)]), &lax(), By::Test).tests;
         assert_eq!(only.len(), 1);
         let s = &only[0];
         assert_eq!(s.steering_hash, "new");
@@ -1269,7 +1202,7 @@ mod tests {
         let json = serde_json::to_value(&only).unwrap();
         assert_eq!(json[0]["assertions"][0]["labels"][0]["name"], "discriminates");
         // The default thresholds call 1/2 vs 0/2 insufficient.
-        let strict = compute(d.path(), &records, Some(&[PathBuf::from(x)]), &StatsConfig::default());
+        let strict = report(d.path(), &records, Some(&[PathBuf::from(x)]), &StatsConfig::default(), By::Test).tests;
         assert_eq!(strict[0].assertions[0].labels, [Label::InsufficientData]);
     }
 
@@ -1436,5 +1369,34 @@ mod tests {
         assert_eq!((c.max_p, c.min_runs), (0.05, 5));
         std::fs::write(&p, "stats: { max_p: 2 }\n").unwrap();
         assert!(StatsConfig::load(Some(&p)).is_err());
+    }
+
+    /// The `~` context of a v2 record (no `inputs`) hashes every main-log text that starts
+    /// with `Base directory for this skill:`: the injected SKILL.md body and a later line
+    /// repeating it (here an `api-request-blob`). `~84e76aeb` is what aptitude 0.6 printed
+    /// for this log; a different value renames the versions of existing ledgers.
+    #[test]
+    fn v2_context_hash_matches_0_6() {
+        use serde_json::json;
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("logs/s.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let body = "Base directory for this skill: /tmp/w/.claude/skills/s\n\n# S\nDo the thing.";
+        let lines = [
+            json!({"type":"user","uuid":"u1","cwd":"/tmp/w","message":{"role":"user","content":"go"}}),
+            json!({"type":"assistant","uuid":"u2","cwd":"/tmp/w","message":{"id":"m1","model":"claude-sonnet-5-5","role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"s"}}]}}),
+            json!({"type":"user","uuid":"u3","cwd":"/tmp/w","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Launching skill: s"}]}}),
+            json!({"type":"user","uuid":"u4","isMeta":true,"sourceToolUseID":"t1","cwd":"/tmp/w",
+                "message":{"role":"user","content":[{"type":"text","text":format!("{body}\n\nARGUMENTS: x")}]}}),
+            json!({"type":"api-request-blob","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"r"},{"type":"text","text":format!("{body}\n")}]}}),
+        ];
+        std::fs::write(&log, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+        let line = json!({"v":2,"ts":1,"source":"run","test_path":"tests/x.aptitude.yaml","test_name":"x","arm":{"kind":"as_is"},
+            "steering_hash":"abcd1234","model":"sonnet","session_log":log,"passed":true,"assertions":[],"skill_invoked":null,
+            "skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}});
+        let records = vec![crate::ledger::migrate(line).unwrap()];
+        let r = report(d.path(), &records, None, &lax(), By::Context);
+        assert_eq!(r.versions[0].rows[0].version, "~84e76aeb");
     }
 }

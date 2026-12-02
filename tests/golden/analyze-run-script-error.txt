@@ -1,0 +1,27 @@
+$ aptitude analyze tests/add-note/test.aptitude.yaml runs/a0000008-1111-4000-8000-000000000008.jsonl
+exit: 1
+--- stdout
+
+Analyzing: "Notes skill adds a note"
+Session: runs/a0000008-1111-4000-8000-000000000008.jsonl
+Agent: claude
+
+Found 2 tool calls
+
+[08:00:03] Skill: notes
+[08:00:06] Bash: python3 /private/var/folders/zz/T/aptitude-ws-add-8/.claude/skills/notes/scripts/notes.py add --title Standup
+
+Evaluating assertions...
+
+Run evidence:
+  • scripts/notes.py (notes) exited with an error in a failing run: `python3 /private/var/folders/zz/T/aptitude-ws-add-8/.claude/skills/notes/scripts/notes.py add --titl…`
+
+  ✓ Skill with skill='notes' called
+  ✗ Bash with command='notes\.py add' [outcome: success] called
+    └─ tool 'Bash' with params command='notes\.py add' was never called
+  ✗ Bash with command='notes\.py search' [outcome: denied] called
+    └─ tool 'Bash' with params command='notes\.py search' was never called
+  ✗ file read: .claude/skills/notes/references/format.md
+    └─ no Read/Grep/Glob/NotebookRead call or Bash read (not denied) touched a path matching '.claude/skills/notes/references/format.md'
+
+Results: 1/4 passed

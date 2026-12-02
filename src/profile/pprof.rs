@@ -31,7 +31,7 @@ use super::attrib::{Attribution, Labels, LineHits, OffLine};
 use super::measure::{is_build_artifact, Profile};
 use super::render::HotLines;
 use crate::ledger::{Arm, RunRecord};
-use crate::steering::{ItemKind, RefKind, SkillDir, SourceKind, SteeringModel};
+use crate::steering::{ItemKind, SkillDir, SourceKind, SteeringModel};
 
 /// Sample type indices, in the order they are declared.
 pub const TOKENS: usize = 0;
@@ -242,21 +242,6 @@ impl Builder {
         field_varint(&mut out, 13, comment_idx as u64);
         field_varint(&mut out, 14, default_type as u64);
         out
-    }
-
-    /// Number of samples so far.
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    /// No samples yet.
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
-
-    /// Sum of sample type `idx` over all samples.
-    pub fn total(&self, idx: usize) -> i64 {
-        self.samples.iter().map(|s| s.1[idx]).sum()
     }
 }
 
@@ -701,58 +686,6 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
     out
 }
 
-/// Normalize a reference value against candidate bases; true if it names `target`.
-fn ref_names(value: &str, bases: &[&Path], target: &Path) -> bool {
-    let v = value.trim_start_matches("./").trim_end_matches('/');
-    if v.is_empty() {
-        return false;
-    }
-    let norm = |p: PathBuf| -> PathBuf {
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                c => out.push(c),
-            }
-        }
-        out
-    };
-    std::iter::once(PathBuf::from(v)).chain(bases.iter().map(|b| b.join(v))).any(|c| norm(c) == target)
-}
-
-/// Static edges: each skill file under the first reference line naming it (SKILL.md first,
-/// then the other files in path order).
-fn static_edges(model: &SteeringModel, sd: &SkillDir, files: &[String]) -> BTreeMap<String, (String, u32)> {
-    let md = sd.skill_md.to_string_lossy().into_owned();
-    let mut froms = vec![md];
-    froms.extend(files.iter().cloned());
-    let mut out = BTreeMap::new();
-    for to in files {
-        let target = Path::new(to);
-        'from: for from in &froms {
-            if from == to {
-                continue;
-            }
-            let from_dir = Path::new(from).parent().unwrap_or(Path::new(""));
-            for it in model.items.iter().filter(|i| i.source == Path::new(from)) {
-                for r in &it.refs {
-                    if !matches!(r.kind, RefKind::Path | RefKind::Script) {
-                        continue;
-                    }
-                    if ref_names(&r.value, &[sd.dir.as_path(), from_dir], target) {
-                        out.insert(to.clone(), (from.clone(), r.line));
-                        break 'from;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Emit one group.
 fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
     let inp = st.inp;
@@ -824,7 +757,7 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
                 }
             }
         } else {
-            for (to, (from, line)) in static_edges(model, sd, &names) {
+            for (to, (from, line)) in crate::attribute::paths::static_edges(model, sd, &names) {
                 incoming.entry(to).or_default().push((from, line, 1));
             }
         }
@@ -1464,7 +1397,6 @@ mod tests {
             input_hash: None,
             inputs: None,
             facts: None,
-            truncated: false,
         }
     }
 
@@ -1607,13 +1539,17 @@ mod tests {
         let line = "hot lines: 62 of 112 tool calls traced to a steering line (15 ties, 35 no match)";
         assert!(comment(&p, Some(&h)).contains(line));
         // Not in the text report: the findings carry what it measures.
-        assert!(!super::super::render::text(&p).contains("hot lines"));
+        assert!(!super::super::render::text(&p, None).contains("hot lines"));
     }
 
-    /// `go tool pprof` reads the labels and sample types (needs Go).
+    /// `go tool pprof` reads the labels and sample types. Skipped (with a note) without Go.
     #[test]
-    #[ignore]
     fn go_tool_pprof_reads_it() {
+        let go_ok = std::process::Command::new("go").arg("version").output().is_ok_and(|o| o.status.success());
+        if !go_ok {
+            eprintln!("go_tool_pprof_reads_it: skipped, `go version` does not run");
+            return;
+        }
         let f = fx();
         let mut attrib = Attribution::default();
         attrib.lines.insert(("CLAUDE.md".into(), 3, "main".into()), LineHits { reads: 5, ..Default::default() });

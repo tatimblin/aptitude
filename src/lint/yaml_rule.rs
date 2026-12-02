@@ -237,20 +237,15 @@ impl YamlRule {
         line: u32,
         group: &dyn Fn(usize) -> Option<&'a str>,
     ) -> Diagnostic {
-        let message = substitute_with(&self.message, group);
+        let message = substitute(&self.message, group);
         let mut d = ctx.diag(self.name, self.layer, item.source.clone(), line, message);
         d.item_id = Some(item.id.clone());
         d
     }
 }
 
-/// Replace `{n}` in `template` with capture group `n` (empty if it did not participate).
-pub fn substitute(template: &str, caps: &Captures) -> String {
-    substitute_with(template, &|n| caps.get(n).map(|m| m.as_str()))
-}
-
 /// Replace `{n}` in `template` with `group(n)` (empty if `None`).
-fn substitute_with<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> String {
+fn substitute<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> String {
     static PLACEHOLDER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = PLACEHOLDER.get_or_init(|| Regex::new(r"\{(\d+)\}").unwrap());
     re.replace_all(template, |c: &Captures| {

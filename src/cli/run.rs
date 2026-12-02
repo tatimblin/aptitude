@@ -367,7 +367,7 @@ fn build_plan(ctx: &RunContext, sel: &Selected) -> Result<RunPlan> {
                 &skill.name,
                 prompts.len(),
                 tplan.runs,
-                g.ctx.cfg.confirm_runs,
+                g.ctx.trigger().confirm_runs,
                 args.model.as_deref(),
             );
             row.reused = reused;
@@ -431,7 +431,7 @@ fn execute_selection(ctx: &RunContext, mut sel: Selected, header: Option<String>
             .filter(|r| g.files.iter().any(|f| f.skill.name == r.name))
             .map(|r| r.runs)
             .sum();
-        g.ctx.cfg.max_runs = u32::try_from(first + left).unwrap_or(u32::MAX);
+        g.ctx.config.trigger.max_runs = u32::try_from(first + left).unwrap_or(u32::MAX);
         let settings = trigger_settings(args, &g.config, &g.ctx.root);
         let o = triggers::run(&g.ctx, &g.files, &settings, &LiveTriggerRunner)?;
         outcome = Some(match outcome {
@@ -555,9 +555,14 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
     let cwd = std::env::current_dir()?;
     let start = args.path.first().map(|p| cwd.join(p)).unwrap_or_else(|| cwd.clone());
     let root = project_root_of(&start);
-    let (lint_cfg, cfg_path) = crate::lint::LintConfig::discover(&root)?;
-    let (config, _) = load_or_discover_config(&root, args.config.as_deref())?;
-    let model = crate::steering::build(&root, &crate::cli::steering_config(&root, &lint_cfg.steering))?;
+    // `prune:`, `steering:` and `stats:` come from the project's file; the run settings from
+    // `--config` when given.
+    let project = Config::find(&root)?;
+    let config = match args.config.as_deref() {
+        Some(path) => Config::load(path)?,
+        None => project.clone(),
+    };
+    let model = crate::steering::build(&root, &project.steering_config(&root))?;
     let item = variant::resolve_target(&model, &root, &cwd, target)?;
     let selection = match args.path.first() {
         None => variant::Selection::Covering,
@@ -575,10 +580,10 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
         }
     };
     let opts = variant::VariantOptions {
-        runs: args.runs.unwrap_or(lint_cfg.prune.runs),
+        runs: args.runs.unwrap_or(project.prune.runs),
         cli: args.settings(),
         config: config.clone(),
-        stats: crate::stats::StatsConfig::load(cfg_path.as_deref())?,
+        stats: project.stats()?,
         persist: config.ledger,
         selection,
     };
@@ -621,12 +626,12 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
 /// Load config from explicit path or discover from directory. A config file that exists
 /// but can't be parsed is an error.
 fn load_or_discover_config(start_dir: &Path, explicit_path: Option<&Path>) -> Result<(Config, Option<PathBuf>)> {
-    match explicit_path {
-        Some(path) => Config::load(path).map(|(c, d)| (c, Some(d))),
-        None => Ok(Config::try_discover(start_dir)?
-            .map(|(c, d)| (c, Some(d)))
-            .unwrap_or_else(|| (Config::default(), None))),
-    }
+    let config = match explicit_path {
+        Some(path) => Config::load(path)?,
+        None => Config::find(start_dir)?,
+    };
+    let dir = config.dir();
+    Ok((config, dir))
 }
 
 /// The project root a test belongs to (where its runs are recorded).
@@ -854,7 +859,9 @@ pub fn analyze_session(
     println!("Agent: {}", agent_type.as_str());
     println!();
 
-    let tool_calls = harness.parse_session_file(Some(agent_type), session_path)?;
+    // The session log, decoded once.
+    let trace = harness.parse_session_trace(Some(agent_type), session_path)?;
+    let tool_calls = trace.tool_calls()?;
     println!("Found {} tool calls", tool_calls.len());
     println!();
     for call in &tool_calls {
@@ -868,7 +875,7 @@ pub fn analyze_session(
 
     // Stdout and the change set are not available in analyze mode; the workdir comes
     // from the session's `cwd`.
-    let workdir = session_cwd(session_path);
+    let workdir = trace.cwd().map(PathBuf::from);
     let grading_agent = harness.get_agent(agent_type);
     let results =
         run_yaml_test_for_agent(&test, &tool_calls, &None, grading_agent, workdir.as_deref(), None, grading_agent.map(|a| a.as_ref()));
@@ -879,21 +886,11 @@ pub fn analyze_session(
     let allowed = test_opts.run_settings().allowed_tools.unwrap_or_default();
     let ev = crate::evidence::analyze(crate::evidence::EvidenceInput {
         calls: &tool_calls,
-        session_log: Some(session_path),
+        trace: (agent_type == AgentType::Claude).then_some(&trace),
         workdir: workdir.as_deref(),
         skills: &skills,
         allowed_tools: &allowed,
     });
     print_evidence(&ev, reports.iter().all(|r| r.passed));
     Ok(i32::from(!print_results(&reports)))
-}
-
-/// The `cwd` of the first JSONL line in a session log that has one.
-fn session_cwd(session_path: &Path) -> Option<PathBuf> {
-    use std::io::BufRead;
-    let file = std::fs::File::open(session_path).ok()?;
-    std::io::BufReader::new(file).lines().map_while(Result::ok).filter(|line| line.contains("\"cwd\"")).find_map(|line| {
-        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
-        value.get("cwd")?.as_str().map(PathBuf::from)
-    })
 }

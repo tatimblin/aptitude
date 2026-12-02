@@ -16,12 +16,12 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context};
 
-use super::detect::{analyze, builtins_in, scan_log, RunEvidence};
+use super::detect::{analyze_trace, builtins_in, RunEvidence};
 use super::prompts::TriggerPrompts;
 use super::report::{PromptKind, PromptReport, Rate, SkillReport, TriggerReport};
 use super::skills::TriggerSkill;
 use crate::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig};
-use crate::ledger::{RunRecord, Usage};
+use crate::ledger::{RunFacts, RunRecord, Usage};
 use crate::workspace::SlotDir;
 
 /// Most agent runs executed at once.
@@ -50,14 +50,9 @@ impl TriggerPlan {
         self.prompt_count() as u64 * self.runs as u64
     }
 
-    /// One-line plan, e.g. `Running 48 runs (16 prompts × 3) for volo-sports…`.
-    pub fn describe(&self) -> String {
-        self.describe_with(&Reuse::default())
-    }
-
     /// One-line plan counting `reuse`, e.g. `Running 40 runs (16 prompts × 3; 8 reused from
     /// the ledger) for volo-sports…`.
-    pub fn describe_with(&self, reuse: &Reuse) -> String {
+    pub fn describe(&self, reuse: &Reuse) -> String {
         let names: Vec<&str> = self.skills.iter().map(|(s, _)| s.name.as_str()).collect();
         let reused = reuse.reused_runs(self);
         let note = match reused {
@@ -73,13 +68,8 @@ impl TriggerPlan {
         )
     }
 
-    /// Refuse a plan over the spend cap.
-    pub fn check_budget(&self, max_runs: u32) -> anyhow::Result<()> {
-        self.check_budget_with(max_runs, &Reuse::default())
-    }
-
     /// Refuse a plan whose new runs (reused ones do not count) are over the spend cap.
-    pub fn check_budget_with(&self, max_runs: u32, reuse: &Reuse) -> anyhow::Result<()> {
+    pub fn check_budget(&self, max_runs: u32, reuse: &Reuse) -> anyhow::Result<()> {
         let total = self.total_runs() - reuse.reused_runs(self);
         if total > max_runs as u64 {
             bail!(
@@ -112,7 +102,7 @@ pub struct TriggerRunOptions {
     /// (`trigger.confirm_runs`); 0 disables the confirmation pass.
     pub confirm_runs: u32,
     /// Spend cap over both passes (0 = none). The first pass is checked by
-    /// [`TriggerPlan::check_budget_with`]; confirmation runs past the cap are skipped.
+    /// [`TriggerPlan::check_budget`]; confirmation runs past the cap are skipped.
     pub max_runs: u32,
     /// Append one [`crate::ledger::RunRecord`] per run here (`None`: no ledger).
     pub ledger: Option<crate::ledger::LedgerTarget>,
@@ -223,9 +213,9 @@ impl<'a> LedgerCtx<'a> {
     fn new(plan: &TriggerPlan, opts: &'a TriggerRunOptions, keys: HashMap<PromptId, String>) -> Option<Self> {
         let target = opts.ledger.as_ref()?;
         let root = &target.root;
-        let loc = crate::lint::LintConfig::discover(root)
+        let loc = crate::config::Config::find(root)
             .ok()
-            .map(|(cfg, p)| super::PromptsLocation::from_config(p.as_deref(), root, &cfg.trigger.prompts));
+            .map(|cfg| super::PromptsLocation::from_config(cfg.file(), root, &cfg.trigger.prompts));
         let test_paths = plan
             .skills
             .iter()
@@ -241,26 +231,16 @@ impl<'a> LedgerCtx<'a> {
         let (skill, _) = &plan.skills[job.skill];
         let should = job.kind == PromptKind::Should;
         let ev = &run.evidence;
+        let arm = crate::ledger::Arm::Trigger { skill: skill.name.clone(), expect: expect_label(job.kind).into() };
+        let key = self.keys.get(&(job.skill, job.kind, job.prompt)).cloned().unwrap_or_default();
         let record = RunRecord {
-            v: crate::ledger::VERSION,
-            ts: crate::evidence::now_secs(),
-            source: self.target.source.clone(),
-            test_path: self.test_paths[job.skill].clone(),
-            test_name: skill.name.clone(),
-            arm: crate::ledger::Arm::Trigger { skill: skill.name.clone(), expect: expect_label(job.kind).into() },
-            steering_hash: self.keys.get(&(job.skill, job.kind, job.prompt)).cloned().unwrap_or_default(),
-            model,
             session_log: run.session_log.clone(),
             passed: ev.triggered == should,
-            assertions: Vec::new(),
             skill_invoked: Some(ev.triggered),
             skills_invoked: ev.skills_invoked.clone(),
-            tokens: Some(ev.tokens),
             usage: Some(run.usage),
-            input_hash: None,
-            inputs: None,
-            facts: run.session_log.as_deref().and_then(crate::ledger::RunFacts::from_session),
-            truncated: false,
+            facts: run.facts.clone(),
+            ..RunRecord::new(&self.target.source, self.test_paths[job.skill].clone(), skill.name.clone(), arm, key, model)
         };
         if let Some(w) = crate::ledger::append_record(&self.target.root, &record) {
             eprintln!("warning: {w}");
@@ -288,13 +268,17 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    /// A reused ledger run: the evidence from the record, the listing from its session log
+    /// A view of a reused ledger record: the evidence from the record, the listing (and,
+    /// for records without facts, the model id) from its main session log, decoded once,
     /// when the log still exists (else assumed listed, since the log is gone).
     fn from_record(id: PromptId, name: &str, r: &RunRecord) -> RunResult {
-        let listed = match r.session_log.as_deref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(log) => scan_log(&log).listed,
+        let log = r.session_log.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+        let trace = log.map(|l| crate::trace::decode_claude(&l, Some(&[])));
+        let listed = match &trace {
+            Some(t) => t.listed(),
             None => vec![name.to_string()],
         };
+        let model_id = r.facts.as_ref().and_then(|f| f.model_id.clone()).or_else(|| trace?.meta.model_id);
         RunResult {
             skill: id.0,
             kind: id.1,
@@ -303,11 +287,11 @@ impl RunResult {
                 triggered: r.skill_invoked.unwrap_or(false),
                 skills_invoked: r.skills_invoked.clone(),
                 listed,
-                tokens: r.tokens.unwrap_or(0),
+                tokens: r.raw_tokens().unwrap_or(0),
                 max_turns_reached: false,
             }),
             usage: r.usage.unwrap_or_default(),
-            model_id: r.model_id(),
+            model_id,
             reused: true,
         }
     }
@@ -320,12 +304,14 @@ struct Job {
     prompt: usize,
 }
 
-/// What [`run_once`] returns.
+/// What [`run_once`] returns: everything read from the run's session, decoded once.
 struct RunOutput {
     evidence: RunEvidence,
     usage: Usage,
     model_id: Option<String>,
     session_log: Option<PathBuf>,
+    /// The ledger record's facts.
+    facts: Option<RunFacts>,
 }
 
 /// Every prompt in plan order.
@@ -439,7 +425,7 @@ pub fn execute(
     // single miss is not reported as a property of the prompt. Older ledger runs of the
     // prompt are reused first.
     let (confirm, skipped, confirm_reused) =
-        confirm_jobs_with(plan, &results, opts.confirm_runs, opts.max_runs, first_new, &reuse);
+        confirm_jobs(plan, &results, opts.confirm_runs, opts.max_runs, first_new, &reuse);
     results.extend(confirm_reused);
     if !confirm.is_empty() {
         let agent = harness.get_agent(AgentType::Claude).context("claude agent not registered")?;
@@ -481,58 +467,25 @@ fn run_jobs(
     total: usize,
     on_done: &(dyn Fn(usize, usize) + Sync),
 ) -> Vec<RunResult> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(offset);
-    let results: Mutex<Vec<Option<RunResult>>> = Mutex::new(vec![None; jobs.len()]);
     let workers = match opts.parallel {
         0 => MAX_PARALLEL,
         n => n,
-    }
-    .min(jobs.len());
-
-    std::thread::scope(|scope| {
-        for slot in 0..workers {
-            let (next, done, results) = (&next, &done, &results);
-            scope.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some(job) = jobs.get(i) else { break };
-                let (skill, _) = &plan.skills[job.skill];
-                let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
-                let out = slots
-                    .get(job.skill, slot)
-                    .and_then(|ws| run_once(harness, &ws, skill, prompt, opts));
-                if let (Some(l), Ok(o)) = (ledger, &out) {
-                    l.record(plan, job, o, opts.model.clone());
-                }
-                let (outcome, usage, model_id) = match out {
-                    Ok(o) => (Ok(o.evidence), o.usage, o.model_id),
-                    Err(e) => (Err(format!("{e:#}")), Usage::default(), None),
-                };
-                results.lock().unwrap()[i] = Some(RunResult {
-                    skill: job.skill,
-                    kind: job.kind,
-                    prompt: job.prompt,
-                    outcome,
-                    usage,
-                    model_id,
-                    reused: false,
-                });
-                on_done(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            });
+    };
+    crate::run::parallel_map(jobs, workers, |slot, job| {
+        let (skill, _) = &plan.skills[job.skill];
+        let prompt = prompt_text(plan, job.skill, job.kind, job.prompt);
+        let out = slots.get(job.skill, slot).and_then(|ws| run_once(harness, &ws, skill, prompt, opts));
+        if let (Some(l), Ok(o)) = (ledger, &out) {
+            l.record(plan, job, o, opts.model.clone());
         }
-    });
-
-    results.into_inner().unwrap().into_iter().flatten().collect()
-}
-
-/// [`confirm_jobs_with`] without ledger reuse, the whole cap left for confirmation.
-#[cfg(test)]
-fn confirm_jobs(plan: &TriggerPlan, first: &[RunResult], confirm_runs: u32, max_runs: u32) -> (Vec<Job>, u32) {
-    let (jobs, skipped, _) = confirm_jobs_with(plan, first, confirm_runs, max_runs, first.len(), &Reuse::default());
-    (jobs, skipped)
+        let (outcome, usage, model_id) = match out {
+            Ok(o) => (Ok(o.evidence), o.usage, o.model_id),
+            Err(e) => (Err(format!("{e:#}")), Usage::default(), None),
+        };
+        on_done(done.fetch_add(1, Ordering::SeqCst) + 1, total);
+        RunResult { skill: job.skill, kind: job.kind, prompt: job.prompt, outcome, usage, model_id, reused: false }
+    })
 }
 
 /// The confirmation runs: `confirm_runs` more runs of every prompt whose first-pass runs
@@ -541,7 +494,7 @@ fn confirm_jobs(plan: &TriggerPlan, first: &[RunResult], confirm_runs: u32, max_
 /// first. With `max_runs` > 0, prompts whose new runs would exceed it (counting the
 /// `first_new` runs of the first pass) are skipped. Returns the jobs, the number of prompts
 /// skipped and the reused results.
-fn confirm_jobs_with(
+fn confirm_jobs(
     plan: &TriggerPlan,
     first: &[RunResult],
     confirm_runs: u32,
@@ -619,26 +572,30 @@ fn run_once(
         .with_env(opts.env.iter().cloned());
     // A max-turns stop exits 1 but still writes the log; the adapter only fails when the
     // log is missing.
-    let out = harness.execute(Some(AgentType::Claude), prompt, config)?;
-    let log_path = out.session_log_path.context("run produced no session log")?;
-    let log = std::fs::read_to_string(&log_path)
-        .with_context(|| format!("Failed to read {}", log_path.display()))?;
-    let evidence = evidence(&out.result.tool_calls, &log, &skill.name, out.exit_code)?;
-    let usage = Usage::from_session(&log_path).unwrap_or_else(|| Usage::from_log(&log));
-    let model_id = crate::ledger::model_of_log(&log);
-    Ok(RunOutput { evidence, usage, model_id, session_log: Some(log_path) })
+    let (raw, trace) = harness.execute_trace(Some(AgentType::Claude), prompt, config)?;
+    let calls = trace.tool_calls()?;
+    let log_path = raw.session_log_path.context("run produced no session log")?;
+    let evidence = evidence(&calls, &trace, &skill.name, raw.exit_code)?;
+    Ok(RunOutput {
+        evidence,
+        usage: trace.usage(),
+        model_id: trace.model_id().map(str::to_string),
+        session_log: Some(log_path),
+        facts: Some(RunFacts::from_trace(&trace, &calls)),
+    })
 }
 
-/// A run's evidence, or an error when the agent failed: a non-zero exit code is a normal
-/// stop only with a `max_turns_reached` attachment in the log (FACTS section 1); anything
-/// else is an error (excluded from rates), never "not triggered".
+/// A run's evidence from its decoded session, or an error when the agent failed: a
+/// non-zero exit code is a normal stop only with a `max_turns_reached` attachment in the log
+/// (FACTS section 1); anything else is an error (excluded from rates), never "not
+/// triggered".
 pub fn evidence(
     calls: &[crate::parser::ToolCall],
-    log: &str,
+    trace: &crate::trace::Trace,
     name: &str,
     exit_code: Option<i32>,
 ) -> anyhow::Result<RunEvidence> {
-    let ev = analyze(calls, log, name);
+    let ev = analyze_trace(calls, trace, name);
     match exit_code {
         Some(code) if code != 0 && !ev.max_turns_reached => {
             bail!("agent exited with code {code} without reaching max turns")
@@ -813,12 +770,12 @@ mod tests {
     fn budget_and_description() {
         let p = plan(8, 8, 3, 1);
         assert_eq!(p.total_runs(), 48);
-        assert_eq!(p.describe(), "Running 48 runs (16 prompts × 3) for k0…");
-        assert!(p.check_budget(60).is_ok());
-        assert!(p.check_budget(48).is_ok());
+        assert_eq!(p.describe(&Reuse::default()), "Running 48 runs (16 prompts × 3) for k0…");
+        assert!(p.check_budget(60, &Reuse::default()).is_ok());
+        assert!(p.check_budget(48, &Reuse::default()).is_ok());
         let two = plan(8, 8, 3, 2);
         assert_eq!(two.total_runs(), 96);
-        let err = two.check_budget(60).unwrap_err().to_string();
+        let err = two.check_budget(60, &Reuse::default()).unwrap_err().to_string();
         assert!(err.contains("96") && err.contains("60") && err.contains("trigger.max_runs"), "{err}");
         assert_eq!(jobs(&two).len(), 96);
     }
@@ -876,16 +833,16 @@ mod tests {
         first[2] = r(PromptKind::ShouldNot, 1, ev(true));
         first[0] = r(PromptKind::Should, 0, Err("boom".into()));
 
-        let (jobs, skipped) = confirm_jobs(&p, &first, 2, 0);
+        let (jobs, skipped, _) = confirm_jobs(&p, &first, 2, 0, first.len(), &Reuse::default());
         let keys: Vec<(PromptKind, usize)> = jobs.iter().map(|j| (j.kind, j.prompt)).collect();
         assert_eq!(
             keys,
             [(PromptKind::Should, 1), (PromptKind::Should, 1), (PromptKind::ShouldNot, 1), (PromptKind::ShouldNot, 1)]
         );
         assert_eq!(skipped, 0);
-        assert!(confirm_jobs(&p, &first, 0, 0).0.is_empty(), "0 disables");
+        assert!(confirm_jobs(&p, &first, 0, 0, first.len(), &Reuse::default()).0.is_empty(), "0 disables");
         // Cap: 12 first-pass runs, cap 14 leaves room for one prompt's 2 reruns.
-        let (jobs, skipped) = confirm_jobs(&p, &first, 2, 14);
+        let (jobs, skipped, _) = confirm_jobs(&p, &first, 2, 14, first.len(), &Reuse::default());
         assert_eq!((jobs.len(), skipped), (2, 1));
 
         // The reruns confirm s1 (missed again twice: 2/5, a majority miss) and clear n1.
@@ -908,12 +865,49 @@ mod tests {
         assert_eq!(s.confirmed_misses(PromptKind::ShouldNot), 0);
     }
 
+    /// A subagent's own skill listing and max-turns stop are not the main agent's: the
+    /// trigger evidence reads the main log's only.
+    #[test]
+    fn subagent_listing_and_max_turns_are_ignored() {
+        use serde_json::json;
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("s1.jsonl");
+        let listing = |names: &[&str]| json!({"type":"attachment","attachment":{"type":"skill_listing","names":names}});
+        let lines = [
+            json!({"type":"user","cwd":"/w","message":{"role":"user","content":"greet"}}),
+            listing(&["k0"]),
+            json!({"type":"assistant","cwd":"/w","message":{"id":"m1","model":"claude-sonnet-5-5","role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":"Agent","input":{"prompt":"x"}}]}}),
+            json!({"type":"user","cwd":"/w","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}}),
+        ];
+        let text = |ls: &[serde_json::Value]| ls.iter().map(|l| l.to_string() + "\n").collect::<String>();
+        std::fs::write(&main, text(&lines)).unwrap();
+        let sub = d.path().join("s1/subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_lines = [
+            json!({"type":"user","isSidechain":true,"message":{"role":"user","content":"x"}}),
+            listing(&["other-skill"]),
+            json!({"type":"attachment","attachment":{"type":"max_turns_reached","maxTurns":1,"turnCount":2}}),
+        ];
+        std::fs::write(sub.join("agent-a1.jsonl"), text(&sub_lines)).unwrap();
+
+        let trace = crate::trace::read_claude(&main, std::time::Duration::ZERO).unwrap();
+        assert!(trace.events.iter().any(|e| matches!(e, crate::trace::Event::MaxTurns { file: 1 })), "the subagent log was decoded");
+        let calls = trace.tool_calls().unwrap();
+        let ev = evidence(&calls, &trace, "k0", Some(0)).unwrap();
+        assert_eq!(ev.listed, ["k0"]);
+        assert!(!ev.max_turns_reached);
+        // The subagent's max-turns stop does not make the main agent's exit 1 a normal stop.
+        assert!(evidence(&calls, &trace, "k0", Some(1)).is_err());
+    }
+
     #[test]
     fn nonzero_exit_without_max_turns_is_an_error() {
         let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-2.1.332/skills");
         let load = |f: &str| {
             let p = fx.join(f);
-            (crate::parser::parse_jsonl_file(&p).unwrap(), std::fs::read_to_string(&p).unwrap())
+            let trace = crate::trace::read_claude(&p, std::time::Duration::ZERO).unwrap();
+            (trace.tool_calls().unwrap(), trace)
         };
         let (calls, log) = load("invoke.jsonl");
         assert!(evidence(&calls, &log, "demo-greeter", Some(0)).unwrap().triggered);
@@ -921,7 +915,7 @@ mod tests {
         let err = evidence(&calls, &log, "demo-greeter", Some(1)).unwrap_err().to_string();
         assert!(err.contains("exited with code 1"), "{err}");
         // A crashed run that never got to the skill is an error too, not "not triggered".
-        assert!(evidence(&[], "", "demo-greeter", Some(137)).is_err());
+        assert!(evidence(&[], &crate::trace::Trace::default(), "demo-greeter", Some(137)).is_err());
 
         // Exit 1 with the max-turns attachment is a normal stop.
         let (calls, log) = load("invoke-max-turns.jsonl");
@@ -936,7 +930,7 @@ mod tests {
                 skill: 0,
                 kind: PromptKind::Should,
                 prompt: 0,
-                outcome: evidence(&[], "", "k0", Some(1)).map_err(|e| e.to_string()),
+                outcome: evidence(&[], &crate::trace::Trace::default(), "k0", Some(1)).map_err(|e| e.to_string()),
                 usage: Usage::default(),
                 model_id: None,
                 reused: false,
@@ -1010,14 +1004,14 @@ mod tests {
         let ctx = LedgerCtx::new(&p, &opts, keys.clone()).unwrap();
         let ev = RunEvidence { triggered: true, skills_invoked: vec!["k0".into()], tokens: 7, ..Default::default() };
         let usage = Usage { input: 3, output: 4, ..Default::default() };
-        let out = RunOutput { evidence: ev, usage, model_id: None, session_log: None };
+        let out = RunOutput { evidence: ev, usage, model_id: None, session_log: None, facts: None };
         ctx.record(&p, &Job { skill: 0, kind: PromptKind::ShouldNot, prompt: 0 }, &out, opts.model.clone());
         let recs = crate::ledger::read(&root);
         assert_eq!(recs.len(), 1);
         let r = &recs[0];
         assert_eq!(r.arm, crate::ledger::Arm::Trigger { skill: "k0".into(), expect: "should_not".into() });
         assert!(!r.passed, "triggered on a should-not prompt");
-        assert_eq!((r.skill_invoked, r.tokens, r.source.as_str()), (Some(true), Some(7), "trigger"));
+        assert_eq!((r.skill_invoked, r.tokens, r.source.as_str()), (Some(true), None, "trigger"));
         assert_eq!(r.test_path, PathBuf::from("skills/k0/SKILL.md"));
         assert_eq!(r.steering_hash, keys[&(0, PromptKind::ShouldNot, 0)]);
         assert_eq!(r.usage, Some(usage));
@@ -1030,7 +1024,7 @@ mod tests {
         assert_eq!(reuse.available((0, PromptKind::Should, 0)), 0);
         assert_eq!(reuse.reused_runs(&p), 1);
         assert_eq!(Reuse::find(&p, &opts).reused_runs(&p), 0, "reuse off");
-        let d = p.describe_with(&reuse);
+        let d = p.describe(&reuse);
         assert!(d.starts_with("Running 1 runs (2 prompts × 1; 1 reused from the ledger)"), "{d}");
         let (warm, first, repeats) = phases(&p, &reuse);
         assert_eq!((warm.len(), first.len(), repeats.len()), (1, 0, 0));
@@ -1096,7 +1090,6 @@ mod tests {
             input_hash: None,
             inputs: None,
             facts: None,
-            truncated: false,
         }
     }
 
@@ -1118,7 +1111,7 @@ mod tests {
         assert_eq!(reuse.reused_runs(&p), 2);
         let (warm, first, repeats) = phases(&p, &reuse);
         assert_eq!(warm.len() + first.len() + repeats.len(), 7);
-        assert!(p.check_budget_with(7, &reuse).is_ok() && p.check_budget_with(6, &reuse).is_err());
+        assert!(p.check_budget(7, &reuse).is_ok() && p.check_budget(6, &reuse).is_err());
     }
 
     #[test]
@@ -1129,11 +1122,11 @@ mod tests {
         let reuse = Reuse::from_records(&p, &keys, &[trigger_rec("should", true), trigger_rec("should", false)]);
         let first = reused_results(&p, &reuse, 0, 1);
         assert!(!first[0].outcome.as_ref().unwrap().triggered);
-        let (jobs, skipped, old) = confirm_jobs_with(&p, &first, 2, 0, 0, &reuse);
+        let (jobs, skipped, old) = confirm_jobs(&p, &first, 2, 0, 0, &reuse);
         assert_eq!((jobs.len(), skipped, old.len()), (1, 0, 1));
         assert!(old[0].reused && old[0].outcome.as_ref().unwrap().triggered);
         // No new runs left under the cap: the prompt is skipped and nothing is reused.
-        let (jobs, skipped, old) = confirm_jobs_with(&p, &first, 2, 1, 1, &reuse);
+        let (jobs, skipped, old) = confirm_jobs(&p, &first, 2, 1, 1, &reuse);
         assert_eq!((jobs.len(), skipped, old.len()), (0, 1, 0));
     }
 

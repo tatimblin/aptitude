@@ -23,13 +23,12 @@
 //! appended. The model is resolved as for a plain run (CLI, then test, then config
 //! `defaults:`); when none is set, records of any model are reused and the report says which.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::AgentOptions;
 use crate::config::{Config, RunSettings};
 use crate::execute::{execute_test_with_options, RunOptions};
 use crate::experiment::{coverage, edit};
@@ -40,7 +39,8 @@ use crate::steering::{Item, Load, SourceKind, SteeringModel, TestRef};
 use crate::workspace::Transform;
 use crate::yaml::{Assertion, ContextEntry, Test, TestOptions};
 
-pub use crate::ledger::AssertionResult;
+pub use super::store::{inputs, resolved_settings, Reused, Steering, Store};
+pub use crate::ledger::{AssertionResult, RunRecord};
 
 /// `source` of the ledger records `run` writes.
 pub const SOURCE: &str = "run";
@@ -118,71 +118,6 @@ impl Runner for LiveRunner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Run records and the ledger
-// ---------------------------------------------------------------------------
-
-/// The part of one run the comparison needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRecord {
-    /// Every assertion passed.
-    pub passed: bool,
-    pub assertions: Vec<AssertionResult>,
-    /// Session tokens (deduplicated by message id), when the log was readable.
-    pub tokens: Option<u64>,
-    /// Whether an installed skill was invoked (`None`: not recorded or not applicable).
-    #[serde(default)]
-    pub skill_invoked: Option<bool>,
-}
-
-impl RunRecord {
-    /// Summarize a report (reads its session log for the token count).
-    pub fn from_report(report: &TestReport) -> Self {
-        let tokens = read_log(report).map(|log| crate::trigger::session_tokens(&log));
-        RunRecord {
-            passed: report.passed(),
-            assertions: report
-                .assertions
-                .iter()
-                .map(|a| AssertionResult { id: a.id.clone(), passed: a.passed })
-                .collect(),
-            tokens,
-            skill_invoked: None,
-        }
-    }
-
-    fn from_ledger(r: &ledger::RunRecord) -> Self {
-        RunRecord { passed: r.passed, assertions: r.assertions.clone(), tokens: r.tokens, skill_invoked: r.skill_invoked }
-    }
-
-    fn assertion_passed(&self, id: &str) -> bool {
-        self.assertions.iter().any(|a| a.id == id && a.passed)
-    }
-}
-
-fn read_log(report: &TestReport) -> Option<String> {
-    report.session_log_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
-}
-
-/// `skill` params of `Skill` tool calls in a session log, in order.
-pub fn skills_in_log(log: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in log.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-            continue;
-        }
-        for c in v["message"]["content"].as_array().into_iter().flatten() {
-            if c["type"] == "tool_use" && c["name"] == "Skill" {
-                if let Some(s) = c["input"]["skill"].as_str() {
-                    out.push(s.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Names of the skills a test's `context:` installs (`.claude/skills/<name>`).
 fn context_skills(opts: &TestOptions) -> Vec<String> {
     let mut out = Vec::new();
@@ -200,163 +135,6 @@ fn context_skills(opts: &TestOptions) -> Vec<String> {
         }
     }
     out
-}
-
-/// What a test's runs see, for matching ledger records: the resolved settings, the resolved
-/// model (`None` = nothing set anywhere), the hashed steering content (the older
-/// `steering_hash`, which covers the whole test file) and the [`ledger::Inputs`] parts that
-/// do not depend on the model.
-#[derive(Debug, Clone)]
-pub struct Steering {
-    settings: AgentOptions,
-    content: Vec<u8>,
-    /// `prompt`, `fixture`, `context` of [`ledger::Inputs`].
-    parts: [String; 3],
-    /// Agent, `git:`, `template:` (hashed into `settings` with the resolved settings).
-    extra: String,
-}
-
-impl Steering {
-    /// The steering of `test` (at `test_path`) run with `settings`.
-    pub fn new(test: &Test, test_path: &Path, test_opts: &TestOptions, settings: AgentOptions) -> Self {
-        let (fixture, context) = ledger::input_parts(test_path, test_opts);
-        let extra = format!("agent:{:?} git:{:?} template:{:?}", test.agent, test_opts.git, test_opts.template);
-        Steering {
-            content: ledger::steering_content(test_path, test_opts),
-            settings,
-            parts: [ledger::content_hash(&["prompt", &test.prompt], &[]), fixture, context],
-            extra,
-        }
-    }
-
-    /// The resolved model.
-    pub fn model(&self) -> Option<&str> {
-        self.settings.model.as_deref()
-    }
-
-    fn settings_for(&self, model: Option<&str>) -> AgentOptions {
-        let mut s = self.settings.clone();
-        s.model = model.map(str::to_string);
-        s
-    }
-
-    /// 8 hex chars of [`steering_hash`] for a run with `model`.
-    pub fn hash(&self, model: Option<&str>) -> String {
-        format!("{:08x}", ledger::hash_with(&self.settings_for(model), &self.content))
-    }
-
-    /// What a run with `model` sees, in parts.
-    pub fn inputs(&self, model: Option<&str>) -> ledger::Inputs {
-        let settings = format!("settings:{:?} {}", self.settings_for(model), self.extra);
-        ledger::Inputs {
-            prompt: self.parts[0].clone(),
-            fixture: self.parts[1].clone(),
-            context: self.parts[2].clone(),
-            settings: ledger::content_hash(&[&settings], &[]),
-        }
-    }
-
-    /// Whether `r` ran this steering version (`input_hash` for v3 records, `steering_hash`
-    /// for older ones), whatever its model.
-    pub fn same_version(&self, r: &ledger::RunRecord) -> bool {
-        match &r.input_hash {
-            Some(i) => *i == self.inputs(r.model.as_deref()).hash(),
-            None => r.steering_hash == self.hash(r.model.as_deref()),
-        }
-    }
-
-    /// Whether ledger record `r` is a run of this steering: same model and hash when a model
-    /// is resolved; any model, with the hash that model gives, when none is. A v3 record
-    /// matches on `input_hash` (what the agent saw), provided its session log is still
-    /// there to evaluate the current assertions on, or its stored results are for the
-    /// current test file (same `steering_hash`). Older records match on `steering_hash`.
-    fn matches(&self, r: &ledger::RunRecord, memo: &mut HashMap<Option<String>, (String, String)>) -> bool {
-        if let Some(m) = self.model() {
-            if r.model.as_deref() != Some(m) {
-                return false;
-            }
-        }
-        let (h, input) = memo
-            .entry(r.model.clone())
-            .or_insert_with(|| (self.hash(r.model.as_deref()), self.inputs(r.model.as_deref()).hash()));
-        match &r.input_hash {
-            Some(i) => i == input && (&r.steering_hash == h || r.session_log.as_deref().is_some_and(Path::is_file)),
-            None => &r.steering_hash == h,
-        }
-    }
-}
-
-/// A reused ledger run with the command and model that made it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reused {
-    pub record: RunRecord,
-    pub source: String,
-    pub model: Option<String>,
-    /// The results are the stored ones (no test to evaluate, or the session log is gone);
-    /// otherwise the current assertions were evaluated on the session log.
-    pub stored: bool,
-}
-
-/// The ledger runs available for reuse. `persist: false` (config `ledger: false`) keeps
-/// everything in memory: nothing is read or written.
-pub struct Store {
-    root: PathBuf,
-    persist: bool,
-    records: Vec<ledger::RunRecord>,
-}
-
-impl Store {
-    /// Open the ledger under `root`.
-    pub fn open(root: &Path, persist: bool) -> Self {
-        Store { root: root.to_path_buf(), persist, records: if persist { ledger::read(root) } else { Vec::new() } }
-    }
-
-    /// The most recent `n` runs of `arm` of `test_path` with `steering`. With `eval`, a run
-    /// whose session log still exists gets the results of the test's current assertions
-    /// evaluated on that log; otherwise its stored results.
-    pub fn runs(&self, test_path: &Path, arm: &Arm, steering: &Steering, n: usize, eval: Option<&LogEval>) -> Vec<Reused> {
-        let mut memo = HashMap::new();
-        let matching: Vec<&ledger::RunRecord> = self
-            .records
-            .iter()
-            .filter(|r| r.test_path == test_path && &r.arm == arm)
-            .filter(|r| steering.matches(r, &mut memo))
-            .collect();
-        let skip = matching.len().saturating_sub(n);
-        matching[skip..]
-            .iter()
-            .map(|r| {
-                let mut record = RunRecord::from_ledger(r);
-                let fresh = eval.zip(r.session_log.as_deref()).and_then(|(e, log)| e.on_log(log, &r.assertions));
-                let stored = fresh.is_none();
-                if let Some(a) = fresh {
-                    record.passed = a.iter().all(|a| a.passed);
-                    record.assertions = a;
-                }
-                Reused { record, source: r.source.clone(), model: r.model.clone(), stored }
-            })
-            .collect()
-    }
-
-    /// Record one run (appended to the ledger when persistent).
-    fn add(&mut self, rec: ledger::RunRecord) -> Result<()> {
-        if self.persist {
-            ledger::append(&self.root, &rec)?;
-        }
-        self.records.push(rec);
-        Ok(())
-    }
-}
-
-/// The run settings a test's runs get, resolved exactly as a plain run does: config
-/// `defaults:` < the test file < the CLI.
-pub fn resolved_settings(config: &Config, test_opts: &TestOptions, cli: &RunSettings) -> AgentOptions {
-    RunSettings::resolve(&config.defaults, &test_opts.run_settings(), cli)
-}
-
-/// What a run of `test` with `settings` sees, in parts (the ledger's `inputs`).
-pub fn inputs(test: &Test, test_path: &Path, test_opts: &TestOptions, settings: &AgentOptions) -> ledger::Inputs {
-    Steering::new(test, test_path, test_opts, settings.clone()).inputs(settings.model.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -755,20 +533,10 @@ pub fn repo_relative(root: &Path, cwd: &Path, p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Lexically drop `.` and resolve `..` components.
+/// Lexically drop `.` and resolve `..` components ([`crate::paths::lexical`]; a `..` above
+/// the start is dropped).
 fn normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    crate::paths::lexical(p).0
 }
 
 fn list_items(items: &[&Item]) -> String {
@@ -1271,40 +1039,39 @@ fn ensure_runs(
     while done < n {
         let batch = (n - done).min(PARALLEL_RUNS);
         progress(&format!("{}: {}, runs {}-{} of {n}", t.test_path.display(), kind.describe(), done + 1, done + batch));
-        let results: Vec<Result<TestReport>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..batch).map(|_| s.spawn(|| runner.run(job))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("agent run panicked")))).collect()
+        let results: Vec<Result<TestReport>> = super::parallel_map(&vec![(); batch], batch, |_, _| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run(job)))
+                .unwrap_or_else(|_| Err(anyhow!("agent run panicked")))
         });
         let mut first_err = None;
         for r in results {
             match r {
                 Ok(report) => {
-                    let rec = RunRecord::from_report(&report);
-                    let invoked = read_log(&report).map(|l| skills_in_log(&l)).unwrap_or_default();
+                    // The session log, decoded once: skills, tokens and facts come from it.
+                    let trace = report
+                        .session_log_path
+                        .as_deref()
+                        .and_then(|p| crate::trace::read_claude(p, std::time::Duration::ZERO).ok());
+                    let invoked = trace.as_ref().map(|t| t.main_skill_calls()).unwrap_or_default();
                     let skill_invoked = (!skills.is_empty())
                         .then(|| invoked.iter().any(|i| skills.iter().any(|s| crate::trigger::skill_matches(i, s))));
                     stats.new_runs += 1;
-                    stats.tokens_used += rec.tokens.unwrap_or(0);
-                    store.add(ledger::RunRecord {
-                        v: ledger::VERSION,
-                        ts: now(),
-                        source: SOURCE.into(),
-                        test_path: t.test_path.clone(),
-                        test_name: t.name.clone(),
-                        arm: arm.clone(),
-                        steering_hash: hash.clone(),
-                        model: model.clone(),
+                    stats.tokens_used += trace.as_ref().map_or(0, |t| ledger::Usage::of_main_log(t).total());
+                    store.add(RunRecord {
                         session_log: report.session_log_path.clone(),
-                        passed: rec.passed,
-                        assertions: rec.assertions,
+                        passed: report.passed(),
+                        assertions: report
+                            .assertions
+                            .iter()
+                            .map(|a| AssertionResult { id: a.id.clone(), passed: a.passed })
+                            .collect(),
                         skill_invoked,
                         skills_invoked: invoked,
-                        tokens: rec.tokens,
                         usage: report.usage,
                         input_hash: Some(inputs.hash()),
                         inputs: Some(inputs.clone()),
-                        facts: report.session_log_path.as_deref().and_then(ledger::RunFacts::from_session),
-                        truncated: false,
+                        facts: trace.as_ref().and_then(ledger::RunFacts::of),
+                        ..RunRecord::new(SOURCE, t.test_path.clone(), t.name.clone(), arm.clone(), hash.clone(), model.clone())
                     })?;
                     done += 1;
                 }
@@ -1318,13 +1085,6 @@ fn ensure_runs(
         }
     }
     Ok(store.runs(&t.test_path, &arm, &setup.steering, n, setup.eval.as_ref()).into_iter().map(|r| r.record).collect())
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1576,11 +1336,6 @@ pub fn item_terms(item: &Item) -> Vec<String> {
     out
 }
 
-/// Every string an assertion of `test` checks (see [`assertion_texts_of`]).
-pub fn assertion_texts(test: &Test) -> Vec<String> {
-    test.assertions.iter().flat_map(assertion_texts_of).collect()
-}
-
 /// Every string assertion `a` checks: tool names, parameter patterns (all call forms and
 /// ordering references), file globs and patterns, `in_agent`, and stdout review text.
 pub fn assertion_texts_of(a: &Assertion) -> Vec<String> {
@@ -1826,12 +1581,18 @@ mod tests {
 
     const CLAUDE_MD: &str = "# slugkit\n\n- Use pnpm.\n- Write clean code.\n";
 
+    #[test]
+    fn normalize_drops_dotdot_above_the_start() {
+        assert_eq!(normalize(Path::new("/a/./b/../c")), Path::new("/a/c"));
+        assert_eq!(normalize(Path::new("/a/../../b")), Path::new("/b"));
+        assert_eq!(normalize(Path::new("../a/./b/..")), Path::new("a"));
+    }
+
     fn rec(passed: bool, asserts: &[(&str, bool)]) -> RunRecord {
         RunRecord {
             passed,
             assertions: asserts.iter().map(|(id, p)| AssertionResult { id: id.to_string(), passed: *p }).collect(),
-            tokens: None,
-            skill_invoked: None,
+            ..RunRecord::new("run", "t".into(), "t".into(), Arm::AsIs, String::new(), None)
         }
     }
 
@@ -2442,26 +2203,14 @@ mod tests {
         };
         let s = setup();
         let rel = PathBuf::from("tests/a/t.aptitude.yaml");
-        let mut rec = ledger::RunRecord {
-            v: ledger::VERSION,
+        let mut rec = RunRecord {
             ts: 1,
-            source: "run".into(),
-            test_path: rel.clone(),
-            test_name: "A".into(),
-            arm: Arm::AsIs,
-            steering_hash: s.hash(None),
-            model: None,
             session_log: Some(log.clone()),
             passed: false,
             assertions: vec![AssertionResult { id: "lists".into(), passed: false }],
-            skill_invoked: None,
-            skills_invoked: vec![],
-            tokens: None,
-            usage: None,
             input_hash: Some(s.inputs(None).hash()),
             inputs: Some(s.inputs(None)),
-            facts: None,
-            truncated: false,
+            ..RunRecord::new("run", rel.clone(), "A".into(), Arm::AsIs, s.hash(None), None)
         };
         let mut store = Store::open(r, true);
         store.add(rec.clone()).unwrap();
@@ -2587,43 +2336,9 @@ mod tests {
             "name: T\nprompt: p\nassertions:\n  - tool: Bash\n    params: { command: \"remind add\" }\n  - tool: [Edit, Write]\n    called: false\n    called_after: { tool: Bash, params: { command: \"make check\" } }\n  - file_read: \"docs/**\"\n  - file_contains: { path: README.md, pattern: \"v0\\\\.5\" }\n  - stdout:\n      review: \"mentions the deadline\"\n",
         );
         let test = crate::yaml::load_test(&p).unwrap();
-        let texts = assertion_texts(&test);
+        let texts: Vec<String> = test.assertions.iter().flat_map(assertion_texts_of).collect();
         for want in ["Bash", "remind add", "Edit", "make check", "docs/**", "README.md", "v0\\.5", "mentions the deadline"] {
             assert!(texts.iter().any(|t| t == want), "{want} missing from {texts:?}");
-        }
-    }
-
-    /// Live: the filler line and the pnpm line of `tests/fixtures/prune` with haiku, 2 runs
-    /// per arm. Needs `claude` installed and logged in.
-    #[test]
-    #[ignore]
-    fn live_variant_fixture() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prune");
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("repo");
-        copy_dir(&src, &root);
-        let root = root.canonicalize().unwrap();
-        let cfg = crate::lint::LintConfig::load(&root.join(".aptitude.yaml")).unwrap();
-        let m = crate::steering::build(&root, &cfg.steering).unwrap();
-        let filler = resolve_target(&m, &root, &root, "CLAUDE.md:4").unwrap().id.clone();
-        let pnpm = resolve_target(&m, &root, &root, "CLAUDE.md:3").unwrap().id.clone();
-        let o = VariantOptions { runs: cfg.prune.runs, persist: true, selection: Selection::Covering, ..opts(2) };
-        let runner = LiveRunner { config: Config::default() };
-        for id in [filler, pnpm] {
-            let r = measure(&m, &root, &id, &o, &runner, &|l| eprintln!("  {l}")).unwrap();
-            eprintln!("{}", render_text(&r));
-        }
-    }
-
-    fn copy_dir(from: &Path, to: &Path) {
-        for e in walkdir::WalkDir::new(from) {
-            let e = e.unwrap();
-            let dest = to.join(e.path().strip_prefix(from).unwrap());
-            if e.file_type().is_dir() {
-                std::fs::create_dir_all(&dest).unwrap();
-            } else {
-                std::fs::copy(e.path(), &dest).unwrap();
-            }
         }
     }
 }

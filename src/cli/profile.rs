@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::lint::LintConfig;
 use crate::profile::collect::{self, Sources};
 use crate::profile::measure::{self, Context};
 use crate::profile::findings::{self, Findings};
@@ -83,8 +82,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         Some(p) => p.canonicalize().unwrap_or_else(|_| p.clone()),
         None => repo_root(&std::env::current_dir()?),
     };
-    let (config, _) = LintConfig::discover(&root)?;
-    let scfg = super::steering_config(&root, &config.steering);
+    let scfg = crate::config::Config::find(&root)?.steering_config(&root);
     let model = steering::build(&root, &scfg)?;
     let skills = steering::discover::skills(&root)?;
     let since = args.since.as_deref().map(collect::parse_since).transpose()?;
@@ -143,7 +141,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         }
         print!("{}", render::files(&profile, &model));
     } else {
-        print!("{}", render::text_with(&profile, found.as_ref()));
+        print!("{}", render::text(&profile, found.as_ref()));
     }
     Ok(0)
 }

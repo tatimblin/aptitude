@@ -101,28 +101,14 @@ impl CacheTtl {
             .collect()
     }
 
-    /// `run.cache_ttl` from the `.aptitude.yaml` found from `start` upward; the default when
-    /// there is no file or no key. A bad value is an error.
-    #[cfg(feature = "yaml")]
-    pub fn discover(start: &std::path::Path) -> Result<CacheTtl> {
-        #[derive(serde::Deserialize, Default)]
-        struct File {
-            #[serde(default)]
-            run: Option<Run>,
+    /// The value named `name` in `run.cache_ttl` (`5m`, `1h` or `default`).
+    pub fn from_name(name: &str) -> Option<CacheTtl> {
+        match name {
+            "5m" => Some(CacheTtl::FiveMinutes),
+            "1h" => Some(CacheTtl::OneHour),
+            "default" => Some(CacheTtl::AgentDefault),
+            _ => None,
         }
-        #[derive(serde::Deserialize, Default)]
-        struct Run {
-            #[serde(default)]
-            cache_ttl: Option<CacheTtl>,
-        }
-        let Some(path) = crate::config::find_config_file(start) else { return Ok(CacheTtl::default()) };
-        let text = std::fs::read_to_string(&path)?;
-        if text.trim().is_empty() {
-            return Ok(CacheTtl::default());
-        }
-        let f: File = serde_yaml::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("{}: run.cache_ttl must be 5m, 1h or default: {e}", path.display()))?;
-        Ok(f.run.and_then(|r| r.cache_ttl).unwrap_or_default())
     }
 }
 
@@ -267,6 +253,12 @@ pub trait Agent: Send + Sync {
     /// Returns tool calls in the agent's native naming convention.
     fn parse_session(&self, result: &RawExecutionResult) -> Result<Vec<ToolCall>>;
 
+    /// Decode the run's session ([`crate::trace::Trace`]), tool names native. By default a
+    /// trace of [`Agent::parse_session`]'s calls; Claude decodes its session log once.
+    fn parse_trace(&self, result: &RawExecutionResult) -> Result<crate::trace::Trace> {
+        Ok(crate::trace::Trace::from_calls(self.name(), &self.parse_session(result)?))
+    }
+
     /// Return the tool name mapping for this agent.
     ///
     /// Maps agent-specific tool names to canonical names.
@@ -351,21 +343,14 @@ mod tests {
         assert_eq!(mapping.to_canonical("Unknown"), "Unknown");
     }
 
-    #[cfg(feature = "yaml")]
     #[test]
-    fn cache_ttl_config() {
-        let d = tempfile::tempdir().unwrap();
-        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::FiveMinutes);
-        let cfg = d.path().join(".aptitude.yaml");
-        std::fs::write(&cfg, "ledger: true\n").unwrap();
-        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::FiveMinutes);
-        std::fs::write(&cfg, "run: { cache_ttl: 1h, max_runs: 5 }\n").unwrap();
-        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::OneHour);
-        std::fs::write(&cfg, "run: { cache_ttl: default }\n").unwrap();
-        assert_eq!(CacheTtl::discover(d.path()).unwrap(), CacheTtl::AgentDefault);
+    fn cache_ttl_names() {
+        for t in [CacheTtl::FiveMinutes, CacheTtl::OneHour, CacheTtl::AgentDefault] {
+            let name = serde_json::to_value(t).unwrap();
+            assert_eq!(CacheTtl::from_name(name.as_str().unwrap()), Some(t), "from_name matches the serde names");
+        }
+        assert_eq!(CacheTtl::from_name("10m"), None);
         assert!(CacheTtl::AgentDefault.env().is_empty());
-        std::fs::write(&cfg, "run: { cache_ttl: 10m }\n").unwrap();
-        assert!(CacheTtl::discover(d.path()).unwrap_err().to_string().contains("5m, 1h or default"));
         // Only names the binary knows; values only when not already exported.
         for (k, v) in CacheTtl::FiveMinutes.env() {
             assert!(CACHE_TTL_VARS.contains(&k.as_str()) && v == "5m");

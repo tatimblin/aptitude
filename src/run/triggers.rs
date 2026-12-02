@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 
-use crate::lint::config::TriggerConfig;
+use crate::config::{Config, TriggerConfig};
 use crate::trigger::{self, PromptsLocation, Thresholds, TriggerPlan, TriggerReport, TriggerRunOptions, TriggerSkill};
 
 /// A skill's trigger file.
@@ -27,8 +27,8 @@ pub struct TriggerFile {
 pub struct TriggerContext {
     /// Project root.
     pub root: PathBuf,
-    /// `trigger:` from `.aptitude.yaml`.
-    pub cfg: TriggerConfig,
+    /// The project's `.aptitude.yaml`: `trigger:`, and `run.cache_ttl` for the runs.
+    pub config: Config,
     pub loc: PromptsLocation,
     /// The repo's skills (fixture skills left out).
     pub skills: Vec<TriggerSkill>,
@@ -38,12 +38,17 @@ impl TriggerContext {
     /// Load `trigger:` and the skills of the project at `root`.
     pub fn load(root: &Path) -> anyhow::Result<Self> {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let (cfg, cfg_path) = crate::lint::LintConfig::discover(&root)?;
-        let model = crate::steering::build(&root, &crate::cli::steering_config(&root, &cfg.steering))?;
+        let config = Config::find(&root)?;
+        let model = crate::steering::build(&root, &config.steering_config(&root))?;
         let skills =
             trigger::find_skills(&root)?.into_iter().filter(|s| model.source(&s.skill_md).is_some()).collect();
-        let loc = PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
-        Ok(Self { root, cfg: cfg.trigger, loc, skills })
+        let loc = PromptsLocation::from_config(config.file(), &root, &config.trigger.prompts);
+        Ok(Self { root, config, loc, skills })
+    }
+
+    /// `trigger:` from `.aptitude.yaml`.
+    pub fn trigger(&self) -> &TriggerConfig {
+        &self.config.trigger
     }
 
     /// Every trigger file at or under `dir`, in skill-name order.
@@ -126,7 +131,7 @@ impl TriggerOutcome {
 
 /// The plan for `files`: prompts loaded, runs per prompt resolved, budget checked.
 pub fn plan(ctx: &TriggerContext, files: &[TriggerFile], settings: &TriggerSettings) -> anyhow::Result<TriggerPlan> {
-    let runs = settings.runs.unwrap_or(ctx.cfg.runs);
+    let runs = settings.runs.unwrap_or(ctx.trigger().runs);
     if runs == 0 {
         bail!("--runs must be at least 1");
     }
@@ -142,16 +147,16 @@ pub fn plan(ctx: &TriggerContext, files: &[TriggerFile], settings: &TriggerSetti
 /// plan reuses from the ledger.
 pub fn run_options(ctx: &TriggerContext, settings: &TriggerSettings) -> anyhow::Result<TriggerRunOptions> {
     Ok(TriggerRunOptions {
-        max_turns: ctx.cfg.max_turns,
+        max_turns: ctx.trigger().max_turns,
         model: settings.model.clone(),
-        siblings: if ctx.cfg.siblings { ctx.skills.clone() } else { Vec::new() },
+        siblings: if ctx.trigger().siblings { ctx.skills.clone() } else { Vec::new() },
         parallel: 0,
         allow_mcp: settings.allow_mcp,
-        confirm_runs: ctx.cfg.confirm_runs,
-        max_runs: ctx.cfg.max_runs,
+        confirm_runs: ctx.trigger().confirm_runs,
+        max_runs: ctx.trigger().max_runs,
         ledger: settings.ledger.clone(),
-        reuse: ctx.cfg.reuse,
-        env: crate::agents::CacheTtl::discover(&ctx.root)?.env(),
+        reuse: ctx.trigger().reuse,
+        env: ctx.config.cache_ttl()?.env(),
     })
 }
 
@@ -162,12 +167,12 @@ pub fn run(
     settings: &TriggerSettings,
     runner: &dyn TriggerRunner,
 ) -> anyhow::Result<TriggerOutcome> {
-    let thresholds = ctx.cfg.thresholds()?;
+    let thresholds = ctx.trigger().thresholds()?;
     let plan = plan(ctx, files, settings)?;
     let opts = run_options(ctx, settings)?;
     let reuse = trigger::run::Reuse::find(&plan, &opts);
-    eprintln!("{}", plan.describe_with(&reuse));
-    plan.check_budget_with(ctx.cfg.max_runs, &reuse)?;
+    eprintln!("{}", plan.describe(&reuse));
+    plan.check_budget(ctx.trigger().max_runs, &reuse)?;
     let report = runner.run(&plan, &opts)?;
     let passed = report
         .skills

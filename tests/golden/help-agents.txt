@@ -1,0 +1,9 @@
+$ aptitude agents --help
+exit: 0
+--- stdout
+List available agents
+
+Usage: aptitude agents
+
+Options:
+  -h, --help  Print help

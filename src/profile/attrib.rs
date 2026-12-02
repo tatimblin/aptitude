@@ -1,73 +1,39 @@
-//! Attribution of session activity onto steering lines: what gives `profile --pprof` measured
-//! depth below the file frame.
+//! Session activity tallied onto steering lines: what gives `profile --pprof` measured depth
+//! below the file frame, and `profile`'s findings their rows. Which line each call, read and
+//! open belongs to is [`crate::attribute`]'s answer; this module counts.
 //!
-//! - hot lines: each tool call traced to the steering line that names it (script,
-//!   subcommand, flags, path, command), with its outcome;
+//! - hot lines: each tool call on the steering line that names it, with its outcome;
 //! - reads: `Read` (with `offset`/`limit`), Bash `cat` / `head` / `sed -n 'A,Bp'` of a
 //!   steering file (the same, residency included), and `Grep` content hits, per line read;
 //! - residency: how many API calls each loaded file sat through after it entered context;
-//! - edges: which reference line led to a skill file being opened. When several lines of
-//!   the skill name it equally, the one inside the section (deepest heading) of the skill's
-//!   most recent hot line, if exactly one is; else the closest heading enclosing them all.
-//!
+//! - edges: which reference line led to a skill file being opened
+//!   ([`crate::attribute::Attributor::edge`]);
 //! - calls: per line, the failed calls (denied, errored) and the permission prompts the
 //!   user answered with an approval (`decided_by` `user_*`), with the sessions, commands and
 //!   reasons behind them: what `profile`'s findings list. One call is one entry, on its
-//!   primary line.
+//!   primary line (its first part's), naming its other parts' lines as `also` and the
+//!   `needs-approval` finding that predicted it.
 //!
-//! Versions: a session's line numbers belong to the text it saw. When that differs from the
-//! working tree, calls are matched against the text the session saw (see
-//! [`super::versions`] for where it comes from) and each hit is mapped onto the current file
-//! through a line diff. An unchanged line lands on its current line; a changed or deleted one
-//! lands under its nearest surviving enclosing heading as removed (`off_lines`,
-//! [`Spot::Removed`]), never on a current line; with no text for the version, under the
-//! file as an older version ([`Spot::Older`]).
-//!
-//! Facts only: a call is attributed only when one line is the unique best match; ambiguous
-//! calls are counted in `unattributed`, never guessed.
-//!
-//! Which lines can match a call: those of the steering in context when the call was made.
-//! Files from the session's `loads` (at their attachment's timestamp), a skill's `SKILL.md`
-//! after its `Skill` call, and a skill file after a read of it that ran.
-//!
-//! Command lines are those inside a shell fence (`bash`, `sh`, `zsh`, `shell`, `console` or
-//! unlabeled), outside heredoc bodies, plus inline code spans of two or more words outside
-//! fences. YAML/JSON/other fences and heredoc bodies are data, in a doc and in a command.
-//!
-//! - **Bash.** [`crate::steering::prescribe`], the one function run evidence uses too: the
-//!   command (heredoc bodies dropped) is split into its simple commands (parts); each lands
-//!   on its own unique best line. One that mentions a script (a file of an in-context skill,
-//!   or a `script`/`path` reference of an in-context line) matches the lines mentioning
-//!   that script, command lines first, then inline code, then the rest, scored by
-//!   subcommand 4, each shared `--flag` 1, same shape 1, then fewer flags the line has and
-//!   the command lacks; flag values never count; a line continued with `\` is scored as
-//!   one. A subcommand that no candidate shares matches nothing. Any other part matches
-//!   command lines that run the same command word and subcommand, scored by shared flags.
-//!   pprof's `actions` count the call on each part's line; the findings count it once, on
-//!   its first part's line (primary), naming the others as `also`, and add the
-//!   `needs-approval` finding that predicted it only when the call exhibits its construct
-//!   (for a variable, where the version the session saw set it).
-//! - **Read / Edit / Write / NotebookEdit / Glob / Grep.** The target path matches lines
-//!   whose `path`/`script` refs resolve to it: exactly 3, as a template 2 (placeholders such
-//!   as `YYYY-MM-DD`, `<name>`, `{x}`, `*` match within one path segment). A directory ref
-//!   matches only the directory itself (a Glob or Grep of it), never files under it, and
-//!   never from a heading. Refs resolve against the source's directory, its skill's
-//!   directory and the repo root.
-//! - **Skill.** Skipped: an invocation, not an action a line prescribes.
-//! - **Other tools.** Not considered.
+//! pprof's `actions` count a call on each part's line. A line of a version the session saw
+//! that changed or was deleted since lands under its nearest surviving enclosing heading as
+//! removed (`off_lines`, [`Spot::Removed`]), never on a current line; with no text for the
+//! version, under the file as an older version ([`Spot::Older`]). Ambiguous calls are
+//! counted in `unattributed` (and `ties`), never guessed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use serde_json::Value;
 
 use super::measure::{is_build_artifact, Context, PathMap};
-use super::session::{skill_body, text_hash, Call, Session};
-use super::versions::{epoch, line_map, skill_version, History, Via};
-use crate::steering::prescribe::{line_kinds, logical_lines, mentions_script, prescribe, split_commands, strip_heredocs, DocRef};
-use crate::steering::shell::Ask;
+use super::session::{Call, Session};
+use crate::attribute::paths::{bash_reads, line_range};
+use crate::attribute::store::Place;
+use crate::attribute::versions::Via;
+use crate::attribute::{Attributor, InContext, Line, TextStore};
 use crate::parser::ToolOutcome;
-use crate::steering::{ItemKind, RefKind, SourceKind};
+use crate::steering::shell::AskKind;
+use crate::steering::SourceKind;
 use crate::trigger::detect::skill_matches;
 
 /// Labels shared by every sample of one session (pprof string labels).
@@ -254,528 +220,40 @@ pub struct Attribution {
     pub prompted_calls: u64,
 }
 
-/// Which version of a source a [`Src`] is.
-#[derive(Clone)]
-enum Version {
-    /// The working tree's.
-    Current,
-    /// Another version: per line (0-based), the current line it is unchanged as.
-    Mapped {
-        to_current: Vec<Option<u32>>,
-        /// 1-based lines the text covers (a ranged read covers a slice).
-        known: std::ops::RangeInclusive<u32>,
-        via: Via,
-    },
-    /// Another version whose text is unknown.
-    Unknown,
-}
 
-/// Where line `l` of a [`Src`] lands in the working tree.
-enum Place {
-    /// A current line, and how its version was known (`None`: the working tree's).
-    Line(u32, Option<Via>),
-    /// A changed or deleted line.
-    Removed { heading: Option<(u32, String)>, text: String, via: Via },
-    /// A version with unknown text.
-    Older,
-}
-
-impl Place {
-    fn spot(self) -> (Spot, Option<Via>) {
-        match self {
-            Place::Line(l, via) => (Spot::Line(l), via),
-            Place::Removed { heading, text, via } => (Spot::Removed { heading, text }, Some(via)),
-            Place::Older => (Spot::Older, None),
-        }
-    }
-}
-
-/// One steering source (one version of it) as attribution sees it.
-#[derive(Clone)]
-struct Src {
-    /// Repo-relative path (the key).
-    key: String,
-    /// Index of the working tree's version of this source.
-    base: usize,
-    version: Version,
-    /// [`text_hash`] of the working-tree text (for SKILL.md: of its body).
-    hash: u64,
-    kind: SourceKind,
-    tokens: u32,
-    /// Repo-relative directory of the owning skill.
-    skill_dir: Option<PathBuf>,
-    /// The file's lines (empty if unreadable).
-    lines: Vec<String>,
-    /// Per line: inside a code block.
-    code: Vec<bool>,
-    /// Per line: a command line, inside a shell fence (`bash`, `sh`, `zsh`, `shell`,
-    /// `console` or unlabeled) and not in a heredoc body.
-    shell: Vec<bool>,
-    /// Per line: a markdown heading.
-    heading: Vec<bool>,
-    /// Per line: the line joined with its `\\` continuation lines.
-    logical: Vec<String>,
-    /// `(line, repo-relative candidate paths)` of each `path`/`script` ref.
-    refs: Vec<(u32, Vec<String>)>,
-    /// Per entry of `refs`: the candidates that are templates (`rules/YYYY-MM-DD.xml`,
-    /// `scripts/<name>.py`), as anchored patterns.
-    templates: Vec<Vec<regex::Regex>>,
-    /// Per entry of `refs`: the ref names a directory (written with a trailing `/`, or one
-    /// of its candidates is a directory in the repo).
-    dir_ref: Vec<bool>,
-    /// For a skill: files of the skill, relative to its dir (`scripts/x.py`).
-    skill_files: Vec<String>,
-    /// The `needs-approval` constructs of its shell blocks ([`crate::steering::shell::doc_asks`]).
-    asks: Vec<(usize, Ask)>,
-}
-
-impl Src {
-    /// The lines as [`prescribe`] reads them.
-    fn doc(&self) -> DocRef<'_> {
-        DocRef { lines: &self.lines, logical: &self.logical, shell: &self.shell, code: &self.code }
-    }
-}
-
-struct Index<'a> {
-    /// The working tree's sources, then other versions as sessions show them.
-    srcs: Vec<Src>,
-    /// Key → index of the working tree's version.
-    by_key: HashMap<String, usize>,
+/// The steering of a [`Context`] as attribution sees it, and where logged paths land in it.
+struct Profiler<'a> {
+    attr: Attributor,
     map: PathMap<'a>,
     ctx: &'a Context<'a>,
-    /// `(base, text hash, first line)` → index of that version (cached across sessions).
-    variants: HashMap<(usize, u64, u32), usize>,
-    /// Base → its unknown version.
-    unknown: HashMap<usize, usize>,
-    resolver: crate::steering::refs::Resolver,
-    history: History,
 }
 
-/// A [`Src`] of `text` (path `rel`, its `items`), as the working tree's version.
-fn make_src(
-    ctx: &Context,
-    rel: &Path,
-    kind: SourceKind,
-    tokens: u32,
-    skill_dir: Option<PathBuf>,
-    text: &str,
-    items: &[&crate::steering::Item],
-) -> Src {
-    let lines: Vec<String> = text.lines().map(String::from).collect();
-    let mut code = vec![false; lines.len()];
-    let (shell, heading) = line_kinds(text, lines.len());
-    let logical = logical_lines(&lines);
-    let mut refs = Vec::new();
-    let mut templates = Vec::new();
-    let mut dir_ref = Vec::new();
-    for it in items {
-        if it.kind == ItemKind::Code {
-            for l in it.lines.0..=it.lines.1 {
-                if let Some(c) = code.get_mut(l as usize - 1) {
-                    *c = true;
-                }
-            }
-        }
-        for r in it.refs.iter().filter(|r| matches!(r.kind, RefKind::Path | RefKind::Script)) {
-            let v = r.value.trim_start_matches("./");
-            let mut cands = Vec::new();
-            let mut bases: Vec<PathBuf> = Vec::new();
-            if r.qualifier.is_none() {
-                bases.push(rel.parent().map(Path::to_path_buf).unwrap_or_default());
-            }
-            if let Some(sd) = &skill_dir {
-                bases.push(sd.clone());
-            }
-            if r.qualifier.is_none() {
-                bases.push(PathBuf::new());
-            }
-            for b in bases {
-                if let Some(p) = join_rel(&b, v) {
-                    if !cands.contains(&p) {
-                        cands.push(p);
-                    }
-                }
-            }
-            if !cands.is_empty() {
-                let is_dir = r.value.ends_with('/') || cands.iter().any(|p| ctx.root.join(p).is_dir());
-                templates.push(cands.iter().filter_map(|p| template(p)).collect());
-                dir_ref.push(is_dir);
-                refs.push((r.line, cands));
-            }
-        }
-    }
-    let hash = if kind == SourceKind::Skill { text_hash(skill_body(text)) } else { text_hash(text) };
-    Src {
-        key: rel.to_string_lossy().into_owned(),
-        base: 0,
-        version: Version::Current,
-        hash,
-        kind,
-        tokens,
-        skill_dir,
-        lines,
-        code,
-        shell,
-        heading,
-        logical,
-        refs,
-        templates,
-        dir_ref,
-        skill_files: Vec::new(),
-        asks: crate::steering::shell::doc_asks(text),
-    }
-}
-
-fn join_rel(base: &Path, rel: &str) -> Option<String> {
-    let rel = rel.trim_end_matches('/');
-    let rel = rel.split('#').next().unwrap_or(rel);
-    if rel.is_empty() {
-        return None;
-    }
-    let mut out: Vec<String> = base.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    for part in rel.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                out.pop()?;
-            }
-            p => out.push(p.to_string()),
-        }
-    }
-    Some(out.join("/"))
-}
-
-/// A template path ref (`rules/proposed/YYYY-MM-DD.xml`, `scripts/<name>.py`, `a/{x}.md`,
-/// `logs/*.json`) as an anchored pattern: each placeholder matches within one path segment
-/// (`**` and `...` across segments). None for a literal path, or when the last segment has
-/// no literal letter or digit left (`<file>` alone names nothing).
-fn template(path: &str) -> Option<regex::Regex> {
-    if !crate::steering::refs::is_placeholder(path) {
-        return None;
-    }
-    let dated = path.contains("YYYY");
-    let mut re = String::from("^");
-    let mut last_literal = false;
-    let mut i = 0;
-    let b = path.as_bytes();
-    while i < path.len() {
-        let rest = &path[i..];
-        let (pat, len): (&str, usize) = if rest.starts_with("**") {
-            (".*", 2)
-        } else if rest.starts_with("...") {
-            (".*", 3)
-        } else if rest.starts_with('…') {
-            (".*", '…'.len_utf8())
-        } else if rest.starts_with('*') {
-            ("[^/]*", 1)
-        } else if rest.starts_with('?') {
-            ("[^/]", 1)
-        } else if let Some(close) = ["<>", "{}", "[]"].iter().find_map(|p| {
-            let (o, c) = (p.as_bytes()[0], p.as_bytes()[1]);
-            (b[i] == o).then(|| rest.find(c as char)).flatten()
-        }) {
-            ("[^/]+", close + 1)
-        } else if let Some(var) = rest.strip_prefix('$') {
-            let n = var
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '{' || c == '}'))
-                .map_or(rest.len(), |n| n + 1);
-            ("[^/]+", n)
-        } else if rest.starts_with("YYYY") {
-            (r"\d{4}", 4)
-        } else if dated && ["MM", "DD", "HH"].iter().any(|t| rest.starts_with(t)) {
-            (r"\d{2}", 2)
-        } else if rest.starts_with("Www") {
-            (r"W\d{2}", 3)
-        } else if rest.starts_with("XXX") {
-            let n = rest.find(|c: char| c != 'X').unwrap_or(rest.len());
-            ("[^/]+", n)
-        } else {
-            let c = rest.chars().next()?;
-            if c == '/' {
-                last_literal = false;
-            } else if c.is_ascii_alphanumeric() {
-                last_literal = true;
-            }
-            re.push_str(&regex::escape(&c.to_string()));
-            i += c.len_utf8();
-            continue;
-        };
-        re.push_str(pat);
-        i += len;
-    }
-    re.push('$');
-    if !last_literal {
-        return None;
-    }
-    regex::Regex::new(&re).ok()
-}
-
-/// The steering-relevant reads in a Bash command: `cat FILE...` (whole files), `head [-n N]
-/// FILE...` (the first N lines, default 10), `sed -n 'A[,B]p' FILE...`. Each as `(path as
-/// written, first line, line count or None for the rest)`.
-fn bash_reads(cmd: &str) -> Vec<(String, u64, Option<u64>)> {
-    let mut out = Vec::new();
-    for simple in split_commands(&strip_heredocs(cmd), true) {
-        let mut words: Vec<String> = Vec::new();
-        let mut redirect = false;
-        for w in simple.split_whitespace() {
-            if redirect {
-                redirect = false;
-                continue;
-            }
-            if w.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['>', '<']) {
-                redirect = w.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['>', '<', '&']).is_empty();
-                continue;
-            }
-            words.push(w.trim_matches(|c| c == '"' || c == '\'').to_string());
-        }
-        let words: Vec<String> = words.into_iter().skip_while(|w| (w.contains('=') && !w.starts_with('-')) || w == "sudo").collect();
-        let Some(first) = words.first() else { continue };
-        let args = &words[1..];
-        match first.rsplit('/').next().unwrap_or(first) {
-            "cat" => {
-                for a in args.iter().filter(|a| !a.starts_with('-')) {
-                    out.push((a.clone(), 1, None));
-                }
-            }
-            "head" => {
-                let mut n = 10u64;
-                let mut files = Vec::new();
-                let mut it = args.iter();
-                while let Some(a) = it.next() {
-                    if a == "-n" || a == "--lines" {
-                        let Some(v) = it.next().and_then(|v| v.parse().ok()) else { return out };
-                        n = v;
-                    } else if let Some(v) = a.strip_prefix("--lines=").or_else(|| a.strip_prefix("-n")).or_else(|| a.strip_prefix('-')) {
-                        match v.parse() {
-                            Ok(v) => n = v,
-                            Err(_) => return out, // -c (bytes), unknown flags: not a line range
-                        }
-                    } else {
-                        files.push(a.clone());
-                    }
-                }
-                out.extend(files.into_iter().map(|f| (f, 1, Some(n))));
-            }
-            "sed" => {
-                static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-                let re = RE.get_or_init(|| regex::Regex::new(r"^(\d+)(?:,(\d+|\$))?p$").unwrap());
-                if args.first().map(String::as_str) != Some("-n") {
-                    continue;
-                }
-                let Some(c) = args.get(1).and_then(|s| re.captures(s)) else { continue };
-                let a: u64 = c[1].parse().unwrap_or(1).max(1);
-                let count = match c.get(2).map(|m| m.as_str()) {
-                    None => Some(1),
-                    Some("$") => None,
-                    Some(b) => Some(b.parse::<u64>().unwrap_or(a).saturating_sub(a) + 1),
-                };
-                for f in args[2..].iter().filter(|f| !f.starts_with('-')) {
-                    out.push((f.clone(), a, count));
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-impl<'a> Index<'a> {
+impl<'a> Profiler<'a> {
     fn new(ctx: &'a Context<'a>) -> Self {
-        let mut srcs = Vec::new();
-        let mut by_key = HashMap::new();
-        for s in ctx.model.sources.iter().filter(|s| !is_build_artifact(&s.path)) {
-            let skill_dir = ctx.skills.iter().find(|d| s.path.starts_with(&d.dir)).map(|d| d.dir.clone());
-            let text = std::fs::read_to_string(ctx.root.join(&s.path)).unwrap_or_default();
-            let items: Vec<&crate::steering::Item> = ctx.model.items.iter().filter(|i| i.source == s.path).collect();
-            let mut src = make_src(ctx, &s.path, s.kind, s.tokens, skill_dir, &text, &items);
-            src.base = srcs.len();
-            by_key.insert(src.key.clone(), srcs.len());
-            srcs.push(src);
-        }
-        // Skill files, relative to the skill dir, on each skill's SKILL.md.
-        let all: Vec<(String, Option<PathBuf>)> = srcs.iter().map(|s| (s.key.clone(), s.skill_dir.clone())).collect();
-        for s in srcs.iter_mut().filter(|s| s.kind == SourceKind::Skill) {
-            let Some(sd) = s.skill_dir.clone() else { continue };
-            s.skill_files = all
-                .iter()
-                .filter(|(_, d)| d.as_ref() == Some(&sd))
-                .filter_map(|(k, _)| Path::new(k).strip_prefix(&sd).ok().map(|p| p.to_string_lossy().into_owned()))
-                .filter(|r| r != "SKILL.md")
-                .collect();
-        }
-        let resolver = crate::steering::refs::Resolver::new(
-            ctx.root,
-            ctx.skills.iter().map(|d| d.name.clone()).collect(),
-            ctx.skills.iter().map(|d| d.dir.clone()).collect(),
-        );
-        Index {
-            srcs,
-            by_key,
-            map: PathMap::new(ctx.root, ctx.skills),
-            ctx,
-            variants: HashMap::new(),
-            unknown: HashMap::new(),
-            resolver,
-            history: History::new(ctx.root),
-        }
+        let store = TextStore::steering(ctx.root, ctx.model, ctx.skills, is_build_artifact);
+        Profiler { attr: Attributor::new(store, ctx.root), map: PathMap::new(ctx.root, ctx.skills), ctx }
     }
 
-    /// The version of source `base` whose text (from line `start`) is `text`.
-    fn variant(&mut self, base: usize, text: &str, start: u32, via: Via) -> usize {
-        let start = start.max(1);
-        let key = (base, text_hash(text), start);
-        if let Some(&i) = self.variants.get(&key) {
-            return i;
-        }
-        let rel = PathBuf::from(&self.srcs[base].key);
-        // Lines before a slice are blank: they hold nothing to match.
-        let full = format!("{}{text}", "\n".repeat(start as usize - 1));
-        let items = if rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
-            let doc = crate::steering::markdown::parse(&full);
-            let sd = self.srcs[base].skill_dir.clone();
-            crate::steering::load::items_for(&rel, &doc, &mut self.resolver, sd.as_deref(), 4.0)
-        } else {
-            Vec::new()
-        };
-        let b = &self.srcs[base];
-        let item_refs: Vec<&crate::steering::Item> = items.iter().collect();
-        let mut src = make_src(self.ctx, &rel, b.kind, b.tokens, b.skill_dir.clone(), &full, &item_refs);
-        let old: Vec<&str> = text.lines().collect();
-        let cur: Vec<&str> = b.lines.iter().map(String::as_str).collect();
-        let mut to_current = vec![None; start as usize - 1];
-        to_current.extend(line_map(&old, &cur));
-        let known = start..=(start + old.len() as u32).saturating_sub(1);
-        src.version = Version::Mapped { to_current, known, via };
-        src.base = base;
-        src.hash = b.hash;
-        src.skill_files = b.skill_files.clone();
-        self.srcs.push(src);
-        self.variants.insert(key, self.srcs.len() - 1);
-        self.srcs.len() - 1
+    /// The doc index of a logged path, if it is a steering source.
+    fn source_of(&self, abs: &str, s: &Session) -> Option<usize> {
+        let (key, _) = self.map.key(abs, s);
+        self.attr.store.by_key(&key)
     }
 
-    /// The version of `base` with unknown text: matched as the working tree's, placed under
-    /// the file.
-    fn unknown(&mut self, base: usize) -> usize {
-        if let Some(&i) = self.unknown.get(&base) {
-            return i;
+    /// The SKILL.md doc of a Skill call.
+    fn skill_md_of(&self, c: &Call, s: &Session) -> Option<usize> {
+        let param = c.input.get("skill").and_then(Value::as_str)?.trim_start_matches('/');
+        if let Some(d) = self.ctx.skills.iter().find(|d| skill_matches(param, &d.name)) {
+            return self.attr.store.by_key(&d.skill_md.to_string_lossy());
         }
-        let mut src = self.srcs[base].clone();
-        src.version = Version::Unknown;
-        self.srcs.push(src);
-        self.unknown.insert(base, self.srcs.len() - 1);
-        self.srcs.len() - 1
-    }
-
-    /// The hash of `text` as [`Src::hash`] of `base` is taken (SKILL.md: of its body).
-    fn hash_as(&self, base: usize, text: &str) -> u64 {
-        if self.srcs[base].kind == SourceKind::Skill {
-            text_hash(skill_body(text))
-        } else {
-            text_hash(text)
-        }
-    }
-
-    /// The version of `base` a session logged with content hash `hash`: the working tree's
-    /// when equal, else from the logged text, else from a commit with that hash, else
-    /// unknown. A logged SKILL.md is its body (no frontmatter): its lines are numbered as in
-    /// the commit whose body it is, when there is one, else after the working tree's
-    /// frontmatter, so an old line number reads as a line of the file.
-    fn logged(&mut self, base: usize, hash: u64, s: &Session) -> usize {
-        if self.srcs[base].hash == hash {
-            return base;
-        }
-        let key = self.srcs[base].key.clone();
-        let skill = self.srcs[base].kind == SourceKind::Skill;
-        let hash_of = move |t: &str| if skill { text_hash(skill_body(t)) } else { text_hash(t) };
-        if let Some(t) = s.texts.get(&hash) {
-            if !skill {
-                return self.variant(base, t, 1, Via::Logged);
-            }
-            let current = self.srcs[base].lines.join("\n");
-            let (text, start) = skill_version(&mut self.history, &key, hash, t, &current);
-            return self.variant(base, &text, start, Via::Logged);
-        }
-        match self.history.with_hash(&key, hash, hash_of) {
-            Some(t) => self.variant(base, &t, 1, Via::GitHash),
-            None => self.unknown(base),
-        }
-    }
-
-    /// The version of `base` a successful Read showed (`text` from line `start`), given the
-    /// version `known` the session already had: that one when the text agrees with it (a
-    /// slice says nothing of the rest), else the working tree's when it agrees, else the
-    /// text's own.
-    fn read_version(&mut self, base: usize, known: Option<usize>, start: u32, text: &str) -> usize {
-        let off = start.max(1) as usize - 1;
-        let agrees = |v: usize| {
-            let src = &self.srcs[v];
-            !matches!(src.version, Version::Unknown)
-                && text.lines().enumerate().all(|(k, l)| src.lines.get(off + k).is_some_and(|c| c.trim_end() == l.trim_end()))
-        };
-        if let Some(v) = known.filter(|&v| agrees(v)) {
-            return v;
-        }
-        if agrees(base) {
-            return base;
-        }
-        self.variant(base, text, start, Via::Logged)
-    }
-
-    /// The version of `base` a session saw that logged no copy of it: the working tree's
-    /// when the file was last modified before the session began (or nothing tells
-    /// otherwise), else the file at the newest commit before then (`git-time`).
-    fn untold(&mut self, base: usize, s: &Session) -> usize {
-        let Some(start) = s.start().and_then(epoch) else { return base };
-        let key = self.srcs[base].key.clone();
-        let mtime = std::fs::metadata(self.ctx.root.join(&key))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
-        if mtime.is_none_or(|m| m <= start) {
-            return base;
-        }
-        match self.history.at(&key, start) {
-            Some(t) if self.hash_as(base, &t) != self.srcs[base].hash => self.variant(base, &t, 1, Via::GitTime),
-            _ => base,
-        }
-    }
-
-    /// Where line `l` (1-based) of version `a` lands in the working tree.
-    fn place(&self, a: usize, l: u32) -> Place {
-        let src = &self.srcs[a];
-        match &src.version {
-            Version::Current => Place::Line(l, None),
-            Version::Unknown => Place::Older,
-            Version::Mapped { to_current, known, via } => {
-                if !known.contains(&l) {
-                    return Place::Older;
-                }
-                let at = |x: u32| to_current.get(x as usize - 1).copied().flatten();
-                match at(l) {
-                    Some(c) => Place::Line(c, Some(*via)),
-                    None => {
-                        let base = &self.srcs[src.base];
-                        let heading = heading_path(src, l)
-                            .iter()
-                            .rev()
-                            .filter(|&&(_, h)| h != l)
-                            .find_map(|&(_, h)| at(h))
-                            .map(|c| (c, base.lines.get(c as usize - 1).map_or("", |t| t.trim()).to_string()));
-                        let text = src.lines.get(l as usize - 1).map_or("", |t| t.trim()).to_string();
-                        Place::Removed { heading, text, via: *via }
-                    }
-                }
-            }
-        }
+        let base = s.base_dirs.get(&c.id)?;
+        self.source_of(&format!("{}/SKILL.md", base.trim_end_matches('/')), s)
     }
 
     /// The hits of line `l` of version `a` for `agent`, where that line lands.
     fn hits<'o>(&self, out: &'o mut Attribution, a: usize, l: u32, agent: &str) -> &'o mut LineHits {
-        let key = self.srcs[a].key.clone();
-        match self.place(a, l) {
+        let key = self.attr.store.docs[a].key.clone();
+        match self.attr.store.place(a, l) {
             Place::Line(line, _) => out.lines.entry((key, line, agent.to_string())).or_default(),
             Place::Removed { heading, .. } => {
                 out.off_lines.entry((key, OffLine::Removed(heading.map(|h| h.0)), agent.to_string())).or_default()
@@ -787,225 +265,72 @@ impl<'a> Index<'a> {
     /// Line `l` of version `a` as named from a row of version `from`'s file: `:77` (same
     /// file), `other.md:77`, `old line 76, removed since`, `an older version of other.md`.
     fn label(&self, a: usize, l: u32, from: usize) -> String {
-        let same = self.srcs[a].key == self.srcs[from].key;
-        let file = if same { String::new() } else { self.srcs[a].key.clone() };
-        match self.place(a, l) {
+        let docs = &self.attr.store.docs;
+        let same = docs[a].key == docs[from].key;
+        let file = if same { String::new() } else { docs[a].key.clone() };
+        match self.attr.store.place(a, l) {
             Place::Line(c, _) => format!("{file}:{c}"),
             Place::Removed { .. } if same => format!("old line {l}, removed since"),
             Place::Removed { .. } => format!("{file} old line {l}, removed since"),
-            Place::Older => format!("an older version of {}", self.srcs[a].key),
+            Place::Older => format!("an older version of {}", docs[a].key),
         }
     }
 
     /// The `needs-approval` finding that predicted Bash call `c` landing on `lines`
-    /// ([`crate::steering::prescribe::predicted_ask`], as run evidence names it), named from
-    /// the primary line's file: on that line, `lint: needs-approval`; a variable set on
-    /// another, `variable set at :53 (lint: needs-approval)` or `variable set at old line 76,
-    /// removed since`.
-    fn lint_note(&self, c: &Call, lines: &[(usize, u32)]) -> Option<String> {
-        use crate::steering::prescribe::{exhibited, predicted_ask};
-        use crate::steering::shell::AskKind;
+    /// ([`Attributor::predicted`], as run evidence names it), named from the primary line's
+    /// file: on that line, `lint: needs-approval`; a variable set on another, `variable set
+    /// at :53 (lint: needs-approval)` or `variable set at old line 76, removed since`.
+    fn lint_note(&self, c: &Call, lines: &[Line]) -> Option<String> {
         let cmd = c.input.get("command").and_then(Value::as_str)?;
-        let ex = exhibited(cmd, c.reason.as_deref().unwrap_or(""));
-        if ex.is_empty() {
-            return None;
-        }
+        let ((a, at), ask) = self.attr.predicted(cmd, c.reason.as_deref().unwrap_or(""), lines)?;
         let (a0, l0) = lines[0];
-        let mut seen: Vec<usize> = Vec::new();
-        for &(a, _) in lines {
-            if seen.contains(&a) {
-                continue;
-            }
-            seen.push(a);
-            let ls: Vec<u32> = lines.iter().filter(|x| x.0 == a).map(|x| x.1).collect();
-            let Some((at, ask)) = predicted_ask(&ex, &self.srcs[a].asks, &ls) else { continue };
-            let at = *at as u32;
-            if a == a0 && at == l0 {
-                return Some("lint: needs-approval".into());
-            }
-            let place = self.label(a, at, a0);
-            let removed = matches!(self.place(a, at), Place::Removed { .. } | Place::Older);
-            let what = if ask.kind == AskKind::AssignedVariable { "variable set at" } else { "needs-approval at" };
-            return Some(if removed { format!("{what} {place}") } else { format!("{what} {place} (lint: needs-approval)") });
+        if (a, at) == (a0, l0) {
+            return Some("lint: needs-approval".into());
         }
-        None
+        let place = self.label(a, at, a0);
+        let removed = matches!(self.attr.store.place(a, at), Place::Removed { .. } | Place::Older);
+        let what = if ask.kind == AskKind::AssignedVariable { "variable set at" } else { "needs-approval at" };
+        Some(if removed { format!("{what} {place}") } else { format!("{what} {place} (lint: needs-approval)") })
     }
 
-    /// The source index of a logged path, if it is a steering source.
-    fn source_of(&self, abs: &str, s: &Session) -> Option<usize> {
-        let (key, _) = self.map.key(abs, s);
-        self.by_key.get(&key).copied()
-    }
-
-    /// The SKILL.md source of a Skill call.
-    fn skill_md_of(&self, c: &Call, s: &Session) -> Option<usize> {
-        let param = c.input.get("skill").and_then(Value::as_str)?.trim_start_matches('/');
-        if let Some(d) = self.ctx.skills.iter().find(|d| skill_matches(param, &d.name)) {
-            return self.by_key.get(&*d.skill_md.to_string_lossy()).copied();
+    /// A read of `range` of version `i` (absolute path `target`) by `c` that ran: reads on
+    /// its lines; for a skill file, the edge that led to it, residency, and context.
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        &self,
+        cx: &mut InContext,
+        out: &mut Attribution,
+        s: &Session,
+        c: &Call,
+        i: usize,
+        range: std::ops::RangeInclusive<u32>,
+        target: &str,
+    ) {
+        let doc = &self.attr.store.docs[i];
+        let agent = if c.subagent { "subagent" } else { "main" };
+        for l in range.clone() {
+            self.hits(out, i, l, agent).reads += 1;
         }
-        let base = s.base_dirs.get(&c.id)?;
-        self.source_of(&format!("{}/SKILL.md", base.trim_end_matches('/')), s)
-    }
-}
-
-/// The outcome of matching one call against the in-context lines.
-enum Match {
-    /// Not a call that lines prescribe (Skill, other tools).
-    Skip,
-    /// No line matches.
-    None,
-    /// Several lines tie for the best match: `(source index, 1-based line)` of each.
-    Tie(Vec<(usize, u32)>),
-    /// `(source index, 1-based line)`: one line, or (plain commands) one per prescribed
-    /// simple command of the call.
-    Lines(Vec<(usize, u32)>),
-}
-
-/// The unique best of `(score, source, line)` candidates.
-fn unique_best(mut cands: Vec<(u32, usize, u32)>) -> Match {
-    cands.sort();
-    cands.dedup();
-    let Some(&(best, s, l)) = cands.last() else { return Match::None };
-    if cands.iter().filter(|c| c.0 == best).count() > 1 {
-        Match::Tie(cands.iter().filter(|c| c.0 == best).map(|c| (c.1, c.2)).collect())
-    } else {
-        Match::Lines(vec![(s, l)])
-    }
-}
-
-/// Script names (`scripts/x.py`, `references/a.md`) that in-context steering knows and
-/// `cmd` mentions: files of in-context skills, and files of `script`/`path` refs.
-fn script_names(ix: &Index, active: &[usize], cmd: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for &a in active {
-        let src = &ix.srcs[a];
-        // Files the refs name (repo-relative), and the same relative to the skill dir.
-        let files: Vec<&String> =
-            src.refs.iter().flat_map(|(_, c)| c.iter()).filter(|p| ix.ctx.root.join(p).is_file()).collect();
-        let src_dir = Path::new(&src.key).parent().map(Path::to_path_buf).unwrap_or_default();
-        let in_skill = files.iter().flat_map(|p| {
-            [src.skill_dir.as_deref(), Some(src_dir.as_path())]
-                .into_iter()
-                .flatten()
-                .filter_map(|d| Path::new(p).strip_prefix(d).ok().map(|r| r.to_string_lossy().into_owned()))
-                .collect::<Vec<_>>()
-        });
-        let all: Vec<String> =
-            src.skill_files.iter().cloned().chain(in_skill).chain(files.iter().map(|p| (*p).clone())).collect();
-        for n in all {
-            if n.contains('/') && !names.contains(&n) && mentions_script(cmd, &n) {
-                names.push(n);
-            }
+        if !matches!(doc.kind, SourceKind::Skill | SourceKind::SkillFile) {
+            return;
         }
-    }
-    names
-}
-
-/// A Bash command against the in-context lines: [`prescribe`] (one function with run
-/// evidence). Each part lands on its own unique best line; the lines come in part order, the
-/// first primary.
-fn bash_match(ix: &Index, active: &[usize], cmd: &str) -> Match {
-    let names = script_names(ix, active, cmd);
-    let docs: Vec<DocRef> = active.iter().map(|&a| ix.srcs[a].doc()).collect();
-    let p = prescribe(&docs, cmd, &names);
-    let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
-    if !lines.is_empty() {
-        Match::Lines(lines)
-    } else if p.tied() {
-        Match::Tie(Vec::new())
-    } else {
-        Match::None
-    }
-}
-
-/// The target path of a path tool, absolute.
-fn target_path(c: &Call, cwd: Option<&str>) -> Option<String> {
-    let key = match c.name.as_str() {
-        "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
-        "NotebookEdit" | "NotebookRead" => "notebook_path",
-        "Glob" | "Grep" => "path",
-        _ => return None,
-    };
-    let p = c.input.get(key).and_then(Value::as_str)?;
-    Some(match cwd {
-        Some(cwd) if !p.starts_with('/') => format!("{}/{}", cwd.trim_end_matches('/'), p),
-        _ => p.to_string(),
-    })
-}
-
-/// A path tool's target against the in-context refs: a ref naming exactly that path scores
-/// 3, a template ref matching it 2. A directory ref matches only its own path (a Glob or
-/// Grep of that directory), never the files under it, and never from a heading line.
-fn path_match(ix: &Index, active: &[usize], target: &str, s: &Session) -> Match {
-    let (key, _) = ix.map.key(target, s);
-    let form = key.strip_prefix("workspace:").unwrap_or(&key).trim_end_matches('/');
-    let mut cands = Vec::new();
-    for &a in active {
-        let src = &ix.srcs[a];
-        for (k, (line, paths)) in src.refs.iter().enumerate() {
-            if src.dir_ref[k] && src.heading.get(*line as usize - 1).copied().unwrap_or(false) {
-                continue;
-            }
-            let score = if paths.iter().any(|p| p == form) {
-                3
-            } else if src.templates[k].iter().any(|t| t.is_match(form)) {
-                2
-            } else {
-                0
-            };
-            if score > 0 {
-                cands.push((score, a, *line));
-            }
+        if let Some((a, cur)) = self.attr.edge(cx, i, &form(&self.map, target, s)) {
+            *out.edges.entry((self.attr.store.docs[a].key.clone(), cur, doc.key.clone())).or_insert(0) += 1;
         }
-    }
-    unique_best(cands)
-}
-
-/// For an edge's tied reference lines: the one tied line inside the section (deepest
-/// enclosing heading) of `hot`, the skill's most recent attributed line. None when that
-/// section holds none or several of them.
-fn section_pick(ix: &Index, hot: (usize, u32), tied: &[(usize, u32)]) -> Option<(usize, u32)> {
-    let (a, l) = hot;
-    let &(level, head) = heading_path(&ix.srcs[a], l).last()?;
-    let inside: Vec<(usize, u32)> =
-        tied.iter().copied().filter(|&(b, t)| b == a && heading_path(&ix.srcs[a], t).contains(&(level, head))).collect();
-    match inside[..] {
-        [one] => Some(one),
-        _ => None,
-    }
-}
-
-/// The enclosing markdown headings of line `l` (1-based) in `src`: `(level, line)`, outermost
-/// first. Lines inside code blocks are never headings.
-fn heading_path(src: &Src, l: u32) -> Vec<(usize, u32)> {
-    let mut path: Vec<(usize, u32)> = Vec::new();
-    for (i, text) in src.lines.iter().enumerate().take(l as usize) {
-        if src.code.get(i).copied().unwrap_or(false) {
-            continue;
+        if !c.subagent {
+            let len = doc.idx.lines.len();
+            let covered = u64::from(range.end().saturating_sub(*range.start()) + 1).min(len as u64);
+            let tokens = if len == 0 { u64::from(doc.tokens) } else { u64::from(doc.tokens) * covered / len as u64 };
+            add_residency(out, &doc.key, tokens, calls_resident(s, &c.ts));
         }
-        let level = text.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&level) && text[level..].starts_with(' ') {
-            path.retain(|&(lv, _)| lv < level);
-            path.push((level, i as u32 + 1));
-        }
+        cx.activate(i);
     }
-    path
 }
 
-/// For lines tied in one source: the line of the deepest heading enclosing them all, if any.
-/// Lines in different sources have no common heading.
-fn common_heading(ix: &Index, tied: &[(usize, u32)]) -> Option<(usize, u32)> {
-    let (&(a, first), rest) = tied.split_first()?;
-    if rest.iter().any(|&(b, _)| b != a) {
-        return None;
-    }
-    let mut common = heading_path(&ix.srcs[a], first);
-    for &(_, l) in rest {
-        let p = heading_path(&ix.srcs[a], l);
-        let n = common.iter().zip(&p).take_while(|(x, y)| x == y).count();
-        common.truncate(n);
-    }
-    common.last().map(|&(_, line)| (a, line))
+/// A logged absolute path in its repo-relative form, as refs name it.
+fn form(map: &PathMap, abs: &str, s: &Session) -> String {
+    let (key, _) = map.key(abs, s);
+    key.strip_prefix("workspace:").unwrap_or(&key).trim_end_matches('/').to_string()
 }
 
 /// API calls strictly after `ts`, up to the next compaction after `ts` (or the end).
@@ -1020,14 +345,6 @@ fn add_residency(out: &mut Attribution, key: &str, tokens: u64, calls: u64) {
     if calls > 0 {
         r.weighted += (tokens * 125 + tokens * 10 * (calls - 1)).div_ceil(100);
     }
-}
-
-/// The 1-based line range from line `off` (1-based) for `lim` lines (`None`: to the end).
-fn line_range(off: u64, lim: Option<u64>, len: usize) -> std::ops::RangeInclusive<u32> {
-    let off = off.max(1);
-    let lim = lim.unwrap_or(len as u64);
-    let end = (off + lim).saturating_sub(1).min(len as u64);
-    (off as u32)..=(end as u32)
 }
 
 /// The 1-based line range a Read covers: `offset` is the first line, `limit` the count.
@@ -1045,108 +362,25 @@ fn ran(c: &Call) -> bool {
 
 /// Attribute `sessions` onto the steering of `ctx`.
 pub fn attribute(ctx: &Context, sessions: &[Session]) -> Attribution {
-    let mut ix = Index::new(ctx);
+    let mut p = Profiler::new(ctx);
     let mut out = Attribution::default();
     for s in sessions {
-        attribute_one(&mut ix, s, &mut out);
+        attribute_one(&mut p, s, &mut out);
     }
     out
 }
 
-/// Per-session state of [`attribute_one`].
-struct Walk<'s> {
-    s: &'s Session,
-    /// In-context sources: the index of the version this session has of each.
-    active: Vec<usize>,
-    /// Per skill dir: the most recent line a call was attributed to.
-    hot: HashMap<PathBuf, (usize, u32)>,
-    /// Base source index → the version this session has (absent: not yet known).
-    view: HashMap<usize, usize>,
-}
-
-impl Walk<'_> {
-    /// The session now has version `v` of source `base` (in context or not).
-    fn set_view(&mut self, ix: &Index, base: usize, v: usize) {
-        self.view.insert(base, v);
-        for a in self.active.iter_mut() {
-            if ix.srcs[*a].base == base {
-                *a = v;
-            }
-        }
-    }
-
-    /// The version of `base` this session has, finding it from git when nothing was logged.
-    fn view_of(&mut self, ix: &mut Index, base: usize) -> usize {
-        if let Some(&v) = self.view.get(&base) {
-            return v;
-        }
-        let v = ix.untold(base, self.s);
-        self.view.insert(base, v);
-        v
-    }
-
-    fn activate(&mut self, v: usize) {
-        if !self.active.contains(&v) {
-            self.active.push(v);
-        }
-    }
-
-    /// A read of `range` of version `i` (absolute path `target`) by `c` that ran: reads on
-    /// its lines; for a skill file, the edge that led to it, residency, and context.
-    fn read(&mut self, ix: &Index, out: &mut Attribution, c: &Call, i: usize, range: std::ops::RangeInclusive<u32>, target: &str) {
-        let src = &ix.srcs[i];
-        let agent = if c.subagent { "subagent" } else { "main" };
-        for l in range.clone() {
-            ix.hits(out, i, l, agent).reads += 1;
-        }
-        if !matches!(src.kind, SourceKind::Skill | SourceKind::SkillFile) {
-            return;
-        }
-        // Edge: the reference line of the same skill, in context, that names it.
-        if let (SourceKind::SkillFile, Some(sd)) = (src.kind, &src.skill_dir) {
-            let same: Vec<usize> = self.active.iter().copied().filter(|&a| ix.srcs[a].skill_dir == src.skill_dir).collect();
-            if same.iter().any(|&a| ix.srcs[a].kind == SourceKind::Skill) {
-                let edge = match path_match(ix, &same, target, self.s) {
-                    Match::Lines(v) => Some(v[0]),
-                    // Tied lines: the one in the section of the skill's latest hot line, else
-                    // the closest heading enclosing them all.
-                    Match::Tie(v) => {
-                        self.hot.get(sd).and_then(|&h| section_pick(ix, h, &v)).or_else(|| common_heading(ix, &v))
-                    }
-                    _ => None,
-                };
-                // Only an edge from a current line: pprof's lines are the working tree's.
-                if let Some((a, l)) = edge {
-                    if let Place::Line(cur, _) = ix.place(a, l) {
-                        *out.edges.entry((ix.srcs[a].key.clone(), cur, src.key.clone())).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        if !c.subagent {
-            let covered = u64::from(range.end().saturating_sub(*range.start()) + 1).min(src.lines.len() as u64);
-            let tokens = if src.lines.is_empty() {
-                u64::from(src.tokens)
-            } else {
-                u64::from(src.tokens) * covered / src.lines.len() as u64
-            };
-            add_residency(out, &src.key, tokens, calls_resident(self.s, &c.ts));
-        }
-        self.activate(i);
-    }
-}
-
-fn attribute_one(ix: &mut Index, s: &Session, out: &mut Attribution) {
+fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
     let cwd = s.cwd.as_deref();
-    let mut w = Walk { s, active: Vec::new(), hot: HashMap::new(), view: HashMap::new() };
+    let mut cx = InContext::default();
     let mut loads: Vec<(String, usize, u64)> = Vec::new();
     for l in &s.loads {
-        let (key, repo) = ix.map.key(&l.path, s);
+        let (key, repo) = p.map.key(&l.path, s);
         if !repo {
             continue; // outside the repo (`~/.claude/CLAUDE.md`, a workspace-only file)
         }
-        let idx = ix.by_key.get(&key).copied();
-        let tokens = idx.map_or(l.tokens, |i| ix.srcs[i].tokens);
+        let idx = p.attr.store.by_key(&key);
+        let tokens = idx.map_or(l.tokens, |i| p.attr.store.docs[i].tokens);
         add_residency(out, &key, u64::from(tokens), calls_resident(s, &l.ts));
         if let Some(i) = idx {
             loads.push((l.ts.clone(), i, l.hash));
@@ -1163,9 +397,7 @@ fn attribute_one(ix: &mut Index, s: &Session, out: &mut Attribution) {
     for c in &s.calls {
         while next_load < loads.len() && loads[next_load].0 <= c.ts {
             let (_, i, hash) = loads[next_load];
-            let v = ix.logged(i, hash, s);
-            w.set_view(ix, i, v);
-            w.activate(v);
+            p.attr.load(&mut cx, i, hash, &s.texts);
             next_load += 1;
         }
         let failed = matches!(c.outcome, Some(ToolOutcome::Denied) | Some(ToolOutcome::Error));
@@ -1173,127 +405,112 @@ fn attribute_one(ix: &mut Index, s: &Session, out: &mut Attribution) {
         out.failed_calls += u64::from(failed);
         out.prompted_calls += u64::from(prompted);
         // Hot line.
-        let m = if c.name == "Bash" {
-            c.input.get("command").and_then(Value::as_str).map_or(Match::None, |cmd| bash_match(ix, &w.active, cmd))
-        } else if let Some(t) = target_path(c, cwd) {
-            path_match(ix, &w.active, &t, s)
-        } else if matches!(c.name.as_str(), "Glob" | "Grep") {
-            Match::None
-        } else {
-            Match::Skip
-        };
-        let mut hot_now: Vec<(usize, u32)> = Vec::new();
-        match m {
-            Match::Skip => {}
-            Match::None => {
-                out.considered += 1;
+        let m = p.attr.call(&cx.active, &c.name, &c.input, cwd, |t| form(&p.map, t, s));
+        let hot_now: Vec<Line> = m.as_ref().map(|m| m.lines()).unwrap_or_default();
+        if let Some(m) = &m {
+            out.considered += 1;
+            if hot_now.is_empty() {
                 out.unattributed += 1;
+                out.ties += u64::from(m.tied());
             }
-            Match::Tie(_) => {
-                out.considered += 1;
-                out.unattributed += 1;
-                out.ties += 1;
+        }
+        for &(a, l) in &hot_now {
+            let h = p.hits(out, a, l, agent(c));
+            h.actions += 1;
+            match c.outcome {
+                Some(ToolOutcome::Denied) => h.denials += 1,
+                Some(ToolOutcome::Error) => h.errors += 1,
+                _ => {}
             }
-            Match::Lines(v) => {
-                out.considered += 1;
-                for (a, l) in v {
-                    let h = ix.hits(out, a, l, agent(c));
-                    h.actions += 1;
-                    match c.outcome {
-                        Some(ToolOutcome::Denied) => h.denials += 1,
-                        Some(ToolOutcome::Error) => h.errors += 1,
-                        _ => {}
-                    }
-                    h.prompts += u64::from(prompted);
-                    hot_now.push((a, l));
+            h.prompts += u64::from(prompted);
+        }
+        // Findings: one call is one failure (or prompt), counted on its primary line (its
+        // first part's); the lines of its other parts are named as `also`.
+        if !hot_now.is_empty() && (failed || prompted) {
+            let (a0, l0) = hot_now[0];
+            let (spot, via) = spot(p.attr.store.place(a0, l0));
+            let key = (p.attr.store.docs[a0].key.clone(), spot);
+            let also: Vec<String> = hot_now[1..].iter().map(|&(a, l)| p.label(a, l, a0)).collect();
+            let lint = if c.name == "Bash" { p.lint_note(c, &hot_now) } else { None };
+            let tally = |t: &mut CallTally| {
+                t.add(s, c, via);
+                for x in &also {
+                    *t.also.entry(x.clone()).or_default() += 1;
                 }
-                // Findings: one call is one failure (or prompt), counted on its primary line
-                // (its first part's); the lines of its other parts are named as `also`.
-                if failed || prompted {
-                    let (a0, l0) = hot_now[0];
-                    let (spot, via) = ix.place(a0, l0).spot();
-                    let key = (ix.srcs[a0].key.clone(), spot);
-                    let also: Vec<String> = hot_now[1..].iter().map(|&(a, l)| ix.label(a, l, a0)).collect();
-                    let lint = if c.name == "Bash" { ix.lint_note(c, &hot_now) } else { None };
-                    let tally = |t: &mut CallTally| {
-                        t.add(s, c, via);
-                        for x in &also {
-                            *t.also.entry(x.clone()).or_default() += 1;
-                        }
-                        if let Some(n) = &lint {
-                            *t.lint.entry(n.clone()).or_default() += 1;
-                        }
-                    };
-                    if failed {
-                        tally(out.failures.entry(key.clone()).or_default());
-                    }
-                    if prompted {
-                        tally(out.prompts.entry(key).or_default());
-                    }
+                if let Some(n) = &lint {
+                    *t.lint.entry(n.clone()).or_default() += 1;
                 }
+            };
+            if failed {
+                tally(out.failures.entry(key.clone()).or_default());
+            }
+            if prompted {
+                tally(out.prompts.entry(key).or_default());
             }
         }
         // Reads: Read, and Bash `cat` / `head` / `sed -n` of a steering file.
         if ran(c) {
             if matches!(c.name.as_str(), "Read" | "NotebookRead") {
-                if let Some(t) = target_path(c, cwd) {
-                    if let Some(base) = ix.source_of(&t, s) {
+                if let Some(t) = crate::attribute::target_path(&c.name, &c.input, cwd) {
+                    if let Some(base) = p.source_of(&t, s) {
                         // The read shows the version on disk: logged text first.
-                        let shown = c.read_text.and_then(|(start, h)| s.texts.get(&h).map(|t| (start, t)));
-                        let i = match shown {
-                            Some((start, text)) => {
-                                let v = ix.read_version(base, w.view.get(&base).copied(), start, text);
-                                w.set_view(ix, base, v);
-                                v
-                            }
-                            None => w.view_of(ix, base),
-                        };
-                        let range = read_range(c, ix.srcs[i].lines.len());
-                        w.read(ix, out, c, i, range, &t);
+                        let shown = c.read_text.and_then(|(start, h)| s.texts.get(&h).map(|t| (start, t.as_str())));
+                        let i = p.attr.read_view(&mut cx, base, shown, s.start());
+                        let range = read_range(c, p.attr.store.docs[i].idx.lines.len());
+                        p.read(&mut cx, out, s, c, i, range, &t);
                     }
                 }
             } else if c.name == "Bash" {
                 let cmd = c.input.get("command").and_then(Value::as_str).unwrap_or("");
-                for (p, off, lim) in bash_reads(cmd) {
-                    let t = abs(&p);
-                    if let Some(base) = ix.source_of(&t, s) {
-                        let i = w.view_of(ix, base);
-                        let range = line_range(off, lim, ix.srcs[i].lines.len());
-                        w.read(ix, out, c, i, range, &t);
+                for (path, off, lim) in bash_reads(cmd) {
+                    let t = abs(&path);
+                    if let Some(base) = p.source_of(&t, s) {
+                        let i = p.attr.view_of(&mut cx, base, s.start());
+                        let range = line_range(off, lim, p.attr.store.docs[i].idx.lines.len());
+                        p.read(&mut cx, out, s, c, i, range, &t);
                     }
                 }
             }
         }
         // The skill's latest hot line, for later edges (after this call's own reads).
         for (a, l) in hot_now {
-            if let Some(sd) = &ix.srcs[a].skill_dir {
-                w.hot.insert(sd.clone(), (a, l));
+            if let Some(sd) = &p.attr.store.docs[a].skill_dir {
+                cx.hot.insert(sd.clone(), (a, l));
             }
         }
-        for (p, l) in &c.grep_hits {
-            if let Some(base) = ix.source_of(p, s) {
-                let i = w.view_of(ix, base);
-                ix.hits(out, i, *l, agent(c)).reads += 1;
+        for (path, l) in &c.grep_hits {
+            if let Some(base) = p.source_of(path, s) {
+                let i = p.attr.view_of(&mut cx, base, s.start());
+                p.hits(out, i, *l, agent(c)).reads += 1;
             }
         }
         // A skill's body enters context at its invocation.
         if c.name == "Skill" && c.outcome != Some(ToolOutcome::Denied) {
-            if let Some(base) = ix.skill_md_of(c, s) {
+            if let Some(base) = p.skill_md_of(c, s) {
                 let v = match s.injected_hash.get(&c.id) {
                     Some(&h) => {
-                        let v = ix.logged(base, h, s);
-                        w.set_view(ix, base, v);
+                        let v = p.attr.store.logged(base, h, &s.texts);
+                        cx.set_view(&p.attr.store, base, v);
                         v
                     }
-                    None => w.view_of(ix, base),
+                    None => p.attr.view_of(&mut cx, base, s.start()),
                 };
                 if !c.subagent {
-                    let tokens = u64::from(ix.srcs[base].tokens);
-                    add_residency(out, &ix.srcs[base].key, tokens, calls_resident(s, &c.ts));
+                    let doc = &p.attr.store.docs[base];
+                    add_residency(out, &doc.key, u64::from(doc.tokens), calls_resident(s, &c.ts));
                 }
-                w.activate(v);
+                cx.activate(v);
             }
         }
+    }
+}
+
+/// Where a line landed, as a findings row's [`Spot`], and how its version was known.
+fn spot(place: Place) -> (Spot, Option<Via>) {
+    match place {
+        Place::Line(l, via) => (Spot::Line(l), via),
+        Place::Removed { heading, text, via } => (Spot::Removed { heading, text }, Some(via)),
+        Place::Older => (Spot::Older, None),
     }
 }
 
@@ -1304,8 +521,9 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
+    use crate::attribute::paths::template;
     use crate::profile::collect::{reduce, Attributor};
-    use crate::profile::session::{parse_texts, Origin};
+    use crate::profile::session::{Origin, Session};
     use crate::steering::{self, SteeringConfig};
 
     const CLAUDE_MD: &str = "# Proj\n\nRun `make check` before commit.\n\nSee `docs/guide.md` for details.\n";
@@ -1392,7 +610,7 @@ mod tests {
             self.push(json!({"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}));
         }
         fn session(&self) -> Session {
-            parse_texts(Path::new("s.jsonl"), Origin::Run, &self.lines.join("\n"), &[], 4.0)
+            Session::from_trace(&crate::trace::decode_claude(&self.lines.join("\n"), Some(&[])), Path::new("s.jsonl"), Origin::Run, 4.0)
         }
     }
 
@@ -1743,8 +961,9 @@ mod tests {
         let hot: Vec<_> = a.lines.iter().filter(|(_, h)| h.actions > 0).map(|((p, l, _), h)| (p.as_str(), *l, h.actions)).collect();
         assert_eq!(hot, [("CLAUDE.md", 12, 1)], "only make check");
         assert_eq!((a.considered, a.unattributed), (5, 4));
-        assert_eq!(strip_heredocs("a <<EOF\nx\nEOF\nb"), "a <<EOF\nb");
-        assert_eq!(strip_heredocs("a <<< \"$x\"\nb"), "a <<< \"$x\"\nb", "a herestring has no body");
+        // A heredoc body is data; a here-string has no body.
+        assert_eq!(bash_reads("cat <<EOF\ncat x.md\nEOF\ncat y.md"), [("y.md".to_string(), 1, None)]);
+        assert_eq!(bash_reads("cat <<< \"$x\"\ncat z.md"), [("z.md".to_string(), 1, None)]);
     }
 
     #[test]
@@ -1890,43 +1109,6 @@ mod tests {
         assert_eq!(bash_reads("sed -n 3p x.md; head -c 10 y.md; sed 's/a/b/' z.md"), [("x.md".to_string(), 3, Some(1))]);
     }
 
-    /// Debug aid on real data (read-only): `APTITUDE_ATTRIB_ROOT=<repo> cargo test --lib
-    /// attrib_real -- --ignored --nocapture` (`APTITUDE_ATTRIB_USER=1` adds user sessions).
-    /// Prints counts and `path:line` keys only.
-    #[test]
-    #[ignore]
-    fn attrib_real() {
-        let Ok(root) = std::env::var("APTITUDE_ATTRIB_ROOT") else { return };
-        let root = Path::new(&root).canonicalize().unwrap();
-        let src = crate::profile::collect::Sources {
-            projects: crate::profile::session::default_projects_dir().unwrap(),
-            user: std::env::var_os("APTITUDE_ATTRIB_USER").is_some(),
-            runs: true,
-            sessions_glob: None,
-            since: None,
-            chars_per_token: 4.0,
-        };
-        let (sessions, _) = crate::profile::collect::gather(&root, &src);
-        let a = with_ctx(&root, |ctx| attribute(ctx, &sessions));
-        let mut lines: Vec<_> = a.lines.iter().filter(|(_, h)| h.actions > 0).collect();
-        lines.sort_by(|x, y| y.1.actions.cmp(&x.1.actions).then(x.0.cmp(y.0)));
-        eprintln!("sessions {}  considered {}  unattributed {}  ties {}", sessions.len(), a.considered, a.unattributed, a.ties);
-        for ((p, l, ag), h) in lines.iter().take(10) {
-            eprintln!("{p}:{l} [{ag}] actions {} denials {} errors {}", h.actions, h.denials, h.errors);
-        }
-        let mut reads: Vec<_> = a.lines.iter().filter(|(_, h)| h.reads > 0).collect();
-        reads.sort_by_key(|x| std::cmp::Reverse(x.1.reads));
-        eprintln!("lines read: {}  top: {:?}", reads.len(), reads.iter().take(3).map(|(k, h)| (k, h.reads)).collect::<Vec<_>>());
-        let mut res: Vec<_> = a.residency.iter().collect();
-        res.sort_by_key(|x| std::cmp::Reverse(x.1.weighted));
-        for (k, r) in res.iter().take(5) {
-            eprintln!("resident {k}: loads {} weighted {}", r.loads, r.weighted);
-        }
-        for ((f, l, t), n) in a.edges.iter() {
-            eprintln!("edge {f}:{l} -> {t}: {n}");
-        }
-    }
-
     /// Shapes from a proof run, after the skill's fix: the session saw a body that set
     /// `SKILL_DIR` once (old line 8) and had a plugin check (old 14) and a grep (old 18); the
     /// fix removed all three and kept the `add` examples (old 24/27, now 16/19).
@@ -1978,10 +1160,11 @@ mod tests {
         let log = d.path().join("run.jsonl");
         std::fs::write(&log, l.lines.join("\n")).unwrap();
         let calls = crate::parser::parse_jsonl_file(&log).unwrap();
+        let trace = crate::trace::read_claude(&log, std::time::Duration::ZERO).unwrap();
         let skills = [crate::evidence::InstalledSkill { name: "foo".into(), source: root.join("skills/foo") }];
         let ev = crate::evidence::analyze(crate::evidence::EvidenceInput {
             calls: &calls,
-            session_log: Some(&log),
+            trace: Some(&trace),
             skills: &skills,
             ..Default::default()
         });

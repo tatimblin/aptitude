@@ -1,0 +1,16 @@
+$ aptitude profile <TMP>/project --sessions <TMP>/empty/*.jsonl --projects-dir <TMP>/projects
+exit: 0
+--- stdout
+profile of <TMP>/project: static view (no session logs found; --sessions <glob> reads others)
+Tokens are estimates (chars / steering.chars_per_token).
+
+steering files (2)
+  path                   kind       load     tokens
+  CLAUDE.md              claude_md  always       70
+  .claude/settings.json  settings   unknown       0
+
+skills (1)
+  skill  listing  body  md files (tokens)  other files
+  notes       16   137             1 (70)            1
+
+always loaded: 86 tokens (70 from always-loaded files, 16 from skill listings)

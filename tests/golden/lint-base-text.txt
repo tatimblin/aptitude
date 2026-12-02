@@ -1,0 +1,15 @@
+$ aptitude lint --base base
+exit: 0
+--- stdout
+skills/seeded-skill/SKILL.md
+   3  info     section-removed  removed sections `Troubleshooting`, `Planted fixture` but the unchanged description still names "fixture", "planted", "testing"  (aptitude:facts)
+                                  the body no longer mentions these; 6 lines gone
+  19  info     steps-reordered  step `Ship the build to staging.` moved from position 3 to 1 of 3, now first  (aptitude:facts)
+                                  base order: `Build the project with make build.` → `Run the checks with the run script.` → `Ship the build to staging.`
+
+skills/seeded-skill/references/guide.md
+  7  info     moved-to-reference  3 lines moved from SKILL.md (loads on invoke) to references/guide.md (loads only when opened)  (aptitude:facts)
+                                    e.g. "If the run script fails, delete the cache directory and retry it."
+
+0 errors, 0 warnings, 3 info
+3 new findings (6 pre-existing hidden; --all shows them)

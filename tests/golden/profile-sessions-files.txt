@@ -1,0 +1,27 @@
+$ aptitude profile <TMP>/project --sessions <TMP>/sessions/*.jsonl --projects-dir <TMP>/projects --files
+exit: 0
+--- stdout
+findings (2 sessions: 2 yours, 0 runs)
+  failed calls by steering line (4 failed calls in all; each on one line, a compound command on its first part's):
+    .claude/skills/notes/SKILL.md:13  1 denied in 1/2 sessions (variable set at :12 (lint: needs-approval))  `SKILL_DIR=.claude/skills/notes; python3 "$SKILL_DIR"/script…`
+        [A variable set in this command can't be checked before it runs]
+    CLAUDE.md:5                       1 errored in 1/2 sessions                                              `make check`
+        [make: *** [check] Error 1]
+    + 2 calls traced to no line (no match, or a tie)
+  permission prompts you answered, by steering line (2 approved in all):
+    .claude/skills/notes/SKILL.md:13  1 prompt (approved once) in 1/2 sessions             `python3 .claude/skills/notes/scripts/notes.py add --title S…`
+    .claude/skills/notes/SKILL.md:26  1 prompt (approved for the session) in 1/2 sessions  `python3 .claude/skills/notes/scripts/notes.py search --tag …`
+  costliest always-loaded sections (weighted tokens):
+    CLAUDE.md ## Layout        152  (effect: untested → aptitude run --without CLAUDE.md:9)
+    CLAUDE.md ## Releases       72  (effect: untested → aptitude run --without CLAUDE.md:14)
+    CLAUDE.md ## Build          46  (effect: untested → aptitude run --without CLAUDE.md:5)
+    CLAUDE.md # Notes project   16  (effect: untested)
+
+path                                       kind        load       tokens  items  used
+CLAUDE.md                                  claude_md   always         70      7  loaded in 2/2 sessions
+.claude/settings.json                      settings    unknown         0      0
+.claude/skills/notes/SKILL.md              skill       on_invoke     137     12  invoked 1 times
+.claude/skills/notes/references/format.md  skill_file  on_demand      70      8  opened in 1/1 invocations
+.claude/skills/notes/scripts/notes.py      skill_file  on_demand       0      0  opened in 1/1 invocations
+
+always loaded: 86 tokens (70 from always-loaded files, 16 from skill listings)

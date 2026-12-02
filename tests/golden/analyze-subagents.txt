@@ -1,0 +1,30 @@
+$ aptitude analyze <REPO>/tests/fixtures/golden/analyze/subagents.aptitude.yaml <REPO>/tests/fixtures/claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl
+exit: 1
+--- stdout
+
+Analyzing: "Subagents: the auditor reads the migration"
+Session: <REPO>/tests/fixtures/claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl
+Agent: claude
+
+Found 7 tool calls
+
+[01:11:15] Agent: pg-lock-auditor
+[01:11:15] Glob: db/**
+[01:11:26] Read: /w/proj/db/migrations/0042.sql
+[01:11:27] Agent: general-purpose
+[01:11:30] Grep: LOCK
+[01:12:56] Bash: make check
+[01:13:00] Bash: git log -1
+
+Evaluating assertions...
+
+Run evidence:
+  • denied: Read `/w/proj/db/migrations/0042.sql` [1 ALTER TABLE ...]
+
+  ✓ Agent with subagent_type='pg-lock-auditor' called
+  ✗ file read: db/** [in agent pg-lock-auditor]
+    └─ no Read/Grep/Glob/NotebookRead call or Bash read (not denied) touched a path matching 'db/**'
+  ✓ Bash with command='make check' [in main agent] called
+  ✓ Edit|Write not called
+
+Results: 3/4 passed

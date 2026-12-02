@@ -48,6 +48,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::config::Config;
 use crate::lint::{engine, Diagnostic, LintConfig, Severity};
 use crate::steering::{SteeringConfig, SteeringModel};
 
@@ -169,7 +170,7 @@ pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>>
     let Ok(rel) = file.strip_prefix(&root).map(Path::to_path_buf) else {
         return Ok(None);
     };
-    let (cfg, cfg_path) = match LintConfig::discover(&root) {
+    let config = match Config::find(&root) {
         Ok(found) => found,
         Err(_) if !maybe_steering(&root, &rel, &[]) => return Ok(None),
         Err(e) => {
@@ -177,10 +178,10 @@ pub fn evaluate(payload: &str, build: BuildFn) -> anyhow::Result<Option<String>>
             return Err(BrokenConfig(format!("{line}; the hook is off until it parses")).into());
         }
     };
-    if !maybe_steering(&root, &rel, &cfg.steering.include) {
+    if !maybe_steering(&root, &rel, &config.steering.include) {
         return Ok(None);
     }
-    let Some(diags) = findings_if_steering(&root, &rel, original.as_deref(), &cfg, cfg_path.as_deref(), build)?
+    let Some(diags) = findings_if_steering(&root, &rel, original.as_deref(), &config, build)?
     else {
         return Ok(None);
     };
@@ -216,29 +217,17 @@ pub fn maybe_steering(root: &Path, rel: &Path, include: &[String]) -> bool {
 }
 
 /// Warning/error findings in `rel` (repo-relative) that its baseline doesn't have: the
-/// pre-edit content `original` when given, else its HEAD version. Empty if `rel` is not a
+/// pre-edit content `original` when given, else its HEAD version. `None` if `rel` is not a
 /// steering source.
-pub fn new_findings(
-    root: &Path,
-    rel: &Path,
-    original: Option<&[u8]>,
-    cfg: &LintConfig,
-    cfg_path: Option<&Path>,
-    build: BuildFn,
-) -> anyhow::Result<Vec<Diagnostic>> {
-    Ok(findings_if_steering(root, rel, original, cfg, cfg_path, build)?.unwrap_or_default())
-}
-
-/// [`new_findings`], or `None` if `rel` is not a steering source.
 fn findings_if_steering(
     root: &Path,
     rel: &Path,
     original: Option<&[u8]>,
-    cfg: &LintConfig,
-    cfg_path: Option<&Path>,
+    config: &Config,
     build: BuildFn,
 ) -> anyhow::Result<Option<Vec<Diagnostic>>> {
-    let steering = super::steering_config(root, &cfg.steering);
+    let (cfg, cfg_path) = (&LintConfig::from(config), config.file());
+    let steering = config.steering_config(root);
     let model = build(root, &steering)?;
     if model.source(rel).is_none() {
         return Ok(None);
@@ -660,9 +649,9 @@ mod tests {
         assert!(!root.join("written-by-script").exists());
 
         // `aptitude lint` does run it (the test would be vacuous otherwise).
-        let (cfg, cfg_path) = LintConfig::discover(&root).unwrap();
-        let model = mini_build(&root, &cfg.steering).unwrap();
-        engine::lint(&model, &cfg, cfg_path.as_deref(), None, &[]).unwrap();
+        let config = Config::find(&root).unwrap();
+        let model = mini_build(&root, &config.steering).unwrap();
+        engine::lint(&model, &LintConfig::from(&config), config.file(), None, &[]).unwrap();
         assert!(root.join("src/written-by-script").exists());
     }
 
@@ -768,7 +757,7 @@ mod tests {
         let md = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
         assert!(md.contains("scripts/missing.sh"), "{md}");
 
-        let projects = dirs::home_dir().unwrap().join(".claude/projects");
+        let projects = std::env::home_dir().unwrap().join(".claude/projects");
         let session = std::fs::read_dir(&projects)
             .unwrap()
             .filter_map(Result::ok)

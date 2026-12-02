@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::session::{Call, LoadHow, Origin, Session};
+use crate::command::{Script, Scoped};
 use crate::fluent::shell_reads::bash_reads;
 use crate::paths::{normalize_lexical, relativize_with, workdir_forms};
 use crate::steering::{Load, SkillDir, Source, SourceKind, SteeringModel};
@@ -255,7 +256,7 @@ impl<'a> PathMap<'a> {
             root_forms: workdir_forms(root),
             root,
             skills,
-            home: dirs::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string()),
+            home: std::env::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string()),
         }
     }
 
@@ -482,21 +483,24 @@ pub fn opened_paths(c: &Call, cwd: Option<&str>) -> Vec<(String, &'static str)> 
 const INTERPRETERS: &[&str] =
     &["python", "python3", "node", "bash", "sh", "zsh", "ruby", "perl", "deno", "bun", "tsx", "ts-node", "osascript", "swift"];
 
-/// Scripts a Bash command line executes: `<interpreter> [flags] <script>` or a first word
-/// containing `/`. `cd <dir>` is applied lexically to later relative paths.
+/// Scripts a Bash command line executes ([`Script::parts`], substitutions included):
+/// `<interpreter> [flags] <script>` or a first word containing `/`. `cd <dir>` is applied
+/// lexically to later relative paths in its subshell.
 pub fn bash_execs(cmd: &str) -> Vec<String> {
+    let script = Script::parse(cmd);
     let mut out = Vec::new();
-    let mut cd = String::new();
-    for simple in cmd.split(['\n', ';', '|', '&']) {
+    let mut cds = Scoped::new(&script, String::new());
+    for simple in &script.parts {
         let words: Vec<String> = simple
-            .split_whitespace()
-            .map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string())
+            .all_words()
+            .map(|w| w.text.clone())
             .skip_while(|w| w.contains('=') && !w.starts_with('-') && !w.contains('/'))
             .collect();
         let Some(first) = words.first() else { continue };
+        let cd = cds.get(simple.scope);
         if first == "cd" {
             if let Some(d) = words.get(1) {
-                cd = if d.starts_with('/') || cd.is_empty() {
+                *cd = if d.starts_with('/') || cd.is_empty() {
                     normalize_lexical(d)
                 } else {
                     normalize_lexical(&format!("{cd}/{d}"))

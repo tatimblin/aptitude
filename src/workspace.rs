@@ -161,16 +161,6 @@ impl Workspace {
         &self.path
     }
 
-    /// Whether the directory will be kept on drop.
-    pub fn is_kept(&self) -> bool {
-        self.keep
-    }
-
-    /// Keep (or stop keeping) the directory after drop.
-    pub fn set_keep(&mut self, keep: bool) {
-        self.keep = keep;
-    }
-
     /// Keep the directory permanently and return its path.
     pub fn keep(mut self) -> PathBuf {
         self.keep = true;
@@ -519,23 +509,6 @@ pub struct Snapshot {
     files: BTreeMap<PathBuf, u64>,
 }
 
-impl Snapshot {
-    /// Number of files recorded.
-    pub fn len(&self) -> usize {
-        self.files.len()
-    }
-
-    /// True when no files were recorded.
-    pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
-    }
-
-    /// The recorded relative paths, sorted.
-    pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.files.keys().map(PathBuf::as_path)
-    }
-}
-
 /// Hash every file under `root`, skipping `.git` and any path component equal
 /// to an entry of `excludes`. Symlinks are not followed (their target path is
 /// hashed instead).
@@ -833,10 +806,8 @@ mod tests {
         assert!(kept.exists(), "kept workspace should remain");
         fs::remove_dir_all(&kept).unwrap();
 
-        let mut c = prepare(fx.path(), &[], &PrepareOptions { keep: true, ..opts() }).unwrap();
-        assert!(c.is_kept());
+        let c = prepare(fx.path(), &[], &PrepareOptions { keep: true, ..opts() }).unwrap();
         let c_path = c.path().to_path_buf();
-        c.set_keep(true);
         drop(c);
         assert!(c_path.exists());
         fs::remove_dir_all(&c_path).unwrap();
@@ -943,7 +914,7 @@ mod tests {
         let excludes = vec!["node_modules".to_string()];
 
         let before = snapshot(p, &excludes).unwrap();
-        assert_eq!(before.len(), 3);
+        assert_eq!(before.files.len(), 3);
 
         fs::write(p.join("mod.txt"), "after").unwrap();
         fs::remove_file(p.join("gone.txt")).unwrap();

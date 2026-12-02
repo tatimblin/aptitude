@@ -59,7 +59,10 @@
 
 pub mod agents;
 #[cfg(feature = "yaml")]
+pub mod attribute;
+#[cfg(feature = "yaml")]
 pub mod cli;
+pub mod command;
 pub mod config;
 pub mod discovery;
 #[cfg(feature = "yaml")]
@@ -90,6 +93,7 @@ pub mod stats;
 pub mod steering;
 pub mod streaming;
 pub mod template;
+pub mod trace;
 #[cfg(feature = "yaml")]
 pub mod trigger;
 pub mod workspace;

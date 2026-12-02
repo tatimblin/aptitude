@@ -8,15 +8,17 @@
 //!   `run --without` effect of their items (or the command that would measure it);
 //! - skill files no invocation opened.
 //!
-//! Counts only. A hit from a session that had another version of the file is counted under
-//! the file (`older_version`), not on a current line.
+//! Counts only. A hit from a session that saw another version of the file lands on a current
+//! line only when the diff maps its line there exactly; a line changed or deleted since is
+//! named as removed, under its nearest surviving heading; a version with no known text is
+//! counted under the file (`(older version of <file>)`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
 
-use super::attrib::{Attribution, CallTally};
+use super::attrib::{Attribution, CallTally, Spot};
 use super::measure::{Context, Profile};
 use super::pprof::effects;
 use crate::steering::{ItemKind, Load, SourceKind};
@@ -48,10 +50,18 @@ pub struct Findings {
 pub struct LineFinding {
     /// Repo-relative path.
     pub path: String,
-    /// 1-based line; `None` for calls from sessions with another version of the file.
+    /// 1-based current line; `None` for a removed line or a version with unknown text.
     pub line: Option<u32>,
+    /// For a line changed or deleted since the version the sessions saw: what it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<RemovedLine>,
     /// Calls.
     pub calls: u64,
+    /// Of those, from sessions that saw another version of the file (mapped by a line diff).
+    pub from_older: u64,
+    /// Of those, mapped from a version inferred from git by commit time (`via: git-time`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub via_git_time: u64,
     /// Of those, denied.
     pub denied: u64,
     /// Of those, errored.
@@ -65,6 +75,21 @@ pub struct LineFinding {
     /// The most frequent reason (first line of the result text), for failed calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// A line of an older version that changed or was deleted since.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemovedLine {
+    /// Its nearest enclosing heading that survives, as it reads now.
+    pub heading: Option<String>,
+    /// That heading's current line.
+    pub heading_line: Option<u32>,
+    /// The old line, trimmed.
+    pub text: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One section of an always-loaded file.
@@ -105,13 +130,26 @@ fn most(m: &BTreeMap<String, u64>) -> Option<String> {
     m.iter().find(|(_, n)| *n == max).map(|(k, _)| k.clone())
 }
 
-fn line_findings(m: &BTreeMap<(String, Option<u32>), CallTally>) -> Vec<LineFinding> {
+fn line_findings(m: &BTreeMap<(String, Spot), CallTally>) -> Vec<LineFinding> {
     let mut v: Vec<LineFinding> = m
         .iter()
-        .map(|((path, line), t)| LineFinding {
+        .map(|((path, spot), t)| LineFinding {
             path: path.clone(),
-            line: *line,
+            line: match spot {
+                Spot::Line(l) => Some(*l),
+                _ => None,
+            },
+            removed: match spot {
+                Spot::Removed { heading, text } => Some(RemovedLine {
+                    heading: heading.as_ref().map(|h| h.1.clone()),
+                    heading_line: heading.as_ref().map(|h| h.0),
+                    text: text.clone(),
+                }),
+                _ => None,
+            },
             calls: t.calls,
+            from_older: t.from_older,
+            via_git_time: t.via_git_time,
             denied: t.denied,
             errored: t.errored,
             sessions: t.sessions.len(),
@@ -251,10 +289,32 @@ fn short(s: &str, max: usize) -> String {
 }
 
 fn place(f: &LineFinding) -> String {
-    match f.line {
-        Some(l) => format!("{}:{l}", f.path),
-        None => format!("(older version of {})", f.path),
+    match (f.line, &f.removed) {
+        (Some(l), _) => format!("{}:{l}", f.path),
+        (None, Some(r)) => {
+            let what = format!("(line removed since: `{}`)", short(&r.text, 60));
+            match &r.heading {
+                Some(h) => format!("{} {} {what}", f.path, short(h, 50)),
+                None => format!("{} {what}", f.path),
+            }
+        }
+        (None, None) => format!("(older version of {})", f.path),
     }
+}
+
+/// ` (incl. N from older versions)` for a current line some of whose calls were mapped.
+fn older_note(f: &LineFinding) -> String {
+    if f.line.is_some() && f.from_older > 0 {
+        format!(" (incl. {} from older versions)", f.from_older)
+    } else {
+        String::new()
+    }
+}
+
+/// The width of the place column: the longest place up to 60 characters (a longer one, a
+/// removed line, overflows rather than pushing every row right).
+fn place_width<'a>(places: impl Iterator<Item = &'a str>) -> usize {
+    places.map(|p| p.chars().count()).filter(|n| *n <= 60).max().unwrap_or(0)
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -306,12 +366,12 @@ pub fn text(f: &Findings, p: &Profile, cap: Option<usize>) -> String {
             }
             rows.push((
                 place(x),
-                format!("{} in {}/{} sessions", what.join(", "), x.sessions, f.sessions),
+                format!("{} in {}/{} sessions{}", what.join(", "), x.sessions, f.sessions, older_note(x)),
                 x.example.as_deref().map(|e| format!("`{}`", short(e, 60))).unwrap_or_default(),
                 x.reason.clone(),
             ));
         }
-        let w0 = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+        let w0 = place_width(rows.iter().map(|r| r.0.as_str()));
         let w1 = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0);
         for (a, b, c, r) in rows {
             o.push_str(format!("    {a:<w0$}  {b:<w1$}  {c}").trim_end());
@@ -338,12 +398,19 @@ pub fn text(f: &Findings, p: &Profile, cap: Option<usize>) -> String {
             .map(|x| {
                 (
                     place(x),
-                    format!("{} ({}) in {}/{} sessions", plural(x.calls, "prompt", "prompts"), approvals(&x.decided_by), x.sessions, f.sessions),
+                    format!(
+                        "{} ({}) in {}/{} sessions{}",
+                        plural(x.calls, "prompt", "prompts"),
+                        approvals(&x.decided_by),
+                        x.sessions,
+                        f.sessions,
+                        older_note(x)
+                    ),
                     x.example.as_deref().map(|e| format!("`{}`", short(e, 60))).unwrap_or_default(),
                 )
             })
             .collect();
-        let w0 = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+        let w0 = place_width(rows.iter().map(|r| r.0.as_str()));
         let w1 = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0);
         for (a, b, c) in rows {
             o.push_str(format!("    {a:<w0$}  {b:<w1$}  {c}").trim_end());
@@ -416,15 +483,29 @@ mod tests {
 
     #[test]
     fn older_versions_rank_with_lines_but_name_no_line() {
-        let mut m: BTreeMap<(String, Option<u32>), CallTally> = BTreeMap::new();
+        let mut m: BTreeMap<(String, Spot), CallTally> = BTreeMap::new();
         let tally = |calls: u64| CallTally { calls, denied: calls, ..Default::default() };
-        m.insert(("a.md".into(), Some(3)), tally(1));
-        m.insert(("a.md".into(), None), tally(4));
-        m.insert(("b.md".into(), Some(9)), tally(2));
+        m.insert(("a.md".into(), Spot::Line(3)), tally(1));
+        m.insert(("a.md".into(), Spot::Older), tally(5));
+        m.insert(("b.md".into(), Spot::Line(9)), CallTally { from_older: 2, ..tally(3) });
+        let removed = Spot::Removed { heading: Some((7, "## Paths".into())), text: "SKILL_DIR=/abs/path".into() };
+        m.insert(("c.md".into(), removed), tally(4));
+        m.insert(("c.md".into(), Spot::Removed { heading: None, text: "gone".into() }), tally(2));
         let v = line_findings(&m);
-        assert_eq!(v.iter().map(|x| (x.path.as_str(), x.line)).collect::<Vec<_>>(), [("a.md", None), ("b.md", Some(9)), ("a.md", Some(3))]);
-        assert_eq!(place(&v[0]), "(older version of a.md)");
-        assert_eq!(place(&v[1]), "b.md:9");
+        let places: Vec<String> = v.iter().map(place).collect();
+        assert_eq!(
+            places,
+            [
+                "(older version of a.md)",
+                "c.md ## Paths (line removed since: `SKILL_DIR=/abs/path`)",
+                "b.md:9",
+                "c.md (line removed since: `gone`)",
+                "a.md:3"
+            ]
+        );
+        assert_eq!(older_note(&v[2]), " (incl. 2 from older versions)");
+        assert_eq!(older_note(&v[1]), "", "a removed line is from an older version by definition");
+        assert_eq!(older_note(&v[4]), "");
     }
 
     #[test]

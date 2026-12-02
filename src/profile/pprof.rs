@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::attrib::{Attribution, Labels, LineHits};
+use super::attrib::{Attribution, Labels, LineHits, OffLine};
 use super::measure::{is_build_artifact, Profile};
 use super::render::HotLines;
 use crate::ledger::{Arm, RunRecord};
@@ -522,8 +522,15 @@ fn layout(model: &SteeringModel, path: &str, filename: &str, tokens: u32, cpt: f
 #[derive(Default, Clone)]
 struct Extras {
     hits: Vec<(u32, String, LineHits)>,
+    /// Hits from other versions on no current line.
+    off: Vec<(OffLine, String, LineHits)>,
     weighted: i64,
 }
+
+/// Frame of hits on lines removed since the session's version, under their heading.
+pub const REMOVED_FRAME: &str = "(removed since)";
+/// Frame of hits from a version of the file whose text is unknown.
+pub const OLDER_FRAME: &str = "(older version)";
 
 /// Emit `lay` under `parent`: tokens × `mult` per line, residency spread by tokens, hot
 /// lines on their exact line.
@@ -546,8 +553,19 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
         v[WEIGHTED_COST] = wc[k];
         b.add_values(&s, v, &[], &[]);
     }
-    for (line, agent, h) in &ex.hits {
-        let s = lay.stack_at(b, parent, *line);
+    let hits = ex.hits.iter().map(|(line, agent, h)| (lay.stack_at(b, parent, *line), agent, h)).collect::<Vec<_>>();
+    let off = ex.off.iter().map(|(at, agent, h)| {
+        // A removed line: a child of its nearest surviving heading, at the heading's line.
+        let (mut s, name, line) = match at {
+            OffLine::Removed(Some(head)) => (lay.ref_parent(b, parent, *head), REMOVED_FRAME, i64::from(*head)),
+            OffLine::Removed(None) => ([parent, &[lay.file_frame(b, 1)]].concat(), REMOVED_FRAME, 1),
+            OffLine::Older => ([parent, &[lay.file_frame(b, 1)]].concat(), OLDER_FRAME, 1),
+        };
+        s.push(b.frame(name, &lay.filename, line, line));
+        (s, agent, h)
+    });
+    let all: Vec<_> = hits.into_iter().chain(off.collect::<Vec<_>>()).collect();
+    for (s, agent, h) in all {
         let mut v = [0; N];
         v[ACTIONS] = h.actions as i64;
         v[DENIALS] = h.denials as i64;
@@ -672,6 +690,9 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
     let mut out: BTreeMap<String, Extras> = BTreeMap::new();
     for ((path, line, agent), h) in &a.lines {
         out.entry(path.clone()).or_default().hits.push((*line, agent.clone(), *h));
+    }
+    for ((path, at, agent), h) in &a.off_lines {
+        out.entry(path.clone()).or_default().off.push((*at, agent.clone(), *h));
     }
     for (path, r) in &a.residency {
         let e = out.entry(path.clone()).or_default();
@@ -1401,6 +1422,25 @@ mod tests {
         assert_eq!(total(&s, WEIGHTED_COST), 37);
         assert!(s.iter().filter(|x| x.1[WEIGHTED_COST] > 0).all(|x| x.0[1].0 == "CLAUDE.md"));
         assert!(!types.iter().any(|t| t == "token_calls"));
+        assert_eq!(total(&s, ACTIONS), 3);
+    }
+
+    #[test]
+    fn hits_on_removed_lines_hang_under_their_heading() {
+        let f = fx();
+        let mut attrib = Attribution::default();
+        let md = "skills/foo/SKILL.md".to_string();
+        let denied = LineHits { actions: 2, denials: 2, ..Default::default() };
+        attrib.off_lines.insert((md.clone(), OffLine::Removed(Some(11)), "main".into()), denied);
+        attrib.off_lines.insert((md.clone(), OffLine::Older, "main".into()), LineHits { actions: 1, ..Default::default() });
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib };
+        let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
+        let r = s.iter().find(|x| x.1[DENIALS] > 0).unwrap();
+        assert_eq!(names(r), ["skill:foo", "skills/foo/SKILL.md", "# Foo", "## Run", REMOVED_FRAME]);
+        assert_eq!((r.0.last().unwrap().2, r.1[ACTIONS], r.1[DENIALS]), (11, 2, 2), "at the heading's line");
+        let o = s.iter().find(|x| x.1[ACTIONS] == 1).unwrap();
+        assert_eq!(names(o), ["skill:foo", "skills/foo/SKILL.md", OLDER_FRAME]);
         assert_eq!(total(&s, ACTIONS), 3);
     }
 

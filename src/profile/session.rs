@@ -99,6 +99,9 @@ pub struct Call {
     /// match line in the result (`path:line:` forms, or `line:` when `path` is one file).
     /// Paths and numbers only; the matched text is never kept.
     pub grep_hits: Vec<(String, u32)>,
+    /// For a successful `Read` of a markdown file: `(first line, hash)` of the text it
+    /// returned (in [`Session::texts`]), line-number prefixes stripped.
+    pub read_text: Option<(u32, u64)>,
 }
 
 /// The facts of one session.
@@ -141,9 +144,24 @@ pub struct Session {
     pub model: Option<String>,
     /// The ledger steering hash, for ledger runs.
     pub steering_hash: Option<String>,
+    /// Steering text the session saw, by [`text_hash`]: the content of each load, each
+    /// injected SKILL.md body, each markdown `Read` result. What maps its line numbers onto
+    /// the working tree's ([`super::versions`]).
+    pub texts: HashMap<u64, String>,
 }
 
 impl Session {
+    /// The earliest timestamp in the log (loads, prompts, calls, API calls), if any.
+    pub fn start(&self) -> Option<&str> {
+        let firsts = [
+            self.loads.iter().map(|l| l.ts.as_str()).filter(|t| !t.is_empty()).min(),
+            self.prompts.first().map(String::as_str),
+            self.calls.iter().map(|c| c.ts.as_str()).filter(|t| !t.is_empty()).min(),
+            self.api_calls.first().map(String::as_str),
+        ];
+        firsts.into_iter().flatten().min()
+    }
+
     /// The Skill invocations: `(index into calls, skill param)`.
     pub fn invocations(&self) -> Vec<(usize, String)> {
         self.calls
@@ -252,6 +270,42 @@ struct Acc {
     reasons: HashMap<String, String>,
     hits: HashMap<String, Vec<(String, u32)>>,
     summaries: Vec<String>,
+    /// Read calls of markdown files: id → file_path.
+    reads: HashMap<String, String>,
+    /// Read results: id → (first line, text hash).
+    read_texts: HashMap<String, (u32, u64)>,
+}
+
+/// Largest Read result kept as text.
+const MAX_READ_TEXT: usize = 256 * 1024;
+
+/// The file text of a Read result: `(first line, text)`. From the line's
+/// `toolUseResult.file` (`content`, `startLine`) when it is for `path`, else from the result
+/// text with Claude Code's line-number prefixes (`    12→`, `12\t`) stripped, up to the first
+/// line without one.
+pub fn read_result(o: &Value, text: &str, path: &str) -> Option<(u32, String)> {
+    if let Some(f) = o.pointer("/toolUseResult/file") {
+        if f.get("filePath").and_then(Value::as_str) == Some(path) {
+            let content = f.get("content").and_then(Value::as_str)?;
+            let start = f.get("startLine").and_then(Value::as_u64).unwrap_or(1).max(1);
+            return Some((start as u32, content.to_string()));
+        }
+    }
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"^\s*(\d+)(?:→|\t)(.*)$").unwrap());
+    let mut start = None;
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let Some(c) = re.captures(line) else { break };
+        let n: u32 = c[1].parse().ok()?;
+        match start {
+            None => start = Some(n),
+            Some(s) if n != s + out.len() as u32 => break,
+            _ => {}
+        }
+        out.push(c.get(2).map_or("", |m| m.as_str()));
+    }
+    Some((start?, out.join("\n")))
 }
 
 /// `(tool_use_id, outcome, result text)` for each tool_result on a user line. The denial
@@ -338,6 +392,9 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                         for f in a.get("files").and_then(Value::as_array).into_iter().flatten() {
                             let Some(p) = f.get("path").and_then(Value::as_str) else { continue };
                             let content = f.get("content").and_then(Value::as_str).unwrap_or("");
+                            if !content.is_empty() {
+                                s.texts.entry(text_hash(content)).or_insert_with(|| content.to_string());
+                            }
                             s.loads.push(LoadEvent {
                                 path: p.to_string(),
                                 mem_type: f.get("type").and_then(Value::as_str).map(String::from),
@@ -359,6 +416,9 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                             .and_then(Value::as_str)
                             .or_else(|| a.get("content").and_then(Value::as_str))
                             .unwrap_or("");
+                        if !content.is_empty() {
+                            s.texts.entry(text_hash(content)).or_insert_with(|| content.to_string());
+                        }
                         s.loads.push(LoadEvent {
                             path: p.to_string(),
                             mem_type: a.pointer("/content/type").and_then(Value::as_str).map(String::from),
@@ -390,6 +450,15 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                             acc.reasons.insert(id.clone(), r);
                         }
                     }
+                    if let Some(path) = acc.reads.get(&id) {
+                        if outcome == ToolOutcome::Success && !acc.read_texts.contains_key(&id) && text.len() <= MAX_READ_TEXT {
+                            if let Some((start, t)) = read_result(&o, &text, path) {
+                                let h = text_hash(&t);
+                                s.texts.entry(h).or_insert(t);
+                                acc.read_texts.insert(id.clone(), (start, h));
+                            }
+                        }
+                    }
                     if let Some((path, cwd)) = acc.grep.get(&id) {
                         if outcome == ToolOutcome::Success && !acc.hits.contains_key(&id) {
                             let h = grep_hits(&text, path.as_deref(), cwd.as_deref());
@@ -406,7 +475,10 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                         if let Some(rest) = t.strip_prefix("Base directory for this skill:") {
                             let dir = rest.lines().next().unwrap_or("").trim().to_string();
                             s.base_dirs.insert(src.to_string(), dir);
-                            s.injected_hash.insert(src.to_string(), text_hash(injected_body(&t)));
+                            let body = injected_body(&t);
+                            let h = text_hash(body);
+                            s.injected_hash.insert(src.to_string(), h);
+                            s.texts.entry(h).or_insert_with(|| body.to_string());
                         }
                         *s.injected.entry(src.to_string()).or_insert(0) += tokens(&t, cpt);
                         continue;
@@ -439,6 +511,11 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                         let path = input.get("path").and_then(Value::as_str).map(String::from);
                         acc.grep.insert(id.clone(), (path, line_cwd.clone()));
                     }
+                    if name == "Read" {
+                        if let Some(p) = input.get("file_path").and_then(Value::as_str).filter(|p| p.to_ascii_lowercase().ends_with(".md")) {
+                            acc.reads.insert(id.clone(), join_path(line_cwd.as_deref(), p));
+                        }
+                    }
                     s.calls.push(Call {
                         id,
                         ts: ts.clone(),
@@ -449,6 +526,7 @@ fn scan_lines(text: &str, s: &mut Session, acc: &mut Acc, main: bool, cpt: f64) 
                         decided_by: None,
                         reason: None,
                         grep_hits: Vec::new(),
+                        read_text: None,
                     });
                 }
             }
@@ -477,6 +555,7 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
         arm: None,
         model: None,
         steering_hash: None,
+        texts: HashMap::new(),
     };
     let mut acc = Acc::default();
     scan_lines(main, &mut s, &mut acc, true, cpt);
@@ -491,6 +570,7 @@ pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String]
         if let Some(h) = acc.hits.remove(&c.id) {
             c.grep_hits = h;
         }
+        c.read_text = acc.read_texts.remove(&c.id);
     }
     if s.compactions.is_empty() {
         s.compactions = std::mem::take(&mut acc.summaries);
@@ -521,4 +601,24 @@ pub fn parse_file(path: &Path, origin: Origin, cpt: f64) -> std::io::Result<Sess
         }
     }
     Ok(parse_texts(path, origin, &main, &subs, cpt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_results_give_the_file_text_and_its_first_line() {
+        let none = json!({});
+        assert_eq!(read_result(&none, "     1→# A\n     2→\n     3→b", "/a.md"), Some((1, "# A\n\nb".into())));
+        // Tab form, a ranged read, a trailing reminder dropped.
+        let t = "12\tx\n13\ty\n\n<system-reminder>z</system-reminder>";
+        assert_eq!(read_result(&none, t, "/a.md"), Some((12, "x\ny".into())));
+        assert_eq!(read_result(&none, "File unchanged since last read.", "/a.md"), None);
+        // The structured result wins when it is for this file.
+        let o = json!({"toolUseResult":{"file":{"filePath":"/a.md","content":"p\nq","startLine":5}}});
+        assert_eq!(read_result(&o, "ignored", "/a.md"), Some((5, "p\nq".into())));
+        assert_eq!(read_result(&o, "1\tr", "/b.md"), Some((1, "r".into())));
+    }
 }

@@ -68,8 +68,9 @@ pub enum Event {
     Call(Call),
     /// A steering file entering context (main log only).
     Load(Load),
-    /// A `skill_listing` attachment: the skill names listed to the agent.
-    Listing { names: Vec<String> },
+    /// A `skill_listing` attachment: the skill names listed to the agent. `file`: which log
+    /// it is in (0 the main log, as [`Call::file`]).
+    Listing { names: Vec<String>, file: usize },
     /// An API call: an assistant message, once per `message.id` and log file (lines
     /// without an id each count as one).
     Api(Api),
@@ -81,8 +82,9 @@ pub enum Event {
     /// An `isMeta` user line injected for a tool call (`sourceToolUseID`): a Skill call's
     /// SKILL.md body (`Base directory for this skill: <dir>\n\n<body>`), among others.
     Injected { source: String, text: String, main: bool },
-    /// A `max_turns_reached` attachment: the run stopped at `--max-turns`.
-    MaxTurns,
+    /// A `max_turns_reached` attachment: the run stopped at `--max-turns`. `file`: which log
+    /// it is in (0 the main log, as [`Call::file`]).
+    MaxTurns { file: usize },
 }
 
 /// One tool call.

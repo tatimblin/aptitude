@@ -316,7 +316,7 @@ impl Decoder {
                     self.trace.events.push(Event::Compaction { ts, summary: false });
                 }
             }
-            Some("attachment") => self.attachment(o, &ts, main),
+            Some("attachment") => self.attachment(o, &ts, file),
             _ => {}
         }
     }
@@ -409,7 +409,8 @@ impl Decoder {
         }
     }
 
-    fn attachment(&mut self, o: &Value, ts: &str, main: bool) {
+    fn attachment(&mut self, o: &Value, ts: &str, file: usize) {
+        let main = file == 0;
         let Some(a) = o.get("attachment") else { return };
         let mut load = |path: &str, mem_type: Option<String>, how: LoadHow, text: &str| {
             if !text.is_empty() {
@@ -450,9 +451,9 @@ impl Decoder {
                     .flatten()
                     .filter_map(|n| n.as_str().map(String::from))
                     .collect();
-                self.trace.events.push(Event::Listing { names });
+                self.trace.events.push(Event::Listing { names, file });
             }
-            Some("max_turns_reached") => self.trace.events.push(Event::MaxTurns),
+            Some("max_turns_reached") => self.trace.events.push(Event::MaxTurns { file }),
             _ => {}
         }
     }

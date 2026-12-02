@@ -231,7 +231,7 @@ impl Session {
                         read_text: c.read_text,
                     });
                 }
-                Event::Call(_) | Event::MaxTurns => {}
+                Event::Call(_) | Event::MaxTurns { .. } => {}
                 Event::Load(l) => s.loads.push(LoadEvent {
                     path: l.path.clone(),
                     mem_type: l.mem_type.clone(),
@@ -240,7 +240,7 @@ impl Session {
                     ts: l.ts.clone(),
                     hash: text_hash(&l.text),
                 }),
-                Event::Listing { names } => s.listed.extend(names.iter().cloned()),
+                Event::Listing { names, .. } => s.listed.extend(names.iter().cloned()),
                 Event::Api(a) => {
                     if a.file == 0 && a.msg_id.is_some() && !a.ts.is_empty() {
                         s.api_calls.push(a.ts.clone());

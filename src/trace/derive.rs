@@ -69,11 +69,12 @@ impl Trace {
             .collect()
     }
 
-    /// Skill names listed to the agent (`skill_listing`), first listing order, once each.
+    /// Skill names listed to the main agent (the main log's `skill_listing`s; a
+    /// subagent's own listing is left out), first listing order, once each.
     pub fn listed(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for e in &self.events {
-            if let Event::Listing { names } = e {
+            if let Event::Listing { names, file: 0 } = e {
                 for n in names {
                     if !out.contains(n) {
                         out.push(n.clone());
@@ -84,9 +85,9 @@ impl Trace {
         out
     }
 
-    /// The run stopped at `--max-turns`.
+    /// The main agent's run stopped at `--max-turns` (a `max_turns_reached` in the main log).
     pub fn max_turns_reached(&self) -> bool {
-        self.events.iter().any(|e| matches!(e, Event::MaxTurns))
+        self.events.iter().any(|e| matches!(e, Event::MaxTurns { file: 0 }))
     }
 
     /// Hash of the skill text the main session loaded (the injected `Base directory for this

@@ -908,6 +908,42 @@ mod tests {
         assert_eq!(s.confirmed_misses(PromptKind::ShouldNot), 0);
     }
 
+    /// A subagent's own skill listing and max-turns stop are not the main agent's: the
+    /// trigger evidence reads the main log's only.
+    #[test]
+    fn subagent_listing_and_max_turns_are_ignored() {
+        use serde_json::json;
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("s1.jsonl");
+        let listing = |names: &[&str]| json!({"type":"attachment","attachment":{"type":"skill_listing","names":names}});
+        let lines = [
+            json!({"type":"user","cwd":"/w","message":{"role":"user","content":"greet"}}),
+            listing(&["k0"]),
+            json!({"type":"assistant","cwd":"/w","message":{"id":"m1","model":"claude-sonnet-5-5","role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":"Agent","input":{"prompt":"x"}}]}}),
+            json!({"type":"user","cwd":"/w","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}}),
+        ];
+        let text = |ls: &[serde_json::Value]| ls.iter().map(|l| l.to_string() + "\n").collect::<String>();
+        std::fs::write(&main, text(&lines)).unwrap();
+        let sub = d.path().join("s1/subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_lines = [
+            json!({"type":"user","isSidechain":true,"message":{"role":"user","content":"x"}}),
+            listing(&["other-skill"]),
+            json!({"type":"attachment","attachment":{"type":"max_turns_reached","maxTurns":1,"turnCount":2}}),
+        ];
+        std::fs::write(sub.join("agent-a1.jsonl"), text(&sub_lines)).unwrap();
+
+        let trace = crate::trace::read_claude(&main, std::time::Duration::ZERO).unwrap();
+        assert!(trace.events.iter().any(|e| matches!(e, crate::trace::Event::MaxTurns { file: 1 })), "the subagent log was decoded");
+        let calls = trace.tool_calls().unwrap();
+        let ev = evidence(&calls, &trace, "k0", Some(0)).unwrap();
+        assert_eq!(ev.listed, ["k0"]);
+        assert!(!ev.max_turns_reached);
+        // The subagent's max-turns stop does not make the main agent's exit 1 a normal stop.
+        assert!(evidence(&calls, &trace, "k0", Some(1)).is_err());
+    }
+
     #[test]
     fn nonzero_exit_without_max_turns_is_an_error() {
         let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-2.1.332/skills");

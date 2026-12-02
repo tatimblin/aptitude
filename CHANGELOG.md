@@ -81,6 +81,7 @@ are config, and opinions belong in your own rules.
 | `aptitude run <path>` (one path, required) | `aptitude run [PATH]...` (defaults to `.`) | Nothing. |
 | `--list-tests` listed matched files | It prints the run plan and token estimates; nothing runs | Scripts that parsed the file list should use `run --json --list-tests`. |
 | Runs inherited your user MCP servers and claude.ai connectors | They are isolated by default (`--strict-mcp-config`; the project's `.mcp.json` is kept) | Add `mcp: allow` to a test, or under `defaults:`, to restore the old behaviour. |
+| `file_read` / `file_not_read` counted only Read, Grep, Glob and NotebookRead | They also count files read through Bash (`cat`, `sed`, `head`, ...) | A `file_not_read` that passed only because the agent `cat`-ed the file will now fail. That failure is a correct result. |
 | No limit on runs | Over 60 planned runs, `run` exits 2 without running | Raise `run.max_runs` in `.aptitude.yaml`, or pass `--max-runs N`. |
 | Nothing was written to the repo | Each run appends to `.aptitude/runs.jsonl` | Commit it to keep history for `--stats`, or add `.aptitude/` to `.gitignore`. Set `ledger: false` to stop writing it. |
 | Session logs printed as a bare ID when piped | When output isn't a terminal they print as the full path | Nothing; `analyze` accepts either. |

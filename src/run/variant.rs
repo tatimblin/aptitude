@@ -2355,7 +2355,7 @@ mod tests {
         let root = tmp.path().join("repo");
         copy_dir(&src, &root);
         let root = root.canonicalize().unwrap();
-        let (cfg, _) = Config::load(&root.join(".aptitude.yaml")).unwrap();
+        let cfg = Config::load(&root.join(".aptitude.yaml")).unwrap();
         let m = crate::steering::build(&root, &cfg.steering).unwrap();
         let filler = resolve_target(&m, &root, &root, "CLAUDE.md:4").unwrap().id.clone();
         let pnpm = resolve_target(&m, &root, &root, "CLAUDE.md:3").unwrap().id.clone();

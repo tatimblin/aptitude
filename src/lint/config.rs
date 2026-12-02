@@ -57,7 +57,7 @@ trigger: { max_runs: 10 }
         let path = dir.path().join(".aptitude.yaml");
         std::fs::write(&path, yaml).unwrap();
 
-        let c = LintConfig::from(&Config::load(&path).unwrap().0);
+        let c = LintConfig::from(&Config::load(&path).unwrap());
         assert_eq!(c.extends, vec!["aptitude:facts", "./team-style.yaml"]);
         assert_eq!(c.rules.len(), 2);
         assert_eq!(c.steering.chars_per_token, 3.5);

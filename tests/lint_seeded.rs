@@ -10,7 +10,7 @@ use aptitude::lint::engine;
 fn seeded_fixture_reports_exactly_the_planted_defects() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lint-seeded");
     let cfg_path = root.join(".aptitude.yaml");
-    let config = aptitude::config::Config::load(&cfg_path).unwrap().0;
+    let config = aptitude::config::Config::load(&cfg_path).unwrap();
     let cfg = LintConfig::from(&config);
     let model = aptitude::steering::build(&root, &cfg.steering).unwrap();
     let (coverage, _) = aptitude::experiment::coverage::build(&root, &config, &model).unwrap();

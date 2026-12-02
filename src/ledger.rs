@@ -517,7 +517,7 @@ pub struct LedgerTarget {
 /// Whether the ledger is on for `root`: `ledger: false` in `.aptitude.yaml` turns it off. A
 /// config that fails to parse leaves it on (the run reports the config error elsewhere).
 pub fn enabled(root: &Path) -> bool {
-    crate::config::Config::discover(root).is_none_or(|(c, _)| c.ledger)
+    crate::config::Config::find(root).map_or(true, |c| c.ledger)
 }
 
 /// Append `record` unless the ledger is off; on failure return a warning instead of failing

@@ -51,7 +51,7 @@ impl StatsConfig {
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
         match path {
             None => Ok(Self::default()),
-            Some(p) => crate::config::Config::load(p)?.0.stats(),
+            Some(p) => crate::config::Config::load(p)?.stats(),
         }
     }
 }
@@ -765,8 +765,8 @@ impl LogEval {
         let (mut test, opts) = crate::yaml::load_test_with_options(path).ok()?;
         let defaults = path
             .parent()
-            .and_then(crate::config::Config::discover)
-            .map(|(c, _)| c.defaults)
+            .and_then(|p| crate::config::Config::find(p).ok())
+            .map(|c| c.defaults)
             .unwrap_or_default();
         let allowed_tools = defaults.merged_with(&opts.run_settings()).allowed_tools.unwrap_or_default();
         let decided = |a: &Assertion| {

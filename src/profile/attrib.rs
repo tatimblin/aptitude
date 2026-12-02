@@ -65,7 +65,8 @@ use super::measure::{is_build_artifact, Context, PathMap};
 use super::session::{skill_body, text_hash, Call, Session};
 use super::versions::{epoch, line_map, skill_version, History, Via};
 use crate::steering::markdown::LineIndex;
-use crate::steering::prescribe::{mentions_script, prescribe, split_commands, strip_heredocs, DocRef};
+use crate::command::Script;
+use crate::steering::prescribe::{mentions_script, prescribe, DocRef};
 use crate::steering::shell::Ask;
 use crate::parser::ToolOutcome;
 use crate::steering::{RefKind, SourceKind};
@@ -490,24 +491,16 @@ fn template(path: &str) -> Option<regex::Regex> {
 
 /// The steering-relevant reads in a Bash command: `cat FILE...` (whole files), `head [-n N]
 /// FILE...` (the first N lines, default 10), `sed -n 'A[,B]p' FILE...`. Each as `(path as
-/// written, first line, line count or None for the rest)`.
+/// written, first line, line count or None for the rest)`. Commands inside `$(...)` and
+/// `<(...)` count; backtick bodies do not.
 fn bash_reads(cmd: &str) -> Vec<(String, u64, Option<u64>)> {
     let mut out = Vec::new();
-    for simple in split_commands(&strip_heredocs(cmd), true) {
-        let mut words: Vec<String> = Vec::new();
-        let mut redirect = false;
-        for w in simple.split_whitespace() {
-            if redirect {
-                redirect = false;
-                continue;
-            }
-            if w.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['>', '<']) {
-                redirect = w.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['>', '<', '&']).is_empty();
-                continue;
-            }
-            words.push(w.trim_matches(|c| c == '"' || c == '\'').to_string());
-        }
-        let words: Vec<String> = words.into_iter().skip_while(|w| (w.contains('=') && !w.starts_with('-')) || w == "sudo").collect();
+    for simple in Script::parse(cmd).parts.iter().filter(|p| !p.in_backticks()) {
+        let words: Vec<String> = simple
+            .all_words()
+            .map(|w| w.text.clone())
+            .skip_while(|w| (w.contains('=') && !w.starts_with('-')) || w == "sudo")
+            .collect();
         let Some(first) = words.first() else { continue };
         let args = &words[1..];
         match first.rsplit('/').next().unwrap_or(first) {
@@ -1704,8 +1697,9 @@ mod tests {
         let hot: Vec<_> = a.lines.iter().filter(|(_, h)| h.actions > 0).map(|((p, l, _), h)| (p.as_str(), *l, h.actions)).collect();
         assert_eq!(hot, [("CLAUDE.md", 12, 1)], "only make check");
         assert_eq!((a.considered, a.unattributed), (5, 4));
-        assert_eq!(strip_heredocs("a <<EOF\nx\nEOF\nb"), "a <<EOF\nb");
-        assert_eq!(strip_heredocs("a <<< \"$x\"\nb"), "a <<< \"$x\"\nb", "a herestring has no body");
+        // A heredoc body is data; a here-string has no body.
+        assert_eq!(bash_reads("cat <<EOF\ncat x.md\nEOF\ncat y.md"), [("y.md".to_string(), 1, None)]);
+        assert_eq!(bash_reads("cat <<< \"$x\"\ncat z.md"), [("z.md".to_string(), 1, None)]);
     }
 
     #[test]

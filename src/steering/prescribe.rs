@@ -21,7 +21,7 @@
 
 use std::collections::HashSet;
 
-use super::markdown::{heredoc_delim, LineIndex};
+use super::markdown::LineIndex;
 use super::shell::{self, Ask, AskKind};
 use crate::command::{basename, Script, Simple};
 
@@ -33,61 +33,6 @@ pub type DocRef<'a> = &'a LineIndex;
 
 /// An owned [`DocRef`], built from markdown text ([`LineIndex::markdown`]).
 pub type Doc = LineIndex;
-
-/// `text` without heredoc bodies: the opening line stays, the body and its delimiter go.
-pub fn strip_heredocs(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut delim: Option<String> = None;
-    for line in text.lines() {
-        if let Some(d) = &delim {
-            if line.trim() == d {
-                delim = None;
-            }
-            continue;
-        }
-        out.push(line);
-        delim = heredoc_delim(line);
-    }
-    out.join("\n")
-}
-
-/// The simple commands of shell `text`, split on unquoted newlines, `;`, `|`, `&` (and,
-/// with `parens`, `(` and `)`). A `\` line continuation joins lines. Coarse (a `2>&1`
-/// splits): for spotting reads, not for prescription (see [`parts`]).
-pub fn split_commands(text: &str, parens: bool) -> Vec<String> {
-    let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut esc = false;
-    for c in text.chars() {
-        if esc {
-            esc = false;
-            cur.push(c);
-            continue;
-        }
-        match (quote, c) {
-            (Some('"'), '\\') => esc = true,
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\\') => esc = true,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '\n' | ';' | '|' | '&') => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            (None, '(' | ')') if parens => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    out.push(cur);
-    out.retain(|s| !s.trim().is_empty());
-    out
-}
 
 /// The parts of a command: its simple commands in order ([`Script::parts`]: heredoc bodies
 /// dropped, `\` continuations joined, subshells and `{ ...; }` groups opened, and the

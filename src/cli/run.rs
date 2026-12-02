@@ -895,10 +895,6 @@ pub fn analyze_session(
 
 /// The `cwd` of the first JSONL line in a session log that has one.
 fn session_cwd(session_path: &Path) -> Option<PathBuf> {
-    use std::io::BufRead;
-    let file = std::fs::File::open(session_path).ok()?;
-    std::io::BufReader::new(file).lines().map_while(Result::ok).filter(|line| line.contains("\"cwd\"")).find_map(|line| {
-        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
-        value.get("cwd")?.as_str().map(PathBuf::from)
-    })
+    let trace = crate::trace::read_claude(session_path, std::time::Duration::ZERO).ok()?;
+    trace.cwd().map(PathBuf::from)
 }

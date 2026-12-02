@@ -49,9 +49,10 @@ pub const DENIALS: usize = 5;
 pub const ERRORS: usize = 6;
 /// `reads`: times a line was read.
 pub const READS: usize = 7;
-/// `token_calls`: tokens × API calls the text stayed in context.
-pub const TOKEN_CALLS: usize = 8;
-/// `weighted_cost`: the same in input-token equivalents (cache write 1.25, read 0.1).
+/// `prompts`: of the attributed calls, those the user approved at a permission prompt.
+pub const PROMPTS: usize = 8;
+/// `weighted_cost`: tokens × API calls the text stayed in context, in input-token
+/// equivalents (cache write 1.25, read 0.1).
 pub const WEIGHTED_COST: usize = 9;
 /// `effect`: |as-is − variant| pass rate, percentage points, on the removed item.
 pub const EFFECT: usize = 10;
@@ -68,7 +69,7 @@ pub const SAMPLE_TYPES: [(&str, &str); N] = [
     ("denials", "count"),
     ("errors", "count"),
     ("reads", "count"),
-    ("token_calls", "tokens"),
+    ("prompts", "count"),
     ("weighted_cost", "tokens"),
     ("effect", "percent"),
 ];
@@ -521,7 +522,6 @@ fn layout(model: &SteeringModel, path: &str, filename: &str, tokens: u32, cpt: f
 #[derive(Default, Clone)]
 struct Extras {
     hits: Vec<(u32, String, LineHits)>,
-    token_calls: i64,
     weighted: i64,
 }
 
@@ -531,7 +531,6 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
     let segs: Vec<(usize, u32, i64)> =
         lay.items.iter().enumerate().flat_map(|(i, it)| it.segs.iter().map(move |(l, t)| (i, *l, *t))).collect();
     let weights: Vec<i64> = segs.iter().map(|s| s.2).collect();
-    let tc = apportion(ex.token_calls, &weights);
     let wc = apportion(ex.weighted, &weights);
     for (k, (i, line, tok)) in segs.iter().enumerate() {
         let it = &lay.items[*i];
@@ -544,7 +543,6 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
         }
         let mut v = [0; N];
         v[TOKENS] = tok * mult;
-        v[TOKEN_CALLS] = tc[k];
         v[WEIGHTED_COST] = wc[k];
         b.add_values(&s, v, &[], &[]);
     }
@@ -555,6 +553,7 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
         v[DENIALS] = h.denials as i64;
         v[ERRORS] = h.errors as i64;
         v[READS] = h.reads as i64;
+        v[PROMPTS] = h.prompts as i64;
         b.add_values(&s, v, &[("agent", agent)], &[]);
     }
 }
@@ -676,7 +675,6 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
     }
     for (path, r) in &a.residency {
         let e = out.entry(path.clone()).or_default();
-        e.token_calls = r.token_calls as i64;
         e.weighted = r.weighted as i64;
     }
     out
@@ -1383,25 +1381,26 @@ mod tests {
         let f = fx();
         let p = measured(f.p.clone());
         let mut attrib = Attribution::default();
-        let hit = LineHits { actions: 3, denials: 1, errors: 1, reads: 0 };
+        let hit = LineHits { actions: 3, denials: 1, errors: 1, reads: 0, prompts: 2 };
         attrib.lines.insert(("skills/foo/SKILL.md".into(), 13, "main".into()), hit);
         attrib.lines.insert(("CLAUDE.md".into(), 4, "subagent".into()), LineHits { reads: 2, ..Default::default() });
-        attrib.residency.insert("CLAUDE.md".into(), Residency { loads: 2, token_calls: 100, weighted: 37 });
+        attrib.residency.insert("CLAUDE.md".into(), Residency { loads: 2, weighted: 37 });
         let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
         let g = Group { labels: Some(labels("as_is")), profile: p, attrib };
         let (types, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
-        assert_eq!(&types[4..], ["actions", "denials", "errors", "reads", "token_calls", "weighted_cost", "effect"]);
+        assert_eq!(&types[4..], ["actions", "denials", "errors", "reads", "prompts", "weighted_cost", "effect"]);
         let a = s.iter().find(|x| x.1[ACTIONS] > 0).unwrap();
         assert_eq!(names(a), ["skill:foo", "skills/foo/SKILL.md", "# Foo", "## Run", "Run `scripts/run.py` first."]);
         assert_eq!(a.0.last().unwrap().2, 13);
-        assert_eq!((a.1[ACTIONS], a.1[DENIALS], a.1[ERRORS]), (3, 1, 1));
+        assert_eq!((a.1[ACTIONS], a.1[DENIALS], a.1[ERRORS], a.1[PROMPTS]), (3, 1, 1, 2));
         assert!(a.2.iter().any(|l| l.0 == "agent" && l.1 == "main"));
         let r = s.iter().find(|x| x.1[READS] > 0).unwrap();
         assert_eq!(names(r), ["loaded", "CLAUDE.md", "# Proj", "- Use make."]);
         assert_eq!((r.0[3].2, r.1[READS]), (4, 2));
         assert!(r.2.iter().any(|l| l.0 == "agent" && l.1 == "subagent"));
-        assert_eq!((total(&s, TOKEN_CALLS), total(&s, WEIGHTED_COST)), (100, 37));
-        assert!(s.iter().filter(|x| x.1[TOKEN_CALLS] > 0).all(|x| x.0[1].0 == "CLAUDE.md"));
+        assert_eq!(total(&s, WEIGHTED_COST), 37);
+        assert!(s.iter().filter(|x| x.1[WEIGHTED_COST] > 0).all(|x| x.0[1].0 == "CLAUDE.md"));
+        assert!(!types.iter().any(|t| t == "token_calls"));
         assert_eq!(total(&s, ACTIONS), 3);
     }
 
@@ -1563,10 +1562,8 @@ mod tests {
         assert_eq!((h.traced, h.ties, h.no_match), (62, 15, 35));
         let line = "hot lines: 62 of 112 tool calls traced to a steering line (15 ties, 35 no match)";
         assert!(comment(&p, Some(&h)).contains(line));
-        // The text report: the line in the header, the rest unchanged.
-        let with = super::super::render::text_with(&p, Some(&h));
-        assert!(with.contains(&format!("{line}\n")));
-        assert_eq!(with.replace(&format!("{line}\n"), ""), super::super::render::text(&p));
+        // Not in the text report: the findings carry what it measures.
+        assert!(!super::super::render::text(&p).contains("hot lines"));
     }
 
     /// `go tool pprof` reads the labels and sample types (needs Go).

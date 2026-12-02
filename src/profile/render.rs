@@ -76,7 +76,7 @@ impl HotLines {
     }
 }
 
-fn header(p: &Profile, hot: Option<&HotLines>) -> String {
+fn header(p: &Profile) -> String {
     let mut o = format!("profile of {}", p.root.display());
     if p.sessions.total == 0 {
         o.push_str(": static view (no session logs found; --sessions <glob> reads others)\n");
@@ -90,9 +90,6 @@ fn header(p: &Profile, hot: Option<&HotLines>) -> String {
             if p.sessions.installed > 0 { format!(", {} in other projects", p.sessions.installed) } else { String::new() }
         ));
         o.push_str("Measured columns are counts from session logs.\n");
-        if let Some(h) = hot {
-            o.push_str(&format!("hot lines: {}\n", h.summary()));
-        }
     }
     if let Some(i) = &p.gathered.installed {
         o.push_str(&installed_line(i));
@@ -196,15 +193,20 @@ fn skill_cells(r: &SkillRow, measured: bool) -> Vec<String> {
 /// Unopened files named in full up to this many; beyond it, only counted.
 const NAME_UNOPENED: usize = 5;
 
-/// The default text report.
+/// The default text report, without findings.
 pub fn text(p: &Profile) -> String {
     text_with(p, None)
 }
 
-/// The default text report, with the hot-line share in the header when sessions were read.
-pub fn text_with(p: &Profile, hot: Option<&HotLines>) -> String {
+/// The default text report: the header, the findings (top [`super::findings::TOP`] of each
+/// list) when sessions were read, then the tables.
+pub fn text_with(p: &Profile, findings: Option<&super::findings::Findings>) -> String {
     let measured = p.sessions.total > 0;
-    let mut o = header(p, hot);
+    let mut o = header(p);
+    if let Some(f) = findings.filter(|_| measured) {
+        o.push('\n');
+        o.push_str(&super::findings::text(f, p, Some(super::findings::TOP)));
+    }
 
     o.push_str(&format!("\nsteering files ({})\n", p.sources.len()));
     if p.sources.is_empty() {

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::lint::LintConfig;
 use crate::profile::collect::{self, Sources};
 use crate::profile::measure::{self, Context};
+use crate::profile::findings::{self, Findings};
 use crate::profile::render::{self, HotLines};
 use crate::profile::session::Session;
 use crate::profile::{attrib, attrib::Labels, collect::Gathered, pprof, Profile};
@@ -30,7 +31,8 @@ pub struct ProfileArgs {
     #[arg(long, value_name = "DURATION")]
     pub since: Option<String>,
 
-    /// List every steering file (path, kind, load, tokens, items, and use when measured)
+    /// List every steering file (path, kind, load, tokens, items, and use when measured),
+    /// after the full findings
     #[arg(long)]
     pub files: bool,
 
@@ -116,21 +118,32 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
     let profile = measure::measure(&ctx, &sessions, gathered);
-    // The share of tool calls traced to a steering line (only when sessions were read).
-    let hot = (!sessions.is_empty()).then(|| HotLines::of(&attrib::attribute(&ctx, &sessions)));
+    // Attribution onto steering lines (only when sessions were read): the findings, and the
+    // share of tool calls traced to a line.
+    let attribution = (!sessions.is_empty()).then(|| attrib::attribute(&ctx, &sessions));
+    let hot = attribution.as_ref().map(HotLines::of);
+    let found: Option<Findings> = attribution.as_ref().map(|a| findings::build(&ctx, &profile, a));
     if let Some(out) = &args.pprof {
-        write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), scfg.chars_per_token, &scfg, out)?;
+        write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), found.as_ref(), scfg.chars_per_token, &scfg, out)?;
     }
     if args.json {
         let mut v = serde_json::to_value(&profile)?;
-        if let (Some(h), Some(obj)) = (&hot, v.as_object_mut()) {
-            obj.insert("hot_lines".into(), serde_json::to_value(h)?);
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(h) = &hot {
+                obj.insert("hot_lines".into(), serde_json::to_value(h)?);
+            }
+            if let Some(f) = &found {
+                obj.insert("findings".into(), serde_json::to_value(f)?);
+            }
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else if args.files {
+        if let Some(f) = &found {
+            println!("{}", findings::text(f, &profile, None));
+        }
         print!("{}", render::files(&profile, &model));
     } else {
-        print!("{}", render::text_with(&profile, hot.as_ref()));
+        print!("{}", render::text_with(&profile, found.as_ref()));
     }
     Ok(0)
 }
@@ -168,6 +181,7 @@ fn write_pprof(
     sessions: &[Session],
     profile: &Profile,
     hot: Option<&HotLines>,
+    found: Option<&Findings>,
     cpt: f64,
     scfg: &steering::SteeringConfig,
     out: &Path,
@@ -178,12 +192,8 @@ fn write_pprof(
     let o = out.display();
     eprintln!("wrote {o}; from the repo root:");
     eprintln!("  go tool pprof -http=: {o}");
-    eprintln!("  go tool pprof -top -sample_index=reads {o}      # also actions, denials, errors, token_calls, weighted_cost, effect");
-    eprintln!("  go tool pprof -list . -show='SKILL\\.md$' {o}    # per-line values of every SKILL.md");
-    if !sessions.is_empty() {
-        eprintln!("  go tool pprof -http=: -tagroot=origin,test {o}   # group by session label");
-        eprintln!("  go tool pprof -top -tagfocus=arm=as_is {o}");
-    }
+    let none = Findings::default();
+    eprintln!("  {}", findings::pprof_hint(found.unwrap_or(&none), out));
 
     if let Some(rev) = &args.pprof_base {
         let (tree, base_model) = crate::lint::diff::build_base(ctx.root, rev, scfg)?;

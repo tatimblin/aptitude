@@ -577,3 +577,94 @@ fn installed_attributes_plugin_cache_copies_by_history() {
     assert!(text.contains(&format!("foo: 1 invocation via plugin cache (matches repo@{})", &first[..12])), "{text}");
     assert!(!text.contains("secret") && !text.contains("other-proj"), "{text}");
 }
+
+/// A Bash call and its result, decided by `decision` (`permissionDecision`).
+fn decided(n: u32, cmd: &str, decision: serde_json::Value, outcome: &str, text: &str) -> [String; 2] {
+    let ts = format!("2026-11-01T00:02:{n:02}.000Z");
+    [
+        call(&format!("dc{n}"), &ts, &format!("d{n}"), "Bash", json!({ "command": cmd })),
+        line(json!({"type":"user","uuid":format!("dr{n}"),"timestamp":ts,"toolUseResult":{},"permissionDecision":decision,
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":format!("d{n}"),"content":text,"is_error":outcome != "ok"}]}})),
+    ]
+}
+
+#[test]
+fn findings_lead_the_report_sorted_and_capped() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let claude = "# Proj\n\n## Build\n\nRun `make check` before commit.\n\n## Architecture\n\nThe parser lives in src/parser.rs and reads logs line by line; keep it small and fast.\n";
+    write(&root.join("CLAUDE.md"), claude);
+    let skill = "---\nname: foo\ndescription: does foo\n---\n# Foo\n\n```bash\npython3 scripts/run.py add --at 3\npython3 scripts/run.py list\ncurl -s example.test\nzip -r out.zip .\ntar -czf out.tgz .\nrsync -a a b\nmake deploy\n```\n";
+    write(&root.join("skills/foo/SKILL.md"), skill);
+    write(&root.join("skills/foo/scripts/run.py"), "print(1)\n");
+    write(&root.join("skills/foo/references/never.md"), "n\n");
+    let r = root.to_string_lossy().into_owned();
+    let body = super::session::skill_body(skill);
+    let deny = json!({"decision":"reject","source":"config","reasonCode":"bashMiss:no-rule-match"});
+    let once = json!({"decision":"accept","source":"user_temporary","grantScope":"once"});
+    let mode = json!({"decision":"accept","source":"config","reasonType":"mode"});
+    let mut lines = vec![
+        line(json!({"type":"attachment","uuid":"a1","timestamp":"2026-11-01T00:00:00.000Z","cwd":r,
+            "attachment":{"type":"instructions","files":[{"path":format!("{r}/CLAUDE.md"),"type":"Project","content":claude}]}})),
+        prompt("u1", "2026-11-01T00:00:01.000Z", &r, "go"),
+        call("c1", "2026-11-01T00:00:02.000Z", "t1", "Skill", json!({"skill":"foo"})),
+        result("r1", "2026-11-01T00:00:02.100Z", "t1"),
+        meta("m1", "2026-11-01T00:00:02.200Z", "t1", &format!("Base directory for this skill: {r}/skills/foo\n\n{body}")),
+    ];
+    // Failures: 3 on `make deploy` (line 14), 2 on `curl` (10), 1 each on four more lines.
+    let mut calls: Vec<(&str, &serde_json::Value, &str, &str)> = Vec::new();
+    calls.extend([("make deploy", &deny, "denied", "This command requires approval"); 3]);
+    calls.extend([("curl -s example.test", &deny, "denied", "This command requires approval"); 2]);
+    for cmd in ["zip -r out.zip .", "tar -czf out.tgz .", "rsync -a a b", "python3 scripts/run.py list"] {
+        calls.push((cmd, &mode, "error", "Exit code 1\nfailed"));
+    }
+    calls.push(("python3 scripts/run.py add --at 9", &once, "ok", "ok"));
+    calls.push(("python3 scripts/run.py add --at 8", &once, "ok", "ok"));
+    for (n, (cmd, dec, outcome, text)) in calls.into_iter().enumerate() {
+        lines.extend(decided(n as u32 + 1, cmd, dec.clone(), outcome, text));
+    }
+    let s = parse_texts(Path::new("s.jsonl"), Origin::User, &lines.join("\n"), &[], 4.0);
+    let sessions = vec![s];
+
+    let model = steering::build(&root, &SteeringConfig::default()).unwrap();
+    let skills = steering::discover::skills(&root).unwrap();
+    let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &[] };
+    let p = measure::measure(&ctx, &sessions, Default::default());
+    let a = super::attrib::attribute(&ctx, &sessions);
+    let f = super::findings::build(&ctx, &p, &a);
+
+    assert_eq!(f.failed_calls, 9);
+    let order: Vec<(Option<u32>, u64)> = f.failures.iter().map(|x| (x.line, x.calls)).collect();
+    assert_eq!(&order[..2], [(Some(14), 3), (Some(10), 2)]);
+    assert_eq!(order.len(), 6);
+    assert_eq!(f.failures[0].reason.as_deref(), Some("This command requires approval"));
+    assert_eq!(f.failures[2].reason.as_deref(), Some("failed"), "the line after `Exit code N`");
+    assert_eq!((f.prompted_calls, f.prompts.len(), f.prompts[0].line), (2, 1, Some(8)));
+    let secs: Vec<&str> = f.costly_sections.iter().map(|s| s.heading.as_str()).collect();
+    assert_eq!(secs[0], "## Architecture", "{secs:?}");
+    assert!(f.costly_sections.iter().all(|s| s.path == "CLAUDE.md" && s.effect.is_none()));
+    assert_eq!(f.unopened[0].path, "skills/foo/references/never.md");
+
+    let text = super::render::text_with(&p, Some(&f));
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s:?} not in\n{text}"));
+    assert!(at("findings (1 sessions: 1 yours, 0 runs)") < at("steering files ("), "findings lead");
+    assert!(at("skills/foo/SKILL.md:14") < at("skills/foo/SKILL.md:10"));
+    at("3 denied in 1/1 sessions   `make deploy`");
+    at("        [This command requires approval]");
+    at("    + 1 more (--files or --json lists all)");
+    at("skills/foo/SKILL.md:8  2 prompts (approved once) in 1/1 sessions  `python3 scripts/run.py add --at");
+    at("costliest always-loaded sections (weighted tokens):\n    CLAUDE.md ## Architecture");
+    at("(effect: untested → aptitude run --without CLAUDE.md:9)");
+    at("skill files never opened: skills/foo/references/never.md (0/1 invocations)");
+    assert!(!text.contains("hot lines"), "{text}");
+    // Uncapped (`--files`): all six.
+    let all = super::findings::text(&f, &p, None);
+    assert!(!all.contains("more (--files") && all.contains("rsync -a a b"), "{all}");
+    // The JSON carries the same lists.
+    let j = serde_json::to_value(&f).unwrap();
+    assert_eq!(j["failures"].as_array().unwrap().len(), 6);
+    assert_eq!(j["prompts"][0]["decided_by"]["user_once"], 2);
+    // The pprof hint opens the top failed line's file by denials.
+    let hint = super::findings::pprof_hint(&f, Path::new("p.pb.gz"));
+    assert_eq!(hint, "go tool pprof -list . -sample_index=denials -show='skills/foo/SKILL\\.md$' p.pb.gz");
+}

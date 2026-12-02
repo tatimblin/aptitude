@@ -124,9 +124,27 @@ absolute path inline, never set a variable.
 
 `aptitude run --stats --by context tests/local-routine` prints this table from
 the ledger. Failed calls exclude the `add` call the test denies on purpose
-(`--stats` marks it *expected by test*). Tokens are left out: the "before" runs
-came from an older aptitude that used 1-hour cache writes, so their token totals
-are not comparable.
+(`--stats` marks it *expected by test*). Tokens are left out of this table: the
+"before" runs came from an older aptitude that used 1-hour cache writes.
+
+To measure tokens, the before and fix-2 skills were rerun on a fresh clone with
+one aptitude build (6 runs each, sonnet, same cache settings). This is that
+rerun's `run --stats --by context` output, unedited:
+
+```
+  version   changed  runs   pass  calls  denied  errored   API  wtok/run
+  12085a68  -           6    0/6    4.8     2.8      0.0   5.0  20k
+  66d4838f  context     6    6/6    3.0     1.0      0.0   4.0  14k  (-31%)
+  denied, still: 6/6 runs  Bash local_routine.py add  [no allow rule matched]  (expected by test)
+  gone:          4x Bash ls, variable set  [no allow rule matched]  (last in 12085a68)
+                 3x Bash grep  [outside the working directories]  (last in 12085a68)
+                 2x Bash claude  [compound command part needs approval]  (last in 12085a68)
+                 2x Bash grep  [compound command part needs approval]  (last in 12085a68)
+```
+
+`wtok/run` is weighted tokens per run, priced at the model's rates (cache reads
+×0.05 for Sonnet 5.5, cache writes ×1.25, output ×5). The fix cut it by 31%.
+The one denial left is the `add` the test denies on purpose.
 
 The other assertions kept passing. In an interactive session, each of those
 failed calls is a permission prompt the user has to answer.

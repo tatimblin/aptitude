@@ -2,9 +2,10 @@
 //! ([`crate::evidence`], a denied call in one run) and `profile` ([`crate::profile`], every
 //! call of every session).
 //!
-//! - [`parts`]: a command as the simple commands it runs ([`Script::parts`]: heredoc bodies
-//!   dropped; `;`, `&&`, `||`, `|`, `&`, newlines split outside quotes; subshells,
-//!   `{ ...; }` groups, `$(...)` and backticks opened up).
+//! - [`parts`]: a command as the simple commands it runs (heredoc bodies dropped; `;`, `&&`,
+//!   `||`, `|`, `&`, newlines split outside quotes; subshells, `{ ...; }` groups, `$(...)`
+//!   and backticks opened up). 0.6's own text splitter, not [`crate::command`]'s lexer, so
+//!   attribution of real logs does not move (see [`parts`]).
 //! - [`prescribe`]: each part against the lines of some docs. A part that mentions a known
 //!   script matches the lines mentioning it (shell command lines first, then inline code
 //!   spans, then the rest), scored by [`prescription_score`] then fewer flags the line has
@@ -19,18 +20,199 @@
 use std::collections::HashSet;
 
 use super::{unique_best, Line, Match};
-use crate::command::{basename, Script, Simple};
-use crate::steering::markdown::LineIndex;
+use crate::steering::markdown::{heredoc_delim, LineIndex};
 use crate::steering::shell;
 
 /// Shell builtins that never identify a prescribing line.
 const TRIVIAL: &[&str] = &["cd", "echo", "printf", "export", "set", "true", "false", "sleep", "test", "[", "exit", "source", "."];
 
-/// The parts of a command: its simple commands in order ([`Script::parts`]: heredoc bodies
-/// dropped, `\` continuations joined, subshells and `{ ...; }` groups opened, and the
-/// commands inside `$(...)` and backticks after the part holding them).
+/// The parts of a command: its simple commands in order, heredoc bodies dropped, `\`
+/// continuations joined, subshells and `{ ...; }` groups opened, and the commands inside
+/// `$(...)` and backticks after the part holding them.
+///
+/// This is 0.6's text splitter, kept as is: moving it onto [`crate::command::Script`]
+/// changed which line some real calls landed on. Its quirks, each pinned by a test and left
+/// for a deliberate behaviour change:
+/// - a heredoc body is dropped by lines, even inside a quoted `$(cat <<EOF ...)`;
+/// - a subshell is opened only when it is the whole part: `( ... ) > f`, `do ( ... )` and
+///   `time ( ... )` stay one part, which names no command;
+/// - `$(...)` and backticks are found by tracking single quotes alone, so after a `'"'"'`
+///   a backtick span inside a single-quoted argument is opened as a command;
+/// - double quotes nested in a quoted `"$(...)"` end the outer quote, so a `;` or `|`
+///   inside them splits;
+/// - a `# comment` line is a part (it names no command).
 pub fn parts(cmd: &str) -> Vec<String> {
-    Script::parse(cmd).parts.into_iter().map(|p| p.text).collect()
+    let text = strip_heredocs(cmd).replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut out = Vec::new();
+    flatten(&text, &mut out, 0);
+    out
+}
+
+/// `text` without its heredoc bodies: the lines after one that opens a heredoc, through its
+/// delimiter line.
+fn strip_heredocs(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut delim: Option<String> = None;
+    for line in text.lines() {
+        if let Some(d) = &delim {
+            if line.trim() == d {
+                delim = None;
+            }
+            continue;
+        }
+        out.push(line);
+        delim = heredoc_delim(line);
+    }
+    out.join("\n")
+}
+
+fn flatten(text: &str, out: &mut Vec<String>, depth: usize) {
+    for s in split_simple(text) {
+        let t = s.trim();
+        if depth < 8 {
+            if let Some(inner) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+                flatten(inner, out, depth + 1);
+                continue;
+            }
+            if let Some(inner) = t.strip_prefix("{ ").and_then(|x| x.strip_suffix('}')) {
+                flatten(inner, out, depth + 1);
+                continue;
+            }
+        }
+        out.push(t.to_string());
+        if depth < 8 {
+            for sub in substitutions(t) {
+                flatten(&sub, out, depth + 1);
+            }
+        }
+    }
+}
+
+/// Quote state while scanning a command left to right.
+#[derive(Debug, Default, Clone, Copy)]
+struct Quotes {
+    single: bool,
+    double: bool,
+    escape: bool,
+}
+
+impl Quotes {
+    fn inside(&self) -> bool {
+        self.single || self.double || self.escape
+    }
+    /// Advance over `c`.
+    fn step(&mut self, c: char) {
+        if self.escape {
+            self.escape = false;
+        } else if self.single {
+            self.single = c != '\'';
+        } else if c == '\\' {
+            self.escape = true;
+        } else if c == '\'' && !self.double {
+            self.single = true;
+        } else if c == '"' {
+            self.double = !self.double;
+        }
+    }
+}
+
+/// The simple commands of `cmd`: split at `;`, `&&`, `||`, `|`, `|&`, `&` and newlines
+/// outside quotes, parentheses and backticks. Redirections (`>&2`, `&>`) are not splits.
+fn split_simple(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut q = Quotes::default();
+    let (mut depth, mut backtick) = (0usize, false);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if q.inside() {
+            q.step(c);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        let top = depth == 0 && !backtick;
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '`' => backtick = !backtick,
+            _ => {}
+        }
+        let prev = if i > 0 { chars[i - 1] } else { ' ' };
+        let next = chars.get(i + 1).copied().unwrap_or(' ');
+        let split = top
+            && match c {
+                ';' | '\n' | '|' => true,
+                '&' => !matches!(prev, '>' | '<') && next != '>',
+                _ => false,
+            };
+        if split {
+            if (c == '|' && matches!(next, '|' | '&')) || (c == '&' && next == '&') {
+                i += 1;
+            }
+            push_trimmed(&mut out, &cur);
+            cur.clear();
+        } else {
+            q.step(c);
+            cur.push(c);
+        }
+        i += 1;
+    }
+    push_trimmed(&mut out, &cur);
+    out
+}
+
+fn push_trimmed(out: &mut Vec<String>, s: &str) {
+    let t = s.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+}
+
+/// The bodies of the top-level `$(...)` and backtick substitutions of `text` (outside
+/// single quotes; `$((...))` arithmetic too, harmlessly).
+fn substitutions(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let (mut single, mut i) = (false, 0);
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && !single {
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            single = !single;
+        } else if !single && c == '$' && chars.get(i + 1) == Some(&'(') {
+            let mut depth = 0;
+            let mut j = i + 1;
+            while j < chars.len() {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push(chars[i + 2..j.min(chars.len())].iter().collect());
+            i = j + 1;
+            continue;
+        } else if !single && c == '`' {
+            let end = chars[i + 1..].iter().position(|&x| x == '`').map_or(chars.len(), |p| i + 1 + p);
+            out.push(chars[i + 1..end].iter().collect());
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Whether `text` mentions `script` (`scripts/x.py`) as a whole path segment.
@@ -133,15 +315,18 @@ fn code_tier(doc: &LineIndex, l: usize, needle: &str) -> u8 {
     }
 }
 
-/// `(command word, subcommand, --flags)` of one simple command.
-fn parse_simple(simple: &Simple) -> Option<(String, Option<String>, Vec<String>)> {
+/// `(command word, subcommand, --flags)` of one simple command, read from its text split at
+/// whitespace: quotes trimmed from each word (so a quoted argument, or a `--flag` inside
+/// one, still counts) and a `# comment` word ending it. 0.6's reading, kept with [`parts`].
+fn parse_simple(simple: &str) -> Option<(String, Option<String>, Vec<String>)> {
     let words: Vec<&str> = simple
-        .all_words()
-        .map(|w| w.text.as_str())
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
         .skip_while(|w| *w == "$" || (w.contains('=') && !w.starts_with('-')) || *w == "sudo" || *w == "env")
+        .take_while(|w| !w.starts_with('#'))
         .collect();
     let first = words.first()?;
-    let word = basename(first).to_string();
+    let word = first.rsplit('/').next().unwrap_or(first).to_string();
     if word.is_empty() || TRIVIAL.contains(&word.as_str()) || !word.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return None;
     }
@@ -161,7 +346,7 @@ fn parse_simple(simple: &Simple) -> Option<(String, Option<String>, Vec<String>)
 /// `(command word, subcommand, --flags)` of each simple command in doc text (heredoc
 /// bodies are data, never commands).
 fn doc_commands(text: &str) -> Vec<(String, Option<String>, Vec<String>)> {
-    Script::parse(text).parts.iter().filter_map(parse_simple).collect()
+    parts(text).iter().filter_map(|s| parse_simple(s)).collect()
 }
 
 /// The other candidate lines of a part, best first, without the line it landed on.
@@ -318,8 +503,7 @@ impl Prescription {
 /// as a script command, any other as a plain command.
 pub fn prescribe(docs: &[&LineIndex], cmd: &str, scripts: &[String]) -> Prescription {
     let mut out = Prescription::default();
-    for simple in Script::parse(cmd).parts {
-        let part = simple.text.clone();
+    for part in parts(cmd) {
         let names: Vec<String> = scripts.iter().filter(|n| mentions_script(&part, n)).cloned().collect();
         let (found, basis, others) = if !names.is_empty() {
             let (found, others) = script_match(docs, &part, &names);
@@ -335,7 +519,7 @@ pub fn prescribe(docs: &[&LineIndex], cmd: &str, scripts: &[String]) -> Prescrip
             };
             (found, basis, others)
         } else {
-            match parse_simple(&simple) {
+            match parse_simple(&part) {
                 Some(simple) => {
                     let (found, others) = plain_match(docs, &simple);
                     let basis = if matches!(found, Match::One(_)) { vec!["command".to_string()] } else { Vec::new() };
@@ -372,6 +556,63 @@ mod tests {
         assert_eq!(parts("D=$(mktemp -d) && (cd a && make)"), ["D=$(mktemp -d)", "mktemp -d", "cd a", "make"]);
         assert_eq!(parts("python3 x.py add \\\n  --at 1"), ["python3 x.py add    --at 1"]);
         assert_eq!(parts("cat > f <<'EOF'\nmake deploy\nEOF\nmake check"), ["cat > f <<'EOF'", "make check"]);
+    }
+
+    // 0.6's splitting and reading, pinned: prescription moving onto the lexer changed which
+    // line real calls landed on. Each test is one shape of difference; changing one is a
+    // behaviour change, not a refactor.
+
+    #[test]
+    fn a_heredoc_body_inside_a_quoted_substitution_is_dropped() {
+        let cmd = "tool pr new --title t --body \"$(cat <<'EOF'\nrun `scripts/r.py add --at 1` --name x\nEOF\n)\" 2>&1";
+        assert_eq!(parts(cmd), ["tool pr new --title t --body \"$(cat <<'EOF'\n)\" 2>&1", "cat <<'EOF'"]);
+        assert_eq!(parse_simple(&parts(cmd)[0]).unwrap().2, ["--title", "--body"], "no flag from the body");
+    }
+
+    #[test]
+    fn a_subshell_with_a_redirect_or_a_keyword_before_it_stays_one_part() {
+        assert_eq!(parts("cd d && (make a 2>&1 | tail -3; echo A=$?) > out.log 2>&1"), ["cd d", "(make a 2>&1 | tail -3; echo A=$?) > out.log 2>&1"]);
+        assert_eq!(
+            parts("for i in 1 2; do (make a > $i.log; echo x) & done; wait"),
+            ["for i in 1 2", "do (make a > $i.log; echo x)", "done", "wait"]
+        );
+        assert_eq!(parts("time (make a 2>&1)"), ["time (make a 2>&1)"]);
+        assert_eq!(parse_simple("(make a > out.log)"), None, "a part opening with `(` names no command");
+        assert_eq!(parse_simple("do (make a)").map(|p| p.0), Some("do".to_string()));
+    }
+
+    #[test]
+    fn a_backtick_span_after_a_quoted_quote_in_single_quotes_is_opened() {
+        // `'"'"'` leaves the single-quote tracking of substitutions inverted.
+        let cmd = "sed -i '' 's#a'\"'\"'s `tool run x` b#c#' f.md";
+        assert_eq!(parts(cmd), [cmd, "tool run x"]);
+    }
+
+    #[test]
+    fn double_quotes_nested_in_a_quoted_substitution_end_the_quote() {
+        // The inner `"` closes the outer one, so the `;` inside it splits.
+        assert_eq!(
+            parts("x=\"$(for k in 1 2; do printf \"[$k];\"; done)\""),
+            ["x=\"$(for k in 1 2; do printf \"[$k]", "for k in 1 2", "do printf \"[$k]", "\"; done)\""]
+        );
+    }
+
+    #[test]
+    fn a_comment_line_is_a_part_that_names_no_command() {
+        assert_eq!(parts("# step one\nmake a"), ["# step one", "make a"]);
+        assert_eq!(parse_simple("# step one"), None);
+        assert_eq!(parse_simple("make a # then b").map(|p| p.1), Some(Some("a".to_string())));
+    }
+
+    #[test]
+    fn quoted_words_count_as_subcommand_and_flags() {
+        assert_eq!(parse_simple("grep '\"name\"' f.json"), Some(("grep".into(), Some("name".into()), vec![])));
+        assert_eq!(parse_simple("tool -e \"run --fast now\""), Some(("tool".into(), None, vec!["--fast".into()])));
+        // So a flag inside a quoted script keeps a plain `tool x` doc line from matching.
+        let d = doc("```bash\ntool scripts/y.js\n```\n");
+        let p = prescribe(&[d.view()], "tool -e \"run --fast now\"", &[]);
+        assert!(p.lines().is_empty() && !p.tied());
+        assert_eq!(lines_of(&prescribe(&[d.view()], "tool -e x", &[])), [2]);
     }
 
     /// Shapes from a proof run: a skill that sets `SKILL_DIR` once, then runs plain and

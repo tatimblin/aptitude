@@ -1,7 +1,9 @@
 //! Shell commands, lexed once: [`Script::parse`] turns a command line (or a whole shell
 //! block) into the simple commands it runs. Every caller that splits a shell command
-//! (`lint`'s `needs-approval`, prescription, refs, shell reads, `profile`, the ledger's
-//! denial shapes) reads this.
+//! (`lint`'s `needs-approval`, refs, shell reads, `profile`, the ledger's denial shapes)
+//! reads this. The one exception is prescription's part splitting
+//! ([`crate::attribute::command::parts`]), which keeps 0.6's text splitter until a
+//! deliberate behaviour change: the lexer moves real calls to other lines.
 //!
 //! - Quotes, `\` escapes and `\` continuations; a `#` at a word start comments out the rest
 //!   of the line.

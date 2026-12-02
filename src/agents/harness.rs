@@ -4,7 +4,6 @@
 //! and normalizing their results.
 
 use anyhow::{bail, Result};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -45,6 +44,13 @@ impl AgentType {
             _ => None,
         }
     }
+
+    /// Every agent type built in.
+    pub const ALL: &'static [AgentType] = &[
+        AgentType::Claude,
+        #[cfg(feature = "kiro")]
+        AgentType::Kiro,
+    ];
 
     /// Get the string name for this agent type.
     pub fn as_str(&self) -> &'static str {
@@ -90,23 +96,18 @@ pub struct ExecutionOutput {
 /// This struct provides a unified interface for executing different
 /// coding agents and normalizing their results.
 pub struct AgentHarness {
-    agents: HashMap<AgentType, Arc<dyn Agent>>,
-    default_agent: AgentType,
+    claude: Arc<dyn Agent>,
+    #[cfg(feature = "kiro")]
+    kiro: Arc<dyn Agent>,
 }
 
 impl AgentHarness {
-    /// Create a new agent harness with default agents registered.
+    /// Create a new agent harness with the built-in agents.
     pub fn new() -> Self {
-        let mut agents: HashMap<AgentType, Arc<dyn Agent>> = HashMap::new();
-
-        // Register built-in agents
-        agents.insert(AgentType::Claude, Arc::new(ClaudeAdapter::new()));
-        #[cfg(feature = "kiro")]
-        agents.insert(AgentType::Kiro, Arc::new(KiroAdapter::new()));
-
         Self {
-            agents,
-            default_agent: AgentType::Claude,
+            claude: Arc::new(ClaudeAdapter::new()),
+            #[cfg(feature = "kiro")]
+            kiro: Arc::new(KiroAdapter::new()),
         }
     }
 
@@ -156,13 +157,7 @@ impl AgentHarness {
         prompt: &str,
         config: &ExecutionConfig,
     ) -> Result<(&Arc<dyn Agent>, RawExecutionResult)> {
-        let agent = self.resolve(agent_type)?;
-        if !agent.is_available() {
-            bail!(
-                "Agent '{}' is not available on this system",
-                agent.name()
-            );
-        }
+        let agent = self.available(agent_type)?;
         let raw = agent.execute(prompt, config)?;
         Ok((agent, raw))
     }
@@ -172,7 +167,7 @@ impl AgentHarness {
     /// [`collect_tool_calls`](Self::collect_tool_calls), whose calls are its
     /// [`Trace::tool_calls`].
     pub fn collect_trace(&self, agent_type: Option<AgentType>, raw: &RawExecutionResult) -> Result<Trace> {
-        Self::trace_of(self.resolve(agent_type)?.as_ref(), raw)
+        Self::trace_of(self.resolve(agent_type).as_ref(), raw)
     }
 
     /// [`collect_trace`](Self::collect_trace) of an existing session log, for `analyze`.
@@ -207,8 +202,7 @@ impl AgentHarness {
         agent_type: Option<AgentType>,
         raw: &RawExecutionResult,
     ) -> Result<Vec<ToolCall>> {
-        let agent = self.resolve(agent_type)?;
-        Self::parse_and_normalize(agent.as_ref(), raw)
+        Self::parse_and_normalize(self.resolve(agent_type).as_ref(), raw)
     }
 
     /// Parse an existing session log for `analyze`: like
@@ -229,11 +223,22 @@ impl AgentHarness {
         self.collect_tool_calls(agent_type, &raw)
     }
 
-    fn resolve(&self, agent_type: Option<AgentType>) -> Result<&Arc<dyn Agent>> {
-        let agent_type = agent_type.unwrap_or(self.default_agent);
-        self.agents
-            .get(&agent_type)
-            .ok_or_else(|| anyhow::anyhow!("Agent not registered: {:?}", agent_type))
+    /// The agent for `agent_type` (default: Claude).
+    fn resolve(&self, agent_type: Option<AgentType>) -> &Arc<dyn Agent> {
+        match agent_type.unwrap_or_default() {
+            AgentType::Claude => &self.claude,
+            #[cfg(feature = "kiro")]
+            AgentType::Kiro => &self.kiro,
+        }
+    }
+
+    /// [`resolve`](Self::resolve), when the agent is installed.
+    fn available(&self, agent_type: Option<AgentType>) -> Result<&Arc<dyn Agent>> {
+        let agent = self.resolve(agent_type);
+        if !agent.is_available() {
+            bail!("Agent '{}' is not available on this system", agent.name());
+        }
+        Ok(agent)
     }
 
     fn parse_and_normalize(agent: &dyn Agent, raw: &RawExecutionResult) -> Result<Vec<ToolCall>> {
@@ -253,26 +258,13 @@ impl AgentHarness {
         prompt: &str,
         config: ExecutionConfig,
     ) -> Result<StreamHandle> {
-        let agent_type = agent_type.unwrap_or(self.default_agent);
-
-        let agent = self
-            .agents
-            .get(&agent_type)
-            .ok_or_else(|| anyhow::anyhow!("Agent not registered: {:?}", agent_type))?;
-
-        if !agent.is_available() {
-            bail!(
-                "Agent '{}' is not available on this system",
-                agent.name()
-            );
-        }
-
+        self.available(agent_type)?;
         streaming::execute_streaming(prompt, &config)
     }
 
     /// Get an agent by type.
     pub fn get_agent(&self, agent_type: AgentType) -> Option<&Arc<dyn Agent>> {
-        self.agents.get(&agent_type)
+        Some(self.resolve(Some(agent_type)))
     }
 
     /// Grade content using the specified agent.
@@ -286,25 +278,12 @@ impl AgentHarness {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<String> {
-        let agent_type = agent_type.unwrap_or(self.default_agent);
-        let agent = self
-            .agents
-            .get(&agent_type)
-            .ok_or_else(|| anyhow::anyhow!("Agent not registered: {:?}", agent_type))?;
-
-        if !agent.is_available() {
-            bail!(
-                "Agent '{}' is not available on this system",
-                agent.name()
-            );
-        }
-
-        agent.grade(prompt, model)
+        self.available(agent_type)?.grade(prompt, model)
     }
 
     /// List all registered agents.
     pub fn registered_agents(&self) -> Vec<&'static str> {
-        self.agents.values().map(|a| a.name()).collect()
+        AgentType::ALL.iter().map(|&t| self.resolve(Some(t)).name()).collect()
     }
 }
 

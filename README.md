@@ -116,11 +116,17 @@ The skill's own "Resolving script paths" section told the agent to set a shell
 variable, so *every* script command needed approval. **Fix 2:** write the
 absolute path inline, never set a variable.
 
-| sonnet, per run | runs | hook check | tool calls | failed calls | API calls | weighted tokens |
-|---|---|---|---|---|---|---|
-| before | 7 | 0/7 | 5.1 | 2.0 | 5.0 | 32.4k |
-| fix 1 | 6 | 1/6 | 4.3 | 0.8 | 4.8 | 26.9k |
-| fix 2 | 6 | 6/6 | 3.5 | 0.0 | 4.0 | 22.0k (−32%) |
+| sonnet, per run | runs | hook check | tool calls | failed calls | API calls |
+|---|---|---|---|---|---|
+| before | 7 | 0/7 | 5.1 | 2.0 | 5.0 |
+| fix 1 | 6 | 1/6 | 4.3 | 0.8 | 4.8 |
+| fix 2 | 6 | 6/6 | 3.5 | 0.0 | 4.0 (−20%) |
+
+`aptitude run --stats --by context tests/local-routine` prints this table from
+the ledger. Failed calls exclude the `add` call the test denies on purpose.
+Tokens are left out: the "before" runs came from an older aptitude that used
+1-hour cache writes, so their token totals are not comparable (fix 2 is 17.5k
+weighted tokens per run at Sonnet 5.5 prices).
 
 The other assertions kept passing. In an interactive session, each of those
 failed calls is a permission prompt the user has to answer.

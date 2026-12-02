@@ -90,7 +90,7 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
         result.diagnostics = shown;
         result.hidden = hidden.len();
     }
-    add_open_rates(&root, &model, &mut result.diagnostics);
+    add_open_rates(&root, &model, scfg.chars_per_token, &mut result.diagnostics);
 
     print!("{}", render(&result, args.json)?);
     Ok(output::exit_code(&result, args.max_warnings))
@@ -100,7 +100,12 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
 /// invocation of its skill, measured from session logs and the run ledger as `aptitude
 /// profile` does. Sessions are read only when there is such a finding; with none for the
 /// skill, nothing is added.
-pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags: &mut [crate::lint::Diagnostic]) {
+pub fn add_open_rates(
+    root: &Path,
+    model: &crate::steering::SteeringModel,
+    chars_per_token: f64,
+    diags: &mut [crate::lint::Diagnostic],
+) {
     use crate::lint::rules::moved_to_reference::NAME;
     if !diags.iter().any(|d| d.rule == NAME) {
         return;
@@ -113,7 +118,7 @@ pub fn add_open_rates(root: &Path, model: &crate::steering::SteeringModel, diags
         runs: true,
         sessions_glob: None,
         since: None,
-        chars_per_token: 4.0,
+        chars_per_token,
     };
     let (sessions, gathered) = crate::profile::collect::gather(root, &src);
     let ledger = crate::ledger::read(root);

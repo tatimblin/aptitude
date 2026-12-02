@@ -1109,43 +1109,6 @@ mod tests {
         assert_eq!(bash_reads("sed -n 3p x.md; head -c 10 y.md; sed 's/a/b/' z.md"), [("x.md".to_string(), 3, Some(1))]);
     }
 
-    /// Debug aid on real data (read-only): `APTITUDE_ATTRIB_ROOT=<repo> cargo test --lib
-    /// attrib_real -- --ignored --nocapture` (`APTITUDE_ATTRIB_USER=1` adds user sessions).
-    /// Prints counts and `path:line` keys only.
-    #[test]
-    #[ignore]
-    fn attrib_real() {
-        let Ok(root) = std::env::var("APTITUDE_ATTRIB_ROOT") else { return };
-        let root = Path::new(&root).canonicalize().unwrap();
-        let src = crate::profile::collect::Sources {
-            projects: crate::profile::session::default_projects_dir().unwrap(),
-            user: std::env::var_os("APTITUDE_ATTRIB_USER").is_some(),
-            runs: true,
-            sessions_glob: None,
-            since: None,
-            chars_per_token: 4.0,
-        };
-        let (sessions, _) = crate::profile::collect::gather(&root, &src);
-        let a = with_ctx(&root, |ctx| attribute(ctx, &sessions));
-        let mut lines: Vec<_> = a.lines.iter().filter(|(_, h)| h.actions > 0).collect();
-        lines.sort_by(|x, y| y.1.actions.cmp(&x.1.actions).then(x.0.cmp(y.0)));
-        eprintln!("sessions {}  considered {}  unattributed {}  ties {}", sessions.len(), a.considered, a.unattributed, a.ties);
-        for ((p, l, ag), h) in lines.iter().take(10) {
-            eprintln!("{p}:{l} [{ag}] actions {} denials {} errors {}", h.actions, h.denials, h.errors);
-        }
-        let mut reads: Vec<_> = a.lines.iter().filter(|(_, h)| h.reads > 0).collect();
-        reads.sort_by_key(|x| std::cmp::Reverse(x.1.reads));
-        eprintln!("lines read: {}  top: {:?}", reads.len(), reads.iter().take(3).map(|(k, h)| (k, h.reads)).collect::<Vec<_>>());
-        let mut res: Vec<_> = a.residency.iter().collect();
-        res.sort_by_key(|x| std::cmp::Reverse(x.1.weighted));
-        for (k, r) in res.iter().take(5) {
-            eprintln!("resident {k}: loads {} weighted {}", r.loads, r.weighted);
-        }
-        for ((f, l, t), n) in a.edges.iter() {
-            eprintln!("edge {f}:{l} -> {t}: {n}");
-        }
-    }
-
     /// Shapes from a proof run, after the skill's fix: the session saw a body that set
     /// `SKILL_DIR` once (old line 8) and had a plugin check (old 14) and a grep (old 18); the
     /// fix removed all three and kept the `add` examples (old 24/27, now 16/19).

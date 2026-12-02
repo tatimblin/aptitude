@@ -26,10 +26,38 @@ All built-in rules are in the `aptitude:facts` preset, which is on by default.
 | `orphan-file` | info | A file in a skill that `SKILL.md` never leads to, so the agent may never open it. |
 | `skill-frontmatter` | error | A `SKILL.md` whose `name`, `description` or `compatibility` breaks the Agent Skills spec, or whose sibling `plugin.json` has a different `name`. |
 | `skill-dependency` | info | A skill that uses another skill (runs its script, points into its folder, invokes it); at warning, a test that installs the one without the other. |
+| `needs-approval` | warning | A command in a fenced shell block (`bash`, `sh`, `zsh`, `shell`, `console` or unlabeled) of CLAUDE.md, `.claude/rules`, a `SKILL.md` or a skill's other `.md` files that Claude Code asks approval for whatever your allow rules say, quoting Claude Code's reason (see [below](#needs-approval)). |
 | `env-undocumented` | info | An environment variable a skill's scripts read that none of the skill's `.md` files mention. |
 | `duplicate` | info | The same rule written twice in steering that loads together. |
 | `budget` | info | A source or total over a token budget you set. Reports nothing until you set one. |
 | `coverage` | info | A CLAUDE.md, rules file or `SKILL.md` that no aptitude test lists in its `context:`. Quiet in a repo with no tests. Test fixtures are not steering and are never reported. |
+
+### `needs-approval`
+
+An agent following the block stops for approval, and in a headless run (`claude --print`,
+CI, `aptitude run`) the command is denied. Reported, with Claude Code's `bashMissKind`:
+
+| Kind | The command | Claude Code's reason |
+|---|---|---|
+| `assigned-variable` | sets a variable and uses it: `SKILL_DIR=/abs/path; python3 "$SKILL_DIR"/x.py`, or the assignment in one block and the use in a later one (Bash calls do not share variables, so the agent joins them) | A variable set in this command can't be checked before it runs |
+| `multi-cd` | runs `cd` twice | Multiple directory changes in one command require approval for clarity |
+| `cd-compound-write` | runs `cd` and `mkdir`, `touch`, `rm`, `rmdir`, `mv` or `cp` | Compound command contains cd with write operation - manual approval required to prevent path resolution bypass |
+| `cd-compound-redirect` | runs `cd` and redirects output to a file other than `/dev/null` | Compound command contains cd with output redirection - manual approval required to prevent path resolution bypass |
+| `process-substitution` | uses `<(...)` | Process substitution requires manual approval |
+
+```
+skills/report/SKILL.md
+  36  warning  needs-approval  sets `SKILL_DIR` (used on line 74); Claude Code asks: "A variable set in this command can't be checked before it runs" (assigned-variable, claude 2.1.334)
+```
+
+A `"$SKILL_DIR"` placeholder that nothing in the file assigns is not reported: the agent
+writes the real path in. Comment lines, heredoc bodies and `console` output lines are
+skipped. Variables set in one block are one finding. Commands that ask only when no allow
+rule covers them (pipes and `&&` chains, reads outside the project) are not reported: that
+depends on settings lint cannot see for a skill. The kinds and reasons are read from Claude
+Code 2.1.334 (`tests/fixtures/claude-2.1.332/FACTS.md` §8). When `aptitude run` reports a
+denial of a command a skill prescribes, the note ends `(lint: needs-approval)` if this rule
+reports the prescribing line.
 
 ### `--base`: new findings only
 

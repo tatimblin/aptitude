@@ -25,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::parser::{ToolCall, ToolOutcome};
+use crate::steering::shell::{self, uses_shell_vars};
+#[cfg(test)]
+use crate::steering::shell::wildcard;
+
+pub use crate::steering::shell::rule_matches;
 
 /// A skill a test installs into its workspace through `context:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,26 +86,8 @@ impl InstalledSkill {
         for doc in docs {
             let Ok(text) = std::fs::read_to_string(&doc) else { continue };
             let rel = doc.strip_prefix(&self.source).unwrap_or(&doc).to_string_lossy().replace('\\', "/");
-            let mut fence: Option<String> = None;
-            for (i, line) in text.lines().enumerate() {
-                let t = line.trim_start();
-                let marker: String = t.chars().take_while(|c| *c == '`' || *c == '~').collect();
-                if marker.len() >= 3 {
-                    match &fence {
-                        None => {
-                            fence = Some(marker);
-                            continue;
-                        }
-                        Some(open) if marker.starts_with(open.as_str()) && t.trim() == marker => {
-                            fence = None;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                if fence.is_some() {
-                    out.push((rel.clone(), i + 1, line.trim().to_string()));
-                }
+            for l in shell::fenced_lines(&text) {
+                out.push((rel.clone(), l.line, l.text.trim().to_string()));
             }
         }
         out
@@ -204,6 +191,10 @@ pub struct Prescribed {
     /// What the match rests on: `script`, ``subcommand `add` ``, `` `--at` ``, `same shape`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub basis: Vec<String>,
+    /// The line has a `needs-approval` lint finding: Claude Code's `bashMissKind` for it
+    /// (`assigned-variable`, ...). The denial was predictable from the docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_approval: Option<String>,
 }
 
 /// A denied tool call.
@@ -443,13 +434,6 @@ fn best_prescription<'a>(cmd: &str, script: &str, lines: &'a [FencedLine]) -> Op
     best.map(|(_, c, basis)| (c, basis))
 }
 
-/// Uses a shell variable, assignment prefix or command substitution.
-pub(crate) fn uses_shell_vars(cmd: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"\$\{?[A-Za-z_]|\$\(|`|(^|[\s;&])[A-Z_][A-Z0-9_]*=").unwrap())
-        .is_match(cmd)
-}
-
 /// The skill scripts `cmd` runs: `(skill, scripts/<rel>)`.
 fn scripts_in(cmd: &str, skills: &[(&InstalledSkill, Vec<String>)]) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -516,74 +500,13 @@ fn outside(path: &str, forms: &[String], workdir: &Path) -> Option<String> {
     crate::paths::relativize_with(&abs, forms).is_none().then_some(abs)
 }
 
-/// Simple wildcard match: `*` matches any run of characters (including `/` and spaces).
-fn wildcard(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-    let (first, last) = (parts[0], parts[parts.len() - 1]);
-    if !text.starts_with(first) || text.len() < first.len() + last.len() || !text.ends_with(last) {
-        return false;
-    }
-    let mut rest = &text[first.len()..text.len() - last.len()];
-    for mid in &parts[1..parts.len() - 1] {
-        match rest.find(mid) {
-            Some(i) => rest = &rest[i + mid.len()..],
-            None => return false,
-        }
-    }
-    true
-}
-
-/// Approximates Claude Code's permission-rule matching: `Tool` matches the tool name (an
-/// `mcp__server` rule matches its tools); `Bash(prefix:*)` is a prefix of the command or
-/// of one of its `&&` / `||` / `;` / `|` parts; other `Tool(spec)` specs are `*` wildcards
-/// over the command, path (absolute or workspace-relative) or URL.
-pub fn rule_matches(rule: &str, call: &ToolCall, workdir: Option<&Path>) -> bool {
-    let rule = rule.trim();
-    let (name, spec) = match rule.find('(') {
-        Some(i) if rule.ends_with(')') => (&rule[..i], Some(&rule[i + 1..rule.len() - 1])),
-        _ => (rule, None),
-    };
-    let name_ok = call.name == name
-        || (name.starts_with("mcp__") && name.matches("__").count() == 1 && call.name.starts_with(&format!("{name}__")))
-        || (name == "Agent" && call.name == "Task")
-        || (name == "Task" && call.name == "Agent");
-    if !name_ok {
-        return false;
-    }
-    let Some(spec) = spec.filter(|s| !s.is_empty() && *s != "*") else { return true };
-    if call.name == "Bash" {
-        let Some(cmd) = str_param(call, "command") else { return false };
-        let mut parts = vec![cmd.trim().to_string()];
-        let re = regex::Regex::new(r"&&|\|\||;|\||\n").unwrap();
-        parts.extend(re.split(cmd).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()));
-        return parts.iter().any(|p| match spec.strip_suffix(":*") {
-            Some(prefix) => p.starts_with(prefix),
-            None => wildcard(spec, p),
-        });
-    }
-    if let Some(domain) = spec.strip_prefix("domain:") {
-        return str_param(call, "url").is_some_and(|u| u.contains(domain));
-    }
-    let target = target_of(call);
-    if target.is_empty() {
-        return true;
-    }
-    let spec = spec.replace("**", "*");
-    let spec = spec.strip_prefix("//").map(|s| format!("/{s}")).unwrap_or(spec);
-    let spec = spec.strip_prefix("./").unwrap_or(&spec).to_string();
-    let rel = workdir.and_then(|w| crate::paths::relativize(&target, w));
-    wildcard(&spec, &target) || rel.is_some_and(|r| wildcard(&spec, &r))
-}
-
 /// Compute the evidence of one run.
 pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
     let facts = input.session_log.map(read_log_facts).unwrap_or_default();
     let home = home_dir();
     let skill_scripts: Vec<(&InstalledSkill, Vec<String>)> = input.skills.iter().map(|s| (s, s.scripts())).collect();
     let mut fenced_cache: BTreeMap<String, Vec<(String, usize, String)>> = BTreeMap::new();
+    let mut asks_cache: BTreeMap<(String, String), Vec<(usize, shell::Ask)>> = BTreeMap::new();
 
     let mut ev = Evidence {
         skills_installed: input.skills.iter().map(|s| s.name.clone()).collect(),
@@ -629,6 +552,13 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                         let Some(s) = input.skills.iter().find(|s| s.name == skill) else { continue };
                         let lines = fenced_cache.entry(skill.clone()).or_insert_with(|| s.fenced_lines());
                         if let Some(((file, line, text), basis)) = best_prescription(cmd, &script, lines) {
+                            let asks = asks_cache.entry((skill.clone(), file.clone())).or_insert_with(|| {
+                                std::fs::read_to_string(s.source.join(file)).map(|t| shell::doc_asks(&t)).unwrap_or_default()
+                            });
+                            let needs_approval = asks
+                                .iter()
+                                .find(|(l, a)| *l == *line || a.used_on.contains(line))
+                                .map(|(_, a)| a.kind.code().to_string());
                             prescribed = Some(Prescribed {
                                 skill: skill.clone(),
                                 file: file.clone(),
@@ -636,6 +566,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                                 text: text.clone(),
                                 same_shape: uses_shell_vars(text) == uses_shell_vars(cmd),
                                 basis,
+                                needs_approval,
                             });
                             break;
                         }
@@ -723,6 +654,9 @@ impl Evidence {
                     short(&p.text, 80)
                 )),
                 None => {}
+            }
+            if d.prescribed.as_ref().is_some_and(|p| p.needs_approval.is_some()) {
+                line.push_str(" (lint: needs-approval)");
             }
             if let Some(p) = d.prescribed.as_ref().filter(|p| !p.basis.is_empty()) {
                 line.push_str(&format!(", matched by {}", p.basis.join(" + ")));
@@ -848,6 +782,9 @@ mod tests {
         assert!(notes[0].starts_with("skill not invoked"), "{notes:?}");
         assert!(notes[1].contains("scripts/plan.py (planner) exited with an error in a passing run"), "{notes:?}");
         assert!(notes[2].contains("the form SKILL.md:10 prescribes"), "{notes:?}");
+        // The prescribing line sets a variable it then uses: lint predicted this denial.
+        assert_eq!(p.needs_approval.as_deref(), Some("assigned-variable"));
+        assert!(notes[2].contains("prescribes (planner) (lint: needs-approval)"), "{notes:?}");
 
         // Invoked via the Skill tool: no note.
         let mut calls = calls;
@@ -861,6 +798,8 @@ mod tests {
         let ev = analyze(EvidenceInput { calls: &plain, skills: &skills, ..Default::default() });
         let p = ev.denials[0].prescribed.as_ref().unwrap();
         assert_eq!((p.file.as_str(), p.line), ("references/more.md", 2));
+        assert_eq!(p.needs_approval, None);
+        assert!(!ev.notes(false)[0].contains("lint:"));
     }
 
     #[test]

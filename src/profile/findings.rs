@@ -33,12 +33,17 @@ pub struct Findings {
     pub sessions: usize,
     /// Failed calls (denied or errored) in those sessions, traced to a line or not.
     pub failed_calls: u64,
-    /// Failed calls by line, most first.
+    /// Failed calls by line, most first. Each call is on one row (its primary line), so the
+    /// rows sum to `failed_calls` minus `failed_untraced`.
     pub failures: Vec<LineFinding>,
+    /// Failed calls traced to no line (no match, or a tie).
+    pub failed_untraced: u64,
     /// Calls the user approved at a permission prompt, traced or not.
     pub prompted_calls: u64,
-    /// Approved prompts by line, most first.
+    /// Approved prompts by line, most first (one row per call, as `failures`).
     pub prompts: Vec<LineFinding>,
+    /// Approved prompts traced to no line.
+    pub prompted_untraced: u64,
     /// Always-loaded sections by weighted tokens, most first.
     pub costly_sections: Vec<SectionCost>,
     /// Skill files no invocation opened.
@@ -75,6 +80,14 @@ pub struct LineFinding {
     /// The most frequent reason (first line of the result text), for failed calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Lines the same calls' other parts landed on (a compound command is one call, counted
+    /// on this, its first part's line): `:77` → calls.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub also: BTreeMap<String, u64>,
+    /// The `needs-approval` lint finding that predicted the calls (only calls exhibiting
+    /// its construct): `variable set at :53 (lint: needs-approval)` → calls.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lint: BTreeMap<String, u64>,
 }
 
 /// A line of an older version that changed or was deleted since.
@@ -156,6 +169,8 @@ fn line_findings(m: &BTreeMap<(String, Spot), CallTally>) -> Vec<LineFinding> {
             decided_by: t.decided_by.clone(),
             example: most(&t.targets).map(|c| c.lines().next().unwrap_or("").trim().to_string()),
             reason: most(&t.reasons),
+            also: t.also.clone(),
+            lint: t.lint.clone(),
         })
         .collect();
     v.sort_by(|a, b| b.calls.cmp(&a.calls).then(b.sessions.cmp(&a.sessions)).then(a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
@@ -222,6 +237,9 @@ pub fn build(ctx: &Context, p: &Profile, a: &Attribution) -> Findings {
         prompts: line_findings(&a.prompts),
         ..Default::default()
     };
+    let sum = |v: &[LineFinding]| v.iter().map(|x| x.calls).sum::<u64>();
+    f.failed_untraced = f.failed_calls.saturating_sub(sum(&f.failures));
+    f.prompted_untraced = f.prompted_calls.saturating_sub(sum(&f.prompts));
 
     let eff = effects(ctx.ledger);
     for src in ctx.model.sources.iter().filter(|s| matches!(s.load, Load::Always) && s.kind != SourceKind::Skill) {
@@ -302,12 +320,49 @@ fn place(f: &LineFinding) -> String {
     }
 }
 
-/// ` (incl. N from older versions)` for a current line some of whose calls were mapped.
+/// The row's note: ` (incl. N from older versions; variable set at old line 76, removed
+/// since)`: how many calls were mapped from older versions (for a current line), and the
+/// lint finding that predicted them (`N: ` before it when it covers only some calls).
 fn older_note(f: &LineFinding) -> String {
+    let mut parts = Vec::new();
     if f.line.is_some() && f.from_older > 0 {
-        format!(" (incl. {} from older versions)", f.from_older)
-    } else {
+        parts.push(format!("incl. {} from older versions", f.from_older));
+    }
+    for (label, n) in &f.lint {
+        parts.push(if *n == f.calls { label.clone() } else { format!("{n}: {label}") });
+    }
+    if parts.is_empty() {
         String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
+    }
+}
+
+/// `also :77 (7), :90 (2)`: the lines of the same calls' other parts.
+fn also_note(f: &LineFinding) -> Option<String> {
+    if f.also.is_empty() {
+        return None;
+    }
+    let mut v: Vec<(&String, &u64)> = f.also.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let shown: Vec<String> =
+        v.iter().map(|(k, n)| if **n == f.calls { (*k).clone() } else { format!("{k} ({n})") }).collect();
+    Some(format!("also: {} (same calls, counted once on this line)", shown.join(", ")))
+}
+
+/// The `+ N more` line of a capped list, with the calls on the lines not shown, and the
+/// untraced calls: shown rows + those + untraced = the header's total.
+fn tail(o: &mut String, rows: &[LineFinding], shown: usize, untraced: u64, what: &str) {
+    if rows.len() > shown {
+        let rest: u64 = rows[shown..].iter().map(|x| x.calls).sum();
+        o.push_str(&format!(
+            "    + {} more lines with {} (--files or --json lists all)\n",
+            rows.len() - shown,
+            plural(rest, what, &format!("{what}s"))
+        ));
+    }
+    if untraced > 0 {
+        o.push_str(&format!("    + {} traced to no line (no match, or a tie)\n", plural(untraced, what, &format!("{what}s"))));
     }
 }
 
@@ -354,7 +409,10 @@ pub fn text(f: &Findings, p: &Profile, cap: Option<usize>) -> String {
     if f.failures.is_empty() {
         o.push_str(&format!("  failed calls by steering line: none traced ({} failed calls in all)\n", f.failed_calls));
     } else {
-        o.push_str(&format!("  failed calls by steering line ({} failed calls in all):\n", f.failed_calls));
+        o.push_str(&format!(
+            "  failed calls by steering line ({} failed calls in all; each on one line, a compound command on its first part's):\n",
+            f.failed_calls
+        ));
         let mut rows = Vec::new();
         for x in &f.failures[..take(f.failures.len())] {
             let mut what = Vec::new();
@@ -369,18 +427,22 @@ pub fn text(f: &Findings, p: &Profile, cap: Option<usize>) -> String {
                 format!("{} in {}/{} sessions{}", what.join(", "), x.sessions, f.sessions, older_note(x)),
                 x.example.as_deref().map(|e| format!("`{}`", short(e, 60))).unwrap_or_default(),
                 x.reason.clone(),
+                also_note(x),
             ));
         }
         let w0 = place_width(rows.iter().map(|r| r.0.as_str()));
         let w1 = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0);
-        for (a, b, c, r) in rows {
+        for (a, b, c, r, also) in rows {
             o.push_str(format!("    {a:<w0$}  {b:<w1$}  {c}").trim_end());
             o.push('\n');
+            if let Some(also) = also {
+                o.push_str(&format!("        {also}\n"));
+            }
             if let Some(r) = r {
                 o.push_str(&format!("        [{}]\n", short(&r, 100)));
             }
         }
-        more(&mut o, f.failures.len());
+        tail(&mut o, &f.failures, take(f.failures.len()), f.failed_untraced, "call");
     }
 
     if f.prompts.is_empty() {
@@ -393,7 +455,7 @@ pub fn text(f: &Findings, p: &Profile, cap: Option<usize>) -> String {
             "  permission prompts you answered, by steering line ({} approved in all):\n",
             f.prompted_calls
         ));
-        let rows: Vec<(String, String, String)> = f.prompts[..take(f.prompts.len())]
+        let rows: Vec<(String, String, String, Option<String>)> = f.prompts[..take(f.prompts.len())]
             .iter()
             .map(|x| {
                 (
@@ -407,16 +469,20 @@ pub fn text(f: &Findings, p: &Profile, cap: Option<usize>) -> String {
                         older_note(x)
                     ),
                     x.example.as_deref().map(|e| format!("`{}`", short(e, 60))).unwrap_or_default(),
+                    also_note(x),
                 )
             })
             .collect();
         let w0 = place_width(rows.iter().map(|r| r.0.as_str()));
         let w1 = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0);
-        for (a, b, c) in rows {
+        for (a, b, c, also) in rows {
             o.push_str(format!("    {a:<w0$}  {b:<w1$}  {c}").trim_end());
             o.push('\n');
+            if let Some(also) = also {
+                o.push_str(&format!("        {also}\n"));
+            }
         }
-        more(&mut o, f.prompts.len());
+        tail(&mut o, &f.prompts, take(f.prompts.len()), f.prompted_untraced, "prompt");
     }
 
     if !f.costly_sections.is_empty() {
@@ -506,6 +572,30 @@ mod tests {
         assert_eq!(older_note(&v[2]), " (incl. 2 from older versions)");
         assert_eq!(older_note(&v[1]), "", "a removed line is from an older version by definition");
         assert_eq!(older_note(&v[4]), "");
+    }
+
+    #[test]
+    fn a_row_counts_each_call_once_and_the_tail_adds_up_to_the_total() {
+        let mut m: BTreeMap<(String, Spot), CallTally> = BTreeMap::new();
+        let removed = Spot::Removed { heading: Some((7, "## Check".into())), text: "claude plugin details foo".into() };
+        let mut t = CallTally { calls: 7, denied: 7, ..Default::default() };
+        t.also.insert("old line 77, removed since".into(), 6);
+        t.lint.insert("variable set at old line 53, removed since".into(), 5);
+        m.insert(("s.md".into(), removed), t);
+        let mut t = CallTally { calls: 5, denied: 5, from_older: 5, ..Default::default() };
+        t.lint.insert("variable set at old line 76, removed since".into(), 5);
+        m.insert(("r.md".into(), Spot::Line(119)), t);
+        m.insert(("s.md".into(), Spot::Line(53)), CallTally { calls: 2, denied: 2, ..Default::default() });
+        let v = line_findings(&m);
+        assert_eq!(older_note(&v[1]), " (incl. 5 from older versions; variable set at old line 76, removed since)");
+        assert_eq!(older_note(&v[0]), " (5: variable set at old line 53, removed since)", "5 of its 7 calls");
+        assert_eq!(also_note(&v[0]).unwrap(), "also: old line 77, removed since (6) (same calls, counted once on this line)");
+        // Capped at two rows with 4 untraced: 7 + 5 shown, 2 on the hidden row, 4 untraced = 18.
+        let mut o = String::new();
+        tail(&mut o, &v, 2, 4, "call");
+        assert_eq!(o, "    + 1 more lines with 2 calls (--files or --json lists all)\n    + 4 calls traced to no line (no match, or a tie)\n");
+        let shown: u64 = v[..2].iter().map(|x| x.calls).sum();
+        assert_eq!(shown + 2 + 4, 18);
     }
 
     #[test]

@@ -634,6 +634,8 @@ fn findings_lead_the_report_sorted_and_capped() {
     let f = super::findings::build(&ctx, &p, &a);
 
     assert_eq!(f.failed_calls, 9);
+    // One call, one row: the rows and the untraced calls add up to the total.
+    assert_eq!(f.failures.iter().map(|x| x.calls).sum::<u64>() + f.failed_untraced, f.failed_calls);
     let order: Vec<(Option<u32>, u64)> = f.failures.iter().map(|x| (x.line, x.calls)).collect();
     assert_eq!(&order[..2], [(Some(14), 3), (Some(10), 2)]);
     assert_eq!(order.len(), 6);
@@ -651,7 +653,7 @@ fn findings_lead_the_report_sorted_and_capped() {
     assert!(at("skills/foo/SKILL.md:14") < at("skills/foo/SKILL.md:10"));
     at("3 denied in 1/1 sessions   `make deploy`");
     at("        [This command requires approval]");
-    at("    + 1 more (--files or --json lists all)");
+    at("    + 1 more lines with 1 call (--files or --json lists all)");
     at("skills/foo/SKILL.md:8  2 prompts (approved once) in 1/1 sessions  `python3 scripts/run.py add --at");
     at("costliest always-loaded sections (weighted tokens):\n    CLAUDE.md ## Architecture");
     at("(effect: untested → aptitude run --without CLAUDE.md:9)");

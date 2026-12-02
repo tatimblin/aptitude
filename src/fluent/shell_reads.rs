@@ -19,9 +19,7 @@
 //! - `cd <dir>` earlier on the line is applied to later relative operands (lexically);
 //!   after a `cd` to a non-literal target, relative operands are dropped.
 
-use std::collections::HashMap;
-
-use crate::command::{Script, SubKind};
+use crate::command::{Script, Scoped, SubKind};
 
 /// How a reader command treats its arguments.
 struct Reader {
@@ -158,8 +156,7 @@ enum Cwd {
 pub fn bash_reads(cmd: &str) -> Vec<String> {
     let script = Script::parse(cmd);
     let mut out = Vec::new();
-    // The working directory of each subshell, set when its first command runs.
-    let mut cwds: HashMap<usize, Cwd> = HashMap::new();
+    let mut cwds = Scoped::new(&script, Cwd::Known(String::new()));
     for p in &script.parts {
         // `$(...)` and backticks are not parsed; `<(...)` runs like a subshell.
         if p.subs.iter().any(|k| *k != SubKind::Process) {
@@ -173,24 +170,9 @@ pub fn bash_reads(cmd: &str) -> Vec<String> {
             .filter_map(|r| r.target.as_ref())
             .map(|t| (t.text.as_str(), t.exact))
             .collect();
-        let cwd = cwd_of(p.scope, &script.scopes, &mut cwds);
-        simple_command(&words, &inputs, cwd, &mut out);
+        simple_command(&words, &inputs, cwds.get(p.scope), &mut out);
     }
     out
-}
-
-/// The working directory of subshell `scope`: its parent's when first asked.
-fn cwd_of<'a>(scope: usize, parents: &[usize], cwds: &'a mut HashMap<usize, Cwd>) -> &'a mut Cwd {
-    if !cwds.contains_key(&scope) {
-        let parent = parents.get(scope).copied().unwrap_or(0);
-        let start = if scope == 0 || parent == scope {
-            Cwd::Known(String::new())
-        } else {
-            cwd_of(parent, parents, cwds).clone()
-        };
-        cwds.insert(scope, start);
-    }
-    cwds.get_mut(&scope).expect("inserted")
 }
 
 /// Handle one simple command (its words and `<` inputs, `(text, exact)`): record its reads,

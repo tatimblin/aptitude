@@ -247,6 +247,10 @@ fn bash_exec_targets() {
     assert_eq!(bash_execs("uv run scripts/d.py"), ["scripts/d.py"]);
     assert!(bash_execs("git status; ls -la").is_empty());
     assert!(bash_execs("python3 $DIR/x.py").is_empty());
+    // A cd keeps to its subshell; quoted paths stay whole; substitutions run too.
+    assert_eq!(bash_execs("(cd sub && python3 a.py); python3 b.py"), ["sub/a.py", "b.py"]);
+    assert_eq!(bash_execs("node \"scripts/my x.js\" # scripts/c.sh"), ["scripts/my x.js"]);
+    assert_eq!(bash_execs("echo \"$(python3 c.py)\""), ["c.py"]);
 }
 
 #[test]

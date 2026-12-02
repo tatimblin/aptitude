@@ -139,6 +139,30 @@ impl Simple {
     }
 }
 
+/// State kept per subshell while walking a script's parts in order (a working directory): a
+/// subshell starts with a copy of its parent's, taken when its first part asks.
+pub struct Scoped<T> {
+    parents: Vec<usize>,
+    vals: std::collections::HashMap<usize, T>,
+}
+
+impl<T: Clone> Scoped<T> {
+    /// The top level starts with `root`.
+    pub fn new(script: &Script, root: T) -> Self {
+        Scoped { parents: script.scopes.clone(), vals: std::collections::HashMap::from([(0, root)]) }
+    }
+
+    /// The state of `scope`.
+    pub fn get(&mut self, scope: usize) -> &mut T {
+        if !self.vals.contains_key(&scope) {
+            let parent = self.parents.get(scope).copied().filter(|p| *p != scope).unwrap_or(0);
+            let start = self.get(parent).clone();
+            self.vals.insert(scope, start);
+        }
+        self.vals.get_mut(&scope).expect("inserted")
+    }
+}
+
 impl Script {
     /// Lexes and parses `src`. Never fails: unclosed quotes and parentheses run to the end.
     pub fn parse(src: &str) -> Script {

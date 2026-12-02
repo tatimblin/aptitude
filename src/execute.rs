@@ -197,6 +197,11 @@ pub fn execute_test_with_options(
 
     let run = run_agent(&harness, agent_type, &prompt, config, &workdir, workspace.is_some(), opts)?;
     let usage = run.session_log_path.as_deref().and_then(crate::ledger::Usage::from_session);
+    let model_id = run
+        .session_log_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| crate::ledger::model_of_log(&t));
 
     let change_set = match &before {
         Some(before) => {
@@ -294,7 +299,9 @@ pub fn execute_test_with_options(
         stdout: run.stdout,
         warnings,
         evidence: Some(evidence),
+        weighted_tokens: usage.map(|u| u.weighted(model_id.as_deref())),
         usage,
+        model_id,
     })
 }
 
@@ -621,6 +628,8 @@ mod tests {
             warnings: vec![TEST_FILE_IN_WORKDIR_WARNING.into()],
             evidence: Some(Default::default()),
             usage: Some(crate::ledger::Usage { input: 1, ..Default::default() }),
+            model_id: Some("claude-sonnet-5-5".into()),
+            weighted_tokens: Some(1),
         };
         let reports = vec![report.clone(), report];
         let json = serde_json::to_string_pretty(&reports).unwrap();

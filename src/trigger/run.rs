@@ -281,6 +281,8 @@ pub struct RunResult {
     pub outcome: Result<RunEvidence, String>,
     /// Token usage by kind (zero for failed runs).
     pub usage: Usage,
+    /// The model id from the session log (prices `usage`).
+    pub model_id: Option<String>,
     /// Taken from the ledger instead of run.
     pub reused: bool,
 }
@@ -305,6 +307,7 @@ impl RunResult {
                 max_turns_reached: false,
             }),
             usage: r.usage.unwrap_or_default(),
+            model_id: r.model_id(),
             reused: true,
         }
     }
@@ -321,6 +324,7 @@ struct Job {
 struct RunOutput {
     evidence: RunEvidence,
     usage: Usage,
+    model_id: Option<String>,
     session_log: Option<PathBuf>,
 }
 
@@ -503,9 +507,9 @@ fn run_jobs(
                 if let (Some(l), Ok(o)) = (ledger, &out) {
                     l.record(plan, job, o, opts.model.clone());
                 }
-                let (outcome, usage) = match out {
-                    Ok(o) => (Ok(o.evidence), o.usage),
-                    Err(e) => (Err(format!("{e:#}")), Usage::default()),
+                let (outcome, usage, model_id) = match out {
+                    Ok(o) => (Ok(o.evidence), o.usage, o.model_id),
+                    Err(e) => (Err(format!("{e:#}")), Usage::default(), None),
                 };
                 results.lock().unwrap()[i] = Some(RunResult {
                     skill: job.skill,
@@ -513,6 +517,7 @@ fn run_jobs(
                     prompt: job.prompt,
                     outcome,
                     usage,
+                    model_id,
                     reused: false,
                 });
                 on_done(done.fetch_add(1, Ordering::SeqCst) + 1, total);
@@ -620,7 +625,8 @@ fn run_once(
         .with_context(|| format!("Failed to read {}", log_path.display()))?;
     let evidence = evidence(&out.result.tool_calls, &log, &skill.name, out.exit_code)?;
     let usage = Usage::from_session(&log_path).unwrap_or_else(|| Usage::from_log(&log));
-    Ok(RunOutput { evidence, usage, session_log: Some(log_path) })
+    let model_id = crate::ledger::model_of_log(&log);
+    Ok(RunOutput { evidence, usage, model_id, session_log: Some(log_path) })
 }
 
 /// A run's evidence, or an error when the agent failed: a non-zero exit code is a normal
@@ -682,6 +688,7 @@ pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRun
         let mut listed: Vec<String> = Vec::new();
         let mut tokens = 0;
         let mut usage = Usage::default();
+        let mut model_id: Option<String> = None;
         let mut reused = 0;
         let mut max_turns = 0;
         let mut reports = Vec::new();
@@ -706,6 +713,9 @@ pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRun
                     reused += r.reused as u32;
                     if !r.reused {
                         usage.add(&r.usage);
+                        if model_id.is_none() {
+                            model_id = r.model_id.clone();
+                        }
                     }
                     match &r.outcome {
                         Ok(ev) => {
@@ -745,6 +755,7 @@ pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRun
             prompts: reports,
             tokens,
             usage,
+            model_id,
             reused,
             builtins_listed: builtins_in(&listed),
             listed,
@@ -764,6 +775,7 @@ pub fn build_report(plan: &TriggerPlan, results: &[RunResult], opts: &TriggerRun
         model: opts.model.clone(),
         with_siblings: !opts.siblings.is_empty(),
         tokens: skills.iter().map(|s| s.tokens).sum(),
+        model_id: skills.iter().find_map(|s| s.model_id.clone()),
         usage,
         reused: skills.iter().map(|s| s.reused).sum(),
         skills,
@@ -821,7 +833,7 @@ mod tests {
             tokens: 10,
             max_turns_reached: false,
         };
-        let r = |kind, prompt, outcome| RunResult { skill: 0, kind, prompt, outcome, usage: Usage::default(), reused: false };
+        let r = |kind, prompt, outcome| RunResult { skill: 0, kind, prompt, outcome, usage: Usage::default(), model_id: None, reused: false };
         // Completion order is shuffled on purpose.
         let results = vec![
             r(PromptKind::ShouldNot, 0, Ok(ev(true, None))),
@@ -850,7 +862,7 @@ mod tests {
     fn confirmation_reruns_only_disagreeing_prompts() {
         let p = plan(2, 2, 3, 1);
         let ev = |triggered: bool| Ok(RunEvidence { triggered, ..RunEvidence::default() });
-        let r = |kind, prompt, outcome| RunResult { skill: 0, kind, prompt, outcome, usage: Usage::default(), reused: false };
+        let r = |kind, prompt, outcome| RunResult { skill: 0, kind, prompt, outcome, usage: Usage::default(), model_id: None, reused: false };
         let mut first = Vec::new();
         for _ in 0..3 {
             first.push(r(PromptKind::Should, 0, ev(true)));
@@ -919,13 +931,14 @@ mod tests {
         // In the report, the failed run counts as an error and stays out of the rate.
         let p = plan(1, 0, 2, 1);
         let results = vec![
-            RunResult { skill: 0, kind: PromptKind::Should, prompt: 0, outcome: Ok(RunEvidence::default()), usage: Usage::default(), reused: false },
+            RunResult { skill: 0, kind: PromptKind::Should, prompt: 0, outcome: Ok(RunEvidence::default()), usage: Usage::default(), model_id: None, reused: false },
             RunResult {
                 skill: 0,
                 kind: PromptKind::Should,
                 prompt: 0,
                 outcome: evidence(&[], "", "k0", Some(1)).map_err(|e| e.to_string()),
                 usage: Usage::default(),
+                model_id: None,
                 reused: false,
             },
         ];
@@ -997,7 +1010,7 @@ mod tests {
         let ctx = LedgerCtx::new(&p, &opts, keys.clone()).unwrap();
         let ev = RunEvidence { triggered: true, skills_invoked: vec!["k0".into()], tokens: 7, ..Default::default() };
         let usage = Usage { input: 3, output: 4, ..Default::default() };
-        let out = RunOutput { evidence: ev, usage, session_log: None };
+        let out = RunOutput { evidence: ev, usage, model_id: None, session_log: None };
         ctx.record(&p, &Job { skill: 0, kind: PromptKind::ShouldNot, prompt: 0 }, &out, opts.model.clone());
         let recs = crate::ledger::read(&root);
         assert_eq!(recs.len(), 1);

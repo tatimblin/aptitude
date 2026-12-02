@@ -123,10 +123,10 @@ absolute path inline, never set a variable.
 | fix 2 | 6 | 6/6 | 3.5 | 0.0 | 4.0 (−20%) |
 
 `aptitude run --stats --by context tests/local-routine` prints this table from
-the ledger. Failed calls exclude the `add` call the test denies on purpose.
-Tokens are left out: the "before" runs came from an older aptitude that used
-1-hour cache writes, so their token totals are not comparable (fix 2 is 17.5k
-weighted tokens per run at Sonnet 5.5 prices).
+the ledger. Failed calls exclude the `add` call the test denies on purpose
+(`--stats` marks it *expected by test*). Tokens are left out: the "before" runs
+came from an older aptitude that used 1-hour cache writes, so their token totals
+are not comparable.
 
 The other assertions kept passing. In an interactive session, each of those
 failed calls is a permission prompt the user has to answer.
@@ -182,6 +182,7 @@ aptitude lint [paths] [--base <ref>] [--json]          # static checks on CLAUDE
 aptitude lint --install-hook [--user]                  # Claude sees new findings in files it edits
 aptitude lint --rule needs-approval                    # commands your steering prescribes that Claude Code always stops to ask about
 aptitude run [PATH]...                                 # tests and trigger files (default: .)
+aptitude run tests/x -p '*.aptitude.yaml'              # only the tests; name tests/x/triggers.yaml for only triggers
 aptitude run --without-context                         # the same tests with their steering removed
 aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item change the results?
 aptitude run --changed[=<ref>]                         # only what covers steering changed since <ref>
@@ -254,8 +255,9 @@ by origin, test and arm (`-tagfocus=arm=as_is`). See [docs/profile.md](docs/prof
   reused. `ledger: false` in `.aptitude.yaml` turns recording and reuse off.
 - **`--stats`** prints, per test, one row per steering version (what changed: context,
   fixture, prompt or settings) with as-is pass, tool calls, denied and errored calls, API
-  calls and weighted tokens per run, then the denials still there ("denied now", marked
-  *asserted* when the test expects them) and the ones gone. Pass is the current assertions
+  calls and weighted tokens per run, then the latest version's denials (*new* since the
+  previous version or *still* there, each with Claude Code's reason in plain words and
+  marked *expected by test* when the test denies the call on purpose) and the ones *gone*. Pass is the current assertions
   evaluated on each run's session log (stored results, marked `*`, once the log is gone).
   `--by context` pools tests that share a context hash: the before/after table of a fix,
   from the ledger alone. Then, per assertion, the as-is vs without-context pass rates with a
@@ -269,9 +271,14 @@ by origin, test and arm (`-tagfocus=arm=as_is`). See [docs/profile.md](docs/prof
   staged, unstaged and untracked changes count), tests whose own file changed, and the
   trigger files of changed skills.
 - **Cost.** Every run starts by printing its plan: new runs, runs reused from the ledger and
-  estimated tokens (median of earlier runs, else `run.default_tokens_per_run`). Tokens are
-  *weighted* (Sonnet-input equivalents: cache reads 0.1, 5-minute cache writes 1.25, 1-hour
-  writes 2, output 5), since raw sums are mostly cheap cache reads. A plan over `run.max_runs`
+  estimated tokens (median of the test's earlier runs, else of tests with the same context,
+  else of sibling tests in the same directory, else `run.default_tokens_per_run`; each row
+  says which), with test and trigger runs counted separately. Tokens are *weighted*
+  (input-token equivalents for the run's model: input 1, cache reads 0.05 on Sonnet / Opus
+  5.5, 0.025 on Fable / Mythos 5.1–5.2, 0.1 on older or unlisted models, 5-minute cache
+  writes 1.25, 1-hour writes 2, output 5), since raw sums are mostly cheap cache reads. The
+  per-run `tokens:` line names the model it priced at; trigger reports, plan estimates and
+  `--stats` use the same number. A plan over `run.max_runs`
   (60; `--max-runs N` for one run) or `run.max_tokens` runs nothing and exits 2. Agent runs
   use a 5-minute prompt cache (`run.cache_ttl`: `5m` | `1h` | `default`) and reuse a fixed
   workspace path per test, so repeats hit the cache.

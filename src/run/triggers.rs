@@ -260,6 +260,7 @@ mod tests {
                         prompts: vec![prompt(PromptKind::Should, self.should), prompt(PromptKind::ShouldNot, self.should_not)],
                         tokens: 0,
                         usage: Default::default(),
+                        model_id: None,
                         reused: 0,
                         listed: vec![s.name.clone()],
                         builtins_listed: vec![],
@@ -276,6 +277,7 @@ mod tests {
                 skills,
                 tokens: 0,
                 usage: Default::default(),
+                model_id: None,
                 reused: 0,
             })
         }

@@ -337,8 +337,11 @@ pub struct VersionTable {
     pub by: By,
     pub model: Option<String>,
     pub rows: Vec<VersionRow>,
-    /// Denials in the latest version's runs.
-    pub denied_now: Vec<DenialSummary>,
+    /// Denials in the latest version's runs that the previous version's runs did not have
+    /// (with a single version: all of its denials).
+    pub new: Vec<DenialSummary>,
+    /// Denials in the latest version's runs that the previous version's runs also had.
+    pub still: Vec<DenialSummary>,
     /// Denials of earlier versions that the latest version's runs no longer have.
     pub gone: Vec<DenialSummary>,
     /// Model ids of the runs with their cache-read weight (`wtok`).
@@ -379,15 +382,19 @@ pub struct DenialSummary {
     pub tool: String,
     pub shape: String,
     pub reason_code: Option<String>,
+    /// `reason_code` as plain text ([`crate::reasons::describe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Denials of this kind.
     pub count: u32,
     /// Runs with at least one.
     pub runs: u32,
     /// Runs considered.
     pub of: u32,
-    /// An assertion with `outcome: denied` or `any` (and `called: true`) targets the
-    /// denied call, so the test expects it.
-    pub asserted: bool,
+    /// Expected by the test ([`LogEval::expects_denial`]): a `called: true` assertion with
+    /// `outcome: denied` targets the call, or one with `outcome: any` while the test's
+    /// `allowed_tools` do not cover it.
+    pub expected: bool,
     /// `gone`: the last version that had it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
@@ -401,8 +408,8 @@ struct View<'a> {
     passed: bool,
     stored: bool,
     facts: Option<RunFacts>,
-    /// Parallel to `facts.denials`.
-    asserted: Vec<bool>,
+    /// Parallel to `facts.denials`: [`LogEval::expects_denial`].
+    expected: Vec<bool>,
     wtok: Option<u64>,
     /// `inputs.context` (v3) or `~<hash of the skill text loaded in the log>`.
     context: Option<String>,
@@ -419,16 +426,16 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
             _ => (r.assertions.clone(), true),
         };
         let passed = if stored { r.passed } else { assertions.iter().all(|a| a.passed) };
-        let (facts, asserted) = match &read {
+        let (facts, expected) = match &read {
             Some(l) => {
                 let f = RunFacts::from_parts(&l.calls, &l.texts);
-                let asserted = l
+                let expected = l
                     .calls
                     .iter()
                     .filter(|c| c.is_denied())
-                    .map(|c| eval.as_ref().is_some_and(|e| e.asserts_denial(c, l.workdir.as_deref())))
+                    .map(|c| eval.as_ref().is_some_and(|e| e.expects_denial(c, l.workdir.as_deref())))
                     .collect();
-                (Some(f), asserted)
+                (Some(f), expected)
             }
             None => {
                 let n = r.facts.as_ref().map_or(0, |f| f.denials.len());
@@ -444,14 +451,14 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
                 u
             })
         });
-        let model_id = facts.as_ref().and_then(|f| f.model_id.as_deref());
-        let wtok = usage.map(|u| u.weighted_for(model_id));
+        let model_id = facts.as_ref().and_then(|f| f.model_id.clone()).or_else(|| r.model_id());
+        let wtok = usage.map(|u| u.weighted(model_id.as_deref()));
         let context = r
             .inputs
             .as_ref()
             .map(|i| i.context.clone())
             .or_else(|| read.as_ref().and_then(|l| l.seen_context()).map(|h| format!("~{h}")));
-        out.push(View { r, assertions, passed, stored, facts, asserted, wtok, context });
+        out.push(View { r, assertions, passed, stored, facts, expected, wtok, context });
     }
     out
 }
@@ -647,10 +654,13 @@ fn version_table(
     }
     let latest = order.last().map(|k| members[k].as_slice()).unwrap_or(&[]);
     let denied_now = denial_summaries(latest, None);
+    let previous = order.len().checked_sub(2).map(|i| denial_summaries(&members[&order[i]], None)).unwrap_or_default();
+    let (still, new): (Vec<DenialSummary>, Vec<DenialSummary>) =
+        denied_now.iter().cloned().partition(|d| previous.iter().any(|p| p.same_kind(d)));
     let mut gone: Vec<DenialSummary> = Vec::new();
     for k in order.iter().rev().skip(1) {
         for d in denial_summaries(&members[k], Some(k)) {
-            let same = |g: &DenialSummary| g.tool == d.tool && g.shape == d.shape && g.reason_code == d.reason_code;
+            let same = |g: &DenialSummary| g.same_kind(&d);
             if denied_now.iter().any(same) {
                 continue;
             }
@@ -659,7 +669,7 @@ fn version_table(
                     g.count += d.count;
                     g.runs += d.runs;
                     g.of += d.of;
-                    g.asserted |= d.asserted;
+                    g.expected |= d.expected;
                 }
                 None => gone.push(d),
             }
@@ -676,7 +686,7 @@ fn version_table(
         .collect();
     cache_read_weights.sort_by(|a, b| a.0.cmp(&b.0));
     cache_read_weights.dedup_by(|a, b| a.0 == b.0);
-    VersionTable { tests, by, model, rows, denied_now, gone, cache_read_weights }
+    VersionTable { tests, by, model, rows, new, still, gone, cache_read_weights }
 }
 
 /// What changed between two versions of one test, from their first runs.
@@ -712,17 +722,18 @@ fn denial_summaries(runs: &[&View], version: Option<&String>) -> Vec<DenialSumma
                         tool: d.tool.clone(),
                         shape: d.shape.clone(),
                         reason_code: d.reason_code.clone(),
+                        reason: d.reason_code.as_deref().map(crate::reasons::describe),
                         count: 0,
                         runs: 0,
                         of,
-                        asserted: false,
+                        expected: false,
                         last_seen: version.cloned(),
                     });
                     out.len() - 1
                 }
             };
             out[idx].count += 1;
-            out[idx].asserted |= v.asserted.get(i).copied().unwrap_or(false);
+            out[idx].expected |= v.expected.get(i).copied().unwrap_or(false);
             if !seen.contains(&idx) {
                 seen.push(idx);
                 out[idx].runs += 1;
@@ -731,6 +742,13 @@ fn denial_summaries(runs: &[&View], version: Option<&String>) -> Vec<DenialSumma
     }
     out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.shape.cmp(&b.shape)));
     out
+}
+
+impl DenialSummary {
+    /// Same tool, shape and reason code.
+    fn same_kind(&self, o: &DenialSummary) -> bool {
+        self.tool == o.tool && self.shape == o.shape && self.reason_code == o.reason_code
+    }
 }
 
 /// A session log read for the stats: parsed calls (with outcomes and subagents), the
@@ -792,6 +810,8 @@ impl LogRead {
 /// stored result.
 pub struct LogEval {
     test: Test,
+    /// The test's resolved `allowed_tools` (test file over config `defaults:`).
+    allowed_tools: Vec<String>,
     /// `id:`s of the assertions that keep their stored result.
     stored_ids: Vec<String>,
     /// Some such assertion has no `id:` (its stored result is matched by elimination).
@@ -801,7 +821,13 @@ pub struct LogEval {
 impl LogEval {
     /// Load the test at `path`; `None` when it does not load.
     pub fn load(path: &Path) -> Option<LogEval> {
-        let mut test = crate::yaml::load_test(path).ok()?;
+        let (mut test, opts) = crate::yaml::load_test_with_options(path).ok()?;
+        let defaults = path
+            .parent()
+            .and_then(crate::config::Config::discover)
+            .map(|(c, _)| c.defaults)
+            .unwrap_or_default();
+        let allowed_tools = defaults.merged_with(&opts.run_settings()).allowed_tools.unwrap_or_default();
         let decided = |a: &Assertion| {
             a.stdout.is_none() && a.file_changed.is_none() && a.file_unchanged.is_none() && a.file_contains.is_none()
         };
@@ -814,7 +840,7 @@ impl LogEval {
             }
         }
         test.assertions.retain(decided);
-        Some(LogEval { test, stored_ids, stored_unnamed })
+        Some(LogEval { test, allowed_tools, stored_ids, stored_unnamed })
     }
 
     /// The current assertions' results on `log`; `None` when the log cannot be read.
@@ -839,15 +865,19 @@ impl LogEval {
         out
     }
 
-    /// Whether a `called: true` assertion with `outcome: denied` or `any` targets the
-    /// denied `call` (same tool, matching params).
-    pub fn asserts_denial(&self, call: &ToolCall, workdir: Option<&Path>) -> bool {
+    /// Whether the test expects the denied `call` ("expected by test"): a `called: true`
+    /// assertion targets it (same tool, matching params) with `outcome: denied`, or with
+    /// `outcome: any` while the test's `allowed_tools` cover no part of it (the test denies
+    /// it on purpose and records the attempt).
+    pub fn expects_denial(&self, call: &ToolCall, workdir: Option<&Path>) -> bool {
         use crate::fluent::OutcomeFilter;
+        let allowed = self.allowed_tools.iter().any(|r| crate::steering::shell::rule_matches(r, call, workdir));
         self.test.assertions.iter().any(|a| {
+            let outcomes = a.outcome.as_ref().map(|o| o.as_vec()).unwrap_or_default();
+            let expects = outcomes.iter().any(|f| matches!(f, OutcomeFilter::Denied))
+                || (!allowed && outcomes.iter().any(|f| matches!(f, OutcomeFilter::Any)));
             a.called
-                && a.outcome
-                    .as_ref()
-                    .is_some_and(|o| o.as_vec().iter().any(|f| matches!(f, OutcomeFilter::Denied | OutcomeFilter::Any)))
+                && expects
                 && a.tool.as_ref().is_some_and(|t| t.as_vec().iter().any(|n| n.eq_ignore_ascii_case(&call.name)))
                 && a.params.as_ref().is_none_or(|p| crate::fluent::params_match_in(p, &call.params, workdir))
         })
@@ -940,8 +970,9 @@ fn f1(x: Option<f64>) -> String {
 
 fn denial_label(d: &DenialSummary) -> String {
     let shape = if d.shape.is_empty() { String::new() } else { format!(" {}", d.shape) };
-    let code = d.reason_code.as_ref().map(|c| format!("  [{c}]")).unwrap_or_default();
-    format!("{}{shape}{code}", d.tool)
+    let reason = d.reason_code.as_deref().map(|c| format!("  [{}]", crate::reasons::describe(c))).unwrap_or_default();
+    let expected = if d.expected { "  (expected by test)" } else { "" };
+    format!("{}{shape}{reason}{expected}", d.tool)
 }
 
 /// One version table.
@@ -993,19 +1024,23 @@ pub fn render_versions(t: &VersionTable) -> String {
         );
     }
     let latest = t.rows.last().map(|r| r.version.as_str()).unwrap_or("");
-    for (i, d) in t.denied_now.iter().enumerate() {
-        let head = if i == 0 { "denied now:" } else { "" };
-        let asserted = if d.asserted { "  (asserted)" } else { "" };
-        let _ = writeln!(s, "  {head:<12} {}/{} runs  {}{asserted}", d.runs, d.of, denial_label(d));
+    let previous = t.rows.len().checked_sub(2).map(|i| t.rows[i].version.as_str());
+    let new_head = if previous.is_some() { "denied, new:" } else { "denied:" };
+    for (i, d) in t.new.iter().enumerate() {
+        let head = if i == 0 { new_head } else { "" };
+        let _ = writeln!(s, "  {head:<14} {}/{} runs  {}", d.runs, d.of, denial_label(d));
+    }
+    for (i, d) in t.still.iter().enumerate() {
+        let head = if i == 0 { "denied, still:" } else { "" };
+        let _ = writeln!(s, "  {head:<14} {}/{} runs  {}", d.runs, d.of, denial_label(d));
     }
     for (i, d) in t.gone.iter().enumerate() {
         let head = if i == 0 { "gone:" } else { "" };
-        let asserted = if d.asserted { "  (asserted)" } else { "" };
         let last = d.last_seen.as_deref().map(|v| format!("  (last in {v})")).unwrap_or_default();
-        let _ = writeln!(s, "  {head:<12} {}x {}{asserted}{last}", d.count, denial_label(d));
+        let _ = writeln!(s, "  {head:<14} {}x {}{last}", d.count, denial_label(d));
     }
-    if t.denied_now.is_empty() && !t.rows.is_empty() {
-        let _ = writeln!(s, "  {:<12} none in {latest}", "denied now:");
+    if t.new.is_empty() && t.still.is_empty() && !t.rows.is_empty() {
+        let _ = writeln!(s, "  {:<14} none in {latest}", "denied:");
     }
     let mut notes = Vec::new();
     if any_stored {
@@ -1014,9 +1049,17 @@ pub fn render_versions(t: &VersionTable) -> String {
     if t.rows.iter().any(|r| r.version.starts_with('~')) {
         notes.push("~ hash of the skill text loaded in the session log (records before ledger v3)".to_string());
     }
+    if let Some(p) = previous.filter(|_| !(t.new.is_empty() && t.still.is_empty() && t.gone.is_empty())) {
+        notes.push(format!(
+            "denials by tool, shape and reason: new = in {latest}, not in {p}; still = in both; gone = in an earlier version, not in {latest}"
+        ));
+    }
     if !t.cache_read_weights.is_empty() {
-        let w: Vec<String> = t.cache_read_weights.iter().map(|(m, w)| format!("{m} ×{w}")).collect();
-        notes.push(format!("wtok: input-token equivalents, cache reads at {}", w.join(", ")));
+        let w: Vec<String> = t.cache_read_weights.iter().map(|(m, w)| format!("×{w} at {m}")).collect();
+        notes.push(format!(
+            "wtok: weighted tokens (input 1, cache read {}, cache write 1.25 5m / 2 1h, output 5)",
+            w.join(", ")
+        ));
     }
     for n in notes {
         let _ = writeln!(s, "  {n}");
@@ -1281,7 +1324,7 @@ mod tests {
         std::fs::create_dir_all(root.join("tests")).unwrap();
         std::fs::write(
             root.join(x),
-            "name: x\nprompt: p\nassertions:\n  - {id: registers, tool: Bash, params: {command: 'r\\.py add'}, outcome: any}\n  - {id: no-status-denied, tool: Bash, called: false, params: {command: status}, outcome: denied}\n",
+            "name: x\nprompt: p\nallowed_tools: ['Bash(python3 *r.py status*)']\nassertions:\n  - {id: registers, tool: Bash, params: {command: 'r\\.py add'}, outcome: any}\n  - {id: checks, tool: Bash, params: {command: status}, outcome: any}\n  - {id: no-status-denied, tool: Bash, called: false, params: {command: status}, outcome: denied}\n",
         )
         .unwrap();
         let log1 = root.join("logs/1.jsonl");
@@ -1300,6 +1343,7 @@ mod tests {
             &[
                 ("Bash", serde_json::json!({"command": "python3 /w/s/r.py status"}), "ok"),
                 ("Bash", serde_json::json!({"command": "python3 /w/s/r.py add --at x lease"}), "denied:bashMiss:no-rule-match"),
+                ("Bash", serde_json::json!({"command": "python3 /w/s/r.py list"}), "denied:bashMiss:no-rule-match"),
             ],
         );
         let records = vec![rec3(x, "c1", &[("registers", true)], Some(log1)), rec3(x, "c2", &[("registers", true)], Some(log2))];
@@ -1308,21 +1352,29 @@ mod tests {
         assert_eq!(v.rows.len(), 2);
         assert_eq!((v.rows[0].pass, v.rows[0].stored), (t(0, 1), 0), "re-evaluated: the status call was denied");
         assert_eq!((v.rows[1].pass, v.rows[1].changed.clone()), (t(1, 1), vec!["context".to_string()]));
-        assert_eq!((v.rows[0].calls, v.rows[0].denied, v.rows[1].denied, v.rows[1].api_calls), (Some(2.0), Some(2.0), Some(1.0), Some(2.0)));
-        // Usage backfilled from the log, cache reads at Sonnet 5.5's 0.05: 2 × (100 + 50 + 50).
-        assert_eq!(v.rows[1].wtok, Some(400.0));
+        assert_eq!((v.rows[0].calls, v.rows[0].denied, v.rows[1].denied, v.rows[1].api_calls), (Some(2.0), Some(2.0), Some(2.0), Some(3.0)));
+        // Usage backfilled from the log, cache reads at Sonnet 5.5's 0.05: 3 × (100 + 50 + 50).
+        assert_eq!(v.rows[1].wtok, Some(600.0));
         assert_eq!(v.cache_read_weights, [("claude-sonnet-5-5".to_string(), 0.05)]);
-        let now = &v.denied_now[0];
-        assert_eq!((now.shape.as_str(), now.runs, now.of, now.asserted), ("r.py add", 1, 1, true));
+        // `r.py add`: denied in both versions, expected (outcome: any, not in allowed_tools).
+        let still = &v.still[0];
+        assert_eq!((still.shape.as_str(), still.runs, still.of, still.expected), ("r.py add", 1, 1, true));
+        assert_eq!((still.reason_code.as_deref(), still.reason.as_deref()), (Some("bashMiss:no-rule-match"), Some("no allow rule matched")));
+        // `r.py list`: first denied in the latest version.
+        assert_eq!(v.new.iter().map(|d| (d.shape.as_str(), d.expected)).collect::<Vec<_>>(), [("r.py list", false)]);
+        // `r.py status`: `checks` asserts it with outcome: any, but allowed_tools cover it, so
+        // its denial was not on purpose.
         let gone = &v.gone[0];
-        assert_eq!((gone.shape.as_str(), gone.count, gone.asserted), ("r.py status, variable set", 1, false));
+        assert_eq!((gone.shape.as_str(), gone.count, gone.expected), ("r.py status, variable set", 1, false));
         assert_eq!(gone.last_seen.as_deref(), Some(v.rows[0].version.as_str()));
         let text = render_versions(v);
-        assert!(text.contains("denied now:  1/1 runs  Bash r.py add  [bashMiss:no-rule-match]  (asserted)"), "{text}");
-        assert!(text.contains("gone:        1x Bash r.py status, variable set  [bashMiss:assigned-variable]  (last in"), "{text}");
+        assert!(text.contains("denied, new:   1/1 runs  Bash r.py list  [no allow rule matched]\n"), "{text}");
+        assert!(text.contains("denied, still: 1/1 runs  Bash r.py add  [no allow rule matched]  (expected by test)"), "{text}");
+        assert!(text.contains("gone:          1x Bash r.py status, variable set  [sets a variable]  (last in"), "{text}");
+        assert!(!text.contains("bashMiss"), "codes only in --json: {text}");
         assert!(!text.contains("lease") && !text.contains("2027"), "no arguments: {text}");
         // The discrimination section sees the re-evaluated results too.
-        assert_eq!(r.tests[0].assertions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["registers", "no-status-denied"]);
+        assert_eq!(r.tests[0].assertions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["registers", "checks", "no-status-denied"]);
     }
 
     #[test]

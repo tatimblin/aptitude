@@ -5,8 +5,11 @@
 //! plan is held to `run.max_runs` (default 60, `--max-runs` overrides) and the optional
 //! `run.max_tokens`: over either, `run` prints the plan, runs nothing and exits 2.
 //!
-//! Estimates are the median tokens of ledger runs of the same test (or trigger file) and
-//! model, preferring runs of the same steering. With no history they fall back to
+//! Estimates are the median weighted tokens ([`RunRecord::weighted`], the same number as
+//! the per-run `tokens:` line and `--stats`) of ledger runs of the same test (or trigger
+//! file) and model, preferring runs of the same steering. A test with no runs of its own
+//! borrows, in order: runs of other tests with the same context hash, then runs of sibling
+//! tests (same directory). With none of those it falls back to
 //! `run.default_tokens_per_run`, labelled "no history". Every row says which.
 
 use std::fmt::Write as _;
@@ -66,6 +69,31 @@ pub fn estimate_noting_old<'a>(
         return Estimate { basis: format!("no weighted history ({old} older runs)"), ..e };
     }
     e
+}
+
+/// For a test with no ledger runs of its own (`rel`, root-relative): the median of other
+/// tests' runs of the same arm and model, first those with the context hash `context`, then
+/// those in the same directory.
+fn borrowed_estimate(records: &[RunRecord], rel: &Path, arm: &Arm, model: Option<&str>, context: Option<&str>) -> Option<Estimate> {
+    let others = || {
+        records
+            .iter()
+            .filter(move |r| r.test_path != rel && &r.arm == arm && (model.is_none() || r.model.as_deref() == model))
+    };
+    let runs = |n: usize| if n == 1 { "1 ledger run".to_string() } else { format!("{n} ledger runs") };
+    if let Some(c) = context {
+        let v: Vec<u64> =
+            others().filter(|r| r.inputs.as_ref().is_some_and(|i| i.context == c)).filter_map(ledger_estimate).collect();
+        if !v.is_empty() {
+            return Some(Estimate { basis: format!("median of {} of tests with the same context", runs(v.len())), per_run: median(v) });
+        }
+    }
+    let dir = rel.parent().filter(|d| !d.as_os_str().is_empty())?;
+    let v: Vec<u64> = others().filter(|r| r.test_path.parent() == Some(dir)).filter_map(ledger_estimate).collect();
+    (!v.is_empty()).then(|| Estimate {
+        basis: format!("median of {} of sibling tests in {}/", runs(v.len()), dir.display()),
+        per_run: median(v),
+    })
 }
 
 fn median(mut v: Vec<u64>) -> u64 {
@@ -155,6 +183,13 @@ pub struct RunPlan {
     pub rows: Vec<PlanRow>,
     /// New agent runs over all rows.
     pub runs: u64,
+    /// Of `runs`, those of tests (`test` and `without` rows).
+    pub test_runs: u64,
+    /// Of `runs`, those of trigger files (first pass; confirmation reruns not counted).
+    pub trigger_runs: u64,
+    /// The test file pattern, for the "only tests" hint (`-p`); set by the caller.
+    #[serde(skip)]
+    pub test_pattern: Option<String>,
     /// Most trigger confirmation reruns on top (they stop at the cap).
     pub confirm_max: u64,
     pub reused: u64,
@@ -183,7 +218,11 @@ impl RunPlan {
                 fmt_tokens(t)
             ));
         }
+        let trigger_runs = rows.iter().filter(|r| r.kind == RowKind::Trigger).map(|r| r.runs).sum();
         RunPlan {
+            test_runs: runs - trigger_runs,
+            trigger_runs,
+            test_pattern: None,
             confirm_max: rows.iter().map(|r| r.confirm_max).sum(),
             reused: rows.iter().map(|r| r.reused).sum(),
             rows,
@@ -240,11 +279,34 @@ impl RunPlan {
             Some(t) => format!("~{} tokens est. (cap {})", fmt_tokens(self.est_tokens), fmt_tokens(t)),
             None => format!("~{} tokens est.", fmt_tokens(self.est_tokens)),
         };
-        let _ = writeln!(
-            s,
-            "total: {} new run(s){confirm} of a cap of {}, {} reused, {tokens}",
-            self.runs, self.limits.max_runs, self.reused
-        );
+        let has_tests = self.rows.iter().any(|r| r.kind != RowKind::Trigger);
+        let trigger_files: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Trigger)
+            .map(|r| r.path.file_name().map_or_else(|| r.path.display().to_string(), |f| f.to_string_lossy().into_owned()))
+            .fold(Vec::new(), |mut v, f| {
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+                v
+            });
+        let runs = if has_tests && !trigger_files.is_empty() {
+            format!(
+                "{} test run(s) + {} trigger run(s) ({}) = {} new run(s)",
+                self.test_runs,
+                self.trigger_runs,
+                trigger_files.join(", "),
+                self.runs
+            )
+        } else {
+            format!("{} new run(s)", self.runs)
+        };
+        let _ = writeln!(s, "total: {runs}{confirm} of a cap of {}, {} reused, {tokens}", self.limits.max_runs, self.reused);
+        if has_tests && !trigger_files.is_empty() {
+            let pattern = self.test_pattern.as_deref().unwrap_or("*.aptitude.yaml");
+            let _ = writeln!(s, "only tests: add -p '{pattern}'; only trigger files: name them as PATH");
+        }
         for o in &self.over_cap {
             let _ = writeln!(s, "over the cap: {o}; nothing was run");
         }
@@ -291,7 +353,13 @@ pub fn test_row(
         .iter()
         .filter(|r| r.test_path == rel && r.arm == arm && (model.is_none() || r.model == model));
     let same_steering = |r: &RunRecord| steering.as_ref().is_some_and(|s| s.same_version(r));
-    let est = estimate_noting_old(same, steering.is_some().then_some(&same_steering as &dyn Fn(&RunRecord) -> bool), config.run.default_tokens_per_run.test);
+    let mut est = estimate_noting_old(same, steering.is_some().then_some(&same_steering as &dyn Fn(&RunRecord) -> bool), config.run.default_tokens_per_run.test);
+    if est.basis.starts_with("no ") {
+        let context = steering.as_ref().map(|s| s.inputs(model.as_deref()).context);
+        if let Some(b) = borrowed_estimate(records, &rel, &arm, model.as_deref(), context.as_deref()) {
+            est = b;
+        }
+    }
     let detail = if runs == 1 { "1 run".to_string() } else { format!("{runs} runs") };
     PlanRow::new(RowKind::Test, rel, name, u64::from(runs), est, detail)
 }
@@ -405,9 +473,18 @@ mod tests {
         assert_eq!((p.runs, p.confirm_max, p.est_tokens), (11, 6, 415_000));
         assert!(!p.over());
         assert_eq!(p.runs_left(), 49);
+        assert_eq!((p.test_runs, p.trigger_runs), (2, 9));
         let text = p.render_text();
         assert!(text.contains("~100k tokens (50k/run: no history)"), "{text}");
-        assert!(text.contains("total: 11 new run(s) (+≤ 6 confirm reruns) of a cap of 60, 0 reused, ~415k tokens est."), "{text}");
+        assert!(
+            text.contains(
+                "total: 2 test run(s) + 9 trigger run(s) (t.yaml) = 11 new run(s) (+≤ 6 confirm reruns) of a cap of 60, 0 reused, ~415k tokens est.\n\
+                 only tests: add -p '*.aptitude.yaml'; only trigger files: name them as PATH\n"
+            ),
+            "{text}"
+        );
+        let only_tests = RunPlan::new(rows[..1].to_vec(), Limits { max_runs: 60, max_tokens: None }).render_text();
+        assert!(only_tests.contains("total: 2 new run(s) of a cap of 60") && !only_tests.contains("only tests"), "{only_tests}");
 
         let p = RunPlan::new(rows.clone(), Limits { max_runs: 10, max_tokens: None });
         assert!(p.over());
@@ -426,6 +503,26 @@ mod tests {
         row.reused_stored = 2;
         let text = RunPlan::new(vec![row], Limits { max_runs: 60, max_tokens: None }).render_text();
         assert!(text.contains(", 5 reusable (re-evaluated on logs, 2 stored (logs gone))"), "{text}");
+    }
+
+    #[test]
+    fn tests_without_runs_borrow_from_same_context_then_siblings() {
+        let ctx = |r: &mut RunRecord, c: &str| {
+            r.inputs = Some(crate::ledger::Inputs { prompt: "p".into(), fixture: "f".into(), context: c.into(), settings: "s".into() })
+        };
+        let mut same_ctx = rec("other/a.aptitude.yaml", "h", None, Some(100));
+        ctx(&mut same_ctx, "c1");
+        let sib1 = rec("tests/x/b.aptitude.yaml", "h", None, Some(20));
+        let sib2 = rec("tests/x/c.aptitude.yaml", "h", None, Some(30));
+        let trigger = RunRecord { arm: Arm::Trigger { skill: "s".into(), expect: "should".into() }, ..rec("tests/x/triggers.yaml", "h", None, Some(999)) };
+        let records = vec![same_ctx, sib1, sib2, trigger];
+        let me = Path::new("tests/x/a.aptitude.yaml");
+        let e = borrowed_estimate(&records, me, &Arm::AsIs, None, Some("c1")).unwrap();
+        assert_eq!(e, Estimate { per_run: 100, basis: "median of 1 ledger run of tests with the same context".into() });
+        let e = borrowed_estimate(&records, me, &Arm::AsIs, None, Some("c2")).unwrap();
+        assert_eq!(e, Estimate { per_run: 25, basis: "median of 2 ledger runs of sibling tests in tests/x/".into() });
+        assert_eq!(borrowed_estimate(&records, Path::new("tests/y/a.aptitude.yaml"), &Arm::AsIs, None, None), None);
+        assert_eq!(borrowed_estimate(&records, me, &Arm::AsIs, Some("opus"), None), None, "other models' runs do not count");
     }
 
     #[test]

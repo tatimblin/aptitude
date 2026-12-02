@@ -620,7 +620,9 @@ mod run_cmd {
         for (row, abs) in rows.iter_mut().zip(&abs) {
             row.path = shown(abs);
         }
-        Ok(RunPlan::new(rows, Limits::new(&ctx.config, args.max_runs)))
+        let mut plan = RunPlan::new(rows, Limits::new(&ctx.config, args.max_runs));
+        plan.test_pattern = Some(args.pattern.clone().unwrap_or_else(|| ctx.config.test_pattern.clone()));
+        Ok(plan)
     }
 
     /// Plan, then (unless `--list-tests`, or the plan is over a cap) run the selection and
@@ -669,7 +671,10 @@ mod run_cmd {
                 Some(mut acc) => {
                     acc.report.skills.extend(o.report.skills);
                     acc.report.tokens += o.report.tokens;
+                    acc.report.usage.add(&o.report.usage);
+                    acc.report.model_id = acc.report.model_id.or(o.report.model_id);
                     acc.report.confirm_skipped += o.report.confirm_skipped;
+                    acc.report.reused += o.report.reused;
                     acc.passed &= o.passed;
                     acc
                 }
@@ -1013,7 +1018,7 @@ mod run_cmd {
             print_evidence(ev, report.passed());
         }
         if let Some(u) = &report.usage {
-            println!("tokens: {}", u.describe());
+            println!("tokens: {}", u.describe(report.model_id.as_deref()));
         }
         let test_passed = print_results(&report.assertions);
         if let (true, Some(dir)) = (ctx.args.keep_workdir, &report.workdir) {

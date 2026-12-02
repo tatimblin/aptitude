@@ -78,6 +78,7 @@ pub mod paths;
 #[cfg(feature = "yaml")]
 pub mod profile;
 pub mod prompt;
+pub mod reasons;
 pub mod report;
 pub mod review;
 #[cfg(feature = "yaml")]

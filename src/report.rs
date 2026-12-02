@@ -50,6 +50,12 @@ pub struct TestReport {
     /// [`crate::ledger::Usage::describe`] (weighted tokens and the split).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::ledger::Usage>,
+    /// The model id from the session log; `usage` is priced at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// [`crate::ledger::Usage::weighted`] of `usage` at `model_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted_tokens: Option<u64>,
 }
 
 impl TestReport {
@@ -96,6 +102,8 @@ mod tests {
                 ..Default::default()
             }),
             usage: None,
+            model_id: None,
+            weighted_tokens: None,
         }
     }
 

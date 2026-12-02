@@ -691,7 +691,7 @@ aptitude agents
 | `--disallowed-tools <t>` | Disallowed tools (comma-separated or repeatable). |
 | `-m, --model <model>` | Agent model. |
 | `--agent-arg <arg>` | Extra raw agent CLI argument (repeatable, appended). |
-| `-p, --pattern`, `-r, --root`, `--no-recursive`, `-c, --config`, `--list-tests` | Test discovery for a directory. |
+| `-p, --pattern`, `-r, --root`, `--no-recursive`, `-c, --config`, `--list-tests` | Test discovery for a directory. A directory PATH selects its tests and its trigger files; `-p` selects only tests (trigger files are skipped when it is set), and naming a `triggers.yaml` selects only that file. The plan counts both kinds: `total: 3 test run(s) + 36 trigger run(s) (triggers.yaml) = 39 new run(s) ...`. |
 
 The exit code is 1 if any assertion fails. The `--json` report has `name`,
 `assertions` (`id`, `description`, `passed`, `message`), `session_id`,
@@ -743,7 +743,16 @@ the plan says how many: "5 reusable (re-evaluated on logs, 2 stored (logs gone))
 Weighted tokens are input-token equivalents for the run's model: input 1, cache write 1.25
 (5m) / 2 (1h), output 5, and cache reads at the model's price (`CACHE_READ_WEIGHTS` in
 `src/ledger.rs`, Anthropic pricing checked 2026-12-01: Sonnet / Opus 5.5 0.05, Fable /
-Mythos 5.1–5.2 0.025, older models 0.1; an unknown model id 0.1).
+Mythos 5.1–5.2 0.025, older models 0.1; an unknown model id, Haiku 5.5 included, 0.1). The
+model is the session log's `message.model`. Every token number uses this one weighting: the
+per-run line (`tokens: 19,035 weighted at claude-sonnet-5-5 (input 10, cache read 83,229
+×0.05, ...)`, and `model_id` / `weighted_tokens` in `--json`), trigger reports, the plan's
+estimates and `--stats`' `wtok/run`.
+
+The plan estimates a test's tokens per run from the median of, in order: its own runs
+(same steering first), runs of other tests with the same `context` hash, runs of sibling
+tests in the same directory, and else `run.default_tokens_per_run` ("no history"). Each
+row names its basis, e.g. `median of 12 ledger runs of sibling tests in tests/local-routine/`.
 
 `aptitude run --stats <path>` prints the as-is runs of each test per version, oldest first:
 
@@ -753,16 +762,30 @@ tests/local-routine/one-shot.aptitude.yaml (sonnet)
   6a4b11e2  context     2    0/2    5.0     3.0      0.0   5.0  34k
   1b7bfbae  context     3    1/3    3.7     1.7      0.0   4.7  19k  (-44%)
   fce5094f  context     3    3/3    3.0     1.0      0.0   4.0  14k  (-29%)
-  denied now:  3/3 runs  Bash local_routine.py add  [bashMiss:no-rule-match]  (asserted)
-  gone:        2x Bash local_routine.py status, variable set  [bashMiss:assigned-variable]  (last in 1b7bfbae)
+  denied, new:   2/3 runs  Bash local_routine.py list  [no allow rule matched]
+  denied, still: 3/3 runs  Bash local_routine.py add  [no allow rule matched]  (expected by test)
+  gone:          2x Bash local_routine.py status, variable set  [sets a variable]  (last in 1b7bfbae)
 ```
 
 `changed` compares the `inputs` parts with the previous row (`test file` for older lines,
 whose hash covers the whole file, when the skill text they loaded did not change). `pass`
-is the current assertions on each log (`*`: stored results). `denied now` lists the
-latest version's denials by tool, shape and reason code; *asserted* means a `called: true`
-assertion with `outcome: denied` or `any` targets the call, so the test expects it. `gone`
-lists earlier denials the latest version no longer has. `--by context` puts tests whose
+is the current assertions on each log (`*`: stored results). Denials are grouped by tool,
+shape and reason code: `denied, new` are the latest version's denials that the previous
+version's runs did not have (with a single version, `denied:` lists them all), `denied,
+still` those the previous version had too, and `gone` earlier denials the latest version no
+longer has. The reason is Claude Code's reason code in plain words, from one table
+(`src/reasons.rs`, worded after Claude Code's own messages): `no allow rule matched`
+(`bashMiss:no-rule-match`), `sets a variable` (`bashMiss:assigned-variable`), `compound
+command part needs approval` (`subcommandResults`), `no reason recorded` (`unknown`), ...;
+a code not in the table prints as `unrecognized reason: <code>`. `--json` has both
+`reason_code` and `reason`.
+
+A denial is **expected by test** when the test denies the call on purpose: a `called: true`
+assertion targets it (same tool, matching params) with `outcome: denied`, or with
+`outcome: any` while the test's resolved `allowed_tools` (test file over `defaults:`) cover
+no part of the command. An `outcome: any` assertion on a call the test allows (say,
+`allowed_tools: ["Bash(python3 *terminus.py*)"]`) does not make its denial expected: it was
+denied for another reason (here, a shell variable). `--json`: `expected: true`. `--by context` puts tests whose
 runs share a context hash in one table, a row per context version, their runs pooled (for
 older lines the context is a hash of the skill text loaded in the session log, shown with
 a `~`).

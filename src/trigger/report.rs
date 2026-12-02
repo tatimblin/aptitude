@@ -125,6 +125,9 @@ pub struct SkillReport {
     /// Token usage of this skill's new runs, by kind.
     #[serde(default)]
     pub usage: Usage,
+    /// The model id of the new runs (from their session logs): `usage` is priced at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Runs taken from the ledger instead of run (unchanged prompts).
     #[serde(default)]
     pub reused: u32,
@@ -204,6 +207,9 @@ pub struct TriggerReport {
     /// Token usage across all new runs, by kind.
     #[serde(default)]
     pub usage: Usage,
+    /// The model id of the new runs: `usage` is priced at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Runs taken from the ledger instead of run.
     #[serde(default)]
     pub reused: u32,
@@ -226,11 +232,12 @@ fn confirmed_suffix(n: usize) -> String {
     }
 }
 
-/// `tokens: <weighted and split>`, the reused runs, and the per-run average.
-fn tokens_line(usage: &Usage, new_runs: u32, reused: u32) -> String {
-    let mut s = format!("tokens: {}", usage.describe());
+/// `tokens: <weighted at the model, and split>`, the reused runs, and the per-run average.
+fn tokens_line(usage: &Usage, model_id: Option<&str>, new_runs: u32, reused: u32) -> String {
+    let mut s = format!("tokens: {}", usage.describe(model_id));
     if new_runs > 0 {
-        s.push_str(&format!("; {}/run over {new_runs} new run(s)", crate::ledger::thousands(usage.weighted() / new_runs as u64)));
+        let per_run = usage.weighted(model_id) / new_runs as u64;
+        s.push_str(&format!("; {}/run over {new_runs} new run(s)", crate::ledger::thousands(per_run)));
     }
     if reused > 0 {
         s.push_str(&format!("; {reused} run(s) reused from the ledger"));
@@ -274,7 +281,7 @@ pub fn render_text(report: &TriggerReport, thresholds: &Thresholds) -> String {
         for b in &breaches {
             let _ = writeln!(o, "  {}:{}  {b}", s.skill_md.display(), s.description_line);
         }
-        let _ = writeln!(o, "  {}", tokens_line(&s.usage, s.new_runs(), s.reused));
+        let _ = writeln!(o, "  {}", tokens_line(&s.usage, s.model_id.as_deref(), s.new_runs(), s.reused));
         let _ = writeln!(o);
     }
     if report.confirm_skipped > 0 {
@@ -285,7 +292,7 @@ pub fn render_text(report: &TriggerReport, thresholds: &Thresholds) -> String {
         );
     }
     let new_runs = report.skills.iter().map(SkillReport::new_runs).sum();
-    let _ = writeln!(o, "total {}", tokens_line(&report.usage, new_runs, report.reused));
+    let _ = writeln!(o, "total {}", tokens_line(&report.usage, report.model_id.as_deref(), new_runs, report.reused));
     o
 }
 
@@ -315,6 +322,7 @@ mod tests {
             prompts,
             tokens: 1234567,
             usage: Usage { input: 7, cache_read: 1_000_000, cache_write_5m: 200_000, cache_write_1h: 0, output: 34_560 },
+            model_id: Some("claude-sonnet-5-5".into()),
             reused: 2,
             listed: vec!["greeter".into()],
             builtins_listed: vec![],
@@ -333,6 +341,7 @@ mod tests {
             with_siblings: false,
             tokens: s.tokens,
             usage: s.usage,
+            model_id: s.model_id.clone(),
             reused: s.reused,
             skills: vec![s],
         }
@@ -382,15 +391,17 @@ mod tests {
         assert!(text.contains("should trigger: 2/3 (67%)"), "{text}");
         assert!(text.contains("should not:     0/3 (0%)"));
         assert!(text.contains("invoked instead: rival ×1"));
-        // 7 + 100,000 + 250,000 + 172,800 = 522,807 weighted over 6 - 2 reused = 4 new runs.
+        // At Sonnet 5.5 (cache reads 0.05): 7 + 50,000 + 250,000 + 172,800 = 472,807 weighted
+        // over 6 - 2 reused = 4 new runs.
         assert!(
             text.contains(
-                "  tokens: 522,807 weighted (input 7, cache read 1,000,000, cache write 200,000 5m + 0 1h, \
-                 output 34,560); 130,701/run over 4 new run(s); 2 run(s) reused from the ledger"
+                "  tokens: 472,807 weighted at claude-sonnet-5-5 (input 7, cache read 1,000,000 ×0.05, \
+                 cache write 200,000 5m + 0 1h, output 34,560); 118,201/run over 4 new run(s); \
+                 2 run(s) reused from the ledger"
             ),
             "{text}"
         );
-        assert!(text.contains("total tokens: 522,807 weighted"), "{text}");
+        assert!(text.contains("total tokens: 472,807 weighted at claude-sonnet-5-5"), "{text}");
         assert!(!text.contains("1,234,567"), "raw sums only in --json");
         assert!(text.contains(".claude/skills/greeter/SKILL.md:3  should rate 2/3 (67%) is below trigger.min_should 0.8"), "{text}");
         assert!(!text.contains("confirmed"), "{text}");

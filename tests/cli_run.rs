@@ -48,12 +48,26 @@ fn list_tests_prints_a_plan_for_tests_and_trigger_files() {
     assert!(out.contains("tests/a/test.aptitude.yaml") && out.contains("tests/b/test.aptitude.yaml"), "{out}");
     assert!(out.contains("1 run  ~50k tokens (50k/run: no history)"), "{out}");
     assert!(out.contains("3 prompts × 3 runs (+≤ 6 confirm reruns)  ~72k tokens (8.0k/run: no history)"), "{out}");
-    assert!(out.contains("total: 11 new run(s) (+≤ 6 confirm reruns) of a cap of 60, 0 reused, ~172k tokens est."), "{out}");
+    assert!(
+        out.contains(
+            "total: 2 test run(s) + 9 trigger run(s) (triggers.yaml) = 11 new run(s) (+≤ 6 confirm reruns) of a cap of 60, 0 reused, ~172k tokens est.\n\
+             only tests: add -p '*.aptitude.{yaml,yml}'; only trigger files: name them as PATH\n"
+        ),
+        "{out}"
+    );
+
+    // The hint does what it says: -p selects only tests, a trigger file path only triggers.
+    let o = bin().current_dir(d.path()).args(["run", "--list-tests", "-p", "*.aptitude.{yaml,yml}"]).output().unwrap();
+    let (out, _) = text(&o);
+    assert!(out.contains("total: 2 new run(s) of a cap") && !out.contains("triggers.yaml"), "{out}");
+    let o = bin().current_dir(d.path()).args(["run", "--list-tests", "tests/greet/triggers.yaml"]).output().unwrap();
+    let (out, _) = text(&o);
+    assert!(out.contains("total: 9 new run(s) (+≤ 6 confirm reruns) of a cap") && !out.contains("test.aptitude.yaml"), "{out}");
 
     // JSON carries the same plan.
     let o = bin().current_dir(d.path()).args(["run", "--list-tests", "--json"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["plan"]["runs"], 11);
+    assert_eq!((v["plan"]["runs"].as_u64(), v["plan"]["test_runs"].as_u64(), v["plan"]["trigger_runs"].as_u64()), (Some(11), Some(2), Some(9)));
     assert_eq!(v["plan"]["rows"][2]["kind"], "trigger");
     assert_eq!(v["plan"]["rows"][2]["basis"], "no history");
 }

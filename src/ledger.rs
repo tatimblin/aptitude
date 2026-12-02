@@ -118,10 +118,22 @@ impl RunRecord {
         self.input_hash.as_deref().unwrap_or(&self.steering_hash)
     }
 
-    /// Weighted tokens, with the cache-read weight of the run's model id when known.
+    /// The model id the run used: `facts.model_id` (v3), else read from the session log
+    /// while it exists.
+    pub fn model_id(&self) -> Option<String> {
+        if let Some(m) = self.facts.as_ref().and_then(|f| f.model_id.clone()) {
+            return Some(m);
+        }
+        let log = std::fs::read_to_string(self.session_log.as_deref()?).ok()?;
+        model_of_log(&log)
+    }
+
+    /// [`Usage::weighted`] of the run at its [`RunRecord::model_id`]: the recorded usage, or
+    /// (v1 records) the usage read from the session log while it exists. `--stats` and the
+    /// plan estimates both use this number.
     pub fn weighted(&self) -> Option<u64> {
-        let model = self.facts.as_ref().and_then(|f| f.model_id.as_deref());
-        self.usage.as_ref().map(|u| u.weighted_for(model))
+        let u = self.usage.or_else(|| Usage::from_session(self.session_log.as_deref()?))?;
+        Some(u.weighted(self.model_id().as_deref()))
     }
 }
 
@@ -362,25 +374,20 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Sonnet-input-equivalent weights: what each kind costs relative to one uncached input
-    /// token, in field order (input 1, cache read 0.1, 5m cache write 1.25, 1h cache write 2,
-    /// output 5).
+    /// Weights relative to one uncached input token, in field order: input 1, cache read
+    /// (the default; [`cache_read_weight`] has the price by model), 5m cache write 1.25, 1h
+    /// cache write 2, output 5.
     pub const WEIGHTS: [f64; 5] = [1.0, 0.1, 1.25, 2.0, 5.0];
 
     fn parts(&self) -> [u64; 5] {
         [self.input, self.cache_read, self.cache_write_5m, self.cache_write_1h, self.output]
     }
 
-    /// Weighted tokens with [`Usage::WEIGHTS`] (a model whose cache-read price is not
-    /// known); [`Usage::weighted_for`] uses the model's.
-    pub fn weighted(&self) -> u64 {
-        self.weighted_for(None)
-    }
-
-    /// Weighted tokens for `model_id` (input-token equivalents for that model): each kind
-    /// times its [`Usage::WEIGHTS`] entry, with the cache-read weight from
-    /// [`cache_read_weight`], rounded.
-    pub fn weighted_for(&self, model_id: Option<&str>) -> u64 {
+    /// Weighted tokens (input-token equivalents) for `model_id`: each kind times its
+    /// [`Usage::WEIGHTS`] entry, with the cache-read weight of the model from
+    /// [`cache_read_weight`], rounded. The one weighting every token number uses: per-run
+    /// lines, trigger reports, plan estimates, `--stats`.
+    pub fn weighted(&self, model_id: Option<&str>) -> u64 {
         let mut w = Self::WEIGHTS;
         w[1] = cache_read_weight(model_id).0;
         self.parts().iter().zip(w).map(|(n, w)| *n as f64 * w).sum::<f64>().round() as u64
@@ -400,13 +407,18 @@ impl Usage {
         self.output += o.output;
     }
 
-    /// `5,112 weighted (input 12, cache read 20,000, cache write 400 5m + 1,000 1h, output 120)`.
-    pub fn describe(&self) -> String {
+    /// `5,112 weighted at claude-sonnet-5-5 (input 12, cache read 20,000 ×0.05, cache write
+    /// 400 5m + 1,000 1h, output 120)`: [`Usage::weighted`] for `model_id`, the model the
+    /// cache reads were priced at (`unknown model` without one; `, not in the price table`
+    /// when it is not listed), and the split.
+    pub fn describe(&self, model_id: Option<&str>) -> String {
         format!(
-            "{} weighted (input {}, cache read {}, cache write {} 5m + {} 1h, output {})",
-            thousands(self.weighted()),
+            "{} weighted at {} (input {}, cache read {} ×{}, cache write {} 5m + {} 1h, output {})",
+            thousands(self.weighted(model_id)),
+            price_label(model_id),
             thousands(self.input),
             thousands(self.cache_read),
+            cache_read_weight(model_id).0,
             thousands(self.cache_write_5m),
             thousands(self.cache_write_1h),
             thousands(self.output)
@@ -491,6 +503,28 @@ pub fn cache_read_weight(model_id: Option<&str>) -> (f64, bool) {
     model_id
         .and_then(|m| CACHE_READ_WEIGHTS.iter().find(|(p, _)| m.contains(p)))
         .map_or((Usage::WEIGHTS[1], false), |(_, w)| (*w, true))
+}
+
+/// The model a weighting was priced at: its id, `<id>, not in the price table` (priced at
+/// the default 0.1), or `unknown model`.
+pub fn price_label(model_id: Option<&str>) -> String {
+    match model_id {
+        None => "unknown model".into(),
+        Some(m) if !cache_read_weight(Some(m)).1 => format!("{m}, not in the price table"),
+        Some(m) => m.to_string(),
+    }
+}
+
+/// The model id of a session JSONL text: the first assistant `message.model` that is not a
+/// placeholder (`<synthetic>`).
+pub fn model_of_log(text: &str) -> Option<String> {
+    text.lines().filter(|l| l.contains("\"assistant\"")).find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        if v.get("type")?.as_str()? != "assistant" {
+            return None;
+        }
+        v.pointer("/message/model")?.as_str().filter(|m| !m.starts_with('<')).map(str::to_string)
+    })
 }
 
 /// Group digits: 1234567 -> "1,234,567".
@@ -664,8 +698,10 @@ mod tests {
         assert_eq!(cache_read_weight(Some("claude-haiku-5-5")), (0.1, false));
         assert_eq!(cache_read_weight(None), (0.1, false));
         let u = Usage { input: 100, cache_read: 10_000, output: 10, ..Default::default() };
-        assert_eq!(u.weighted(), 100 + 1000 + 50);
-        assert_eq!(u.weighted_for(Some("claude-sonnet-5-5")), 100 + 500 + 50);
+        assert_eq!(u.weighted(None), 100 + 1000 + 50);
+        assert_eq!(u.weighted(Some("claude-sonnet-5-5")), 100 + 500 + 50);
+        assert_eq!(price_label(Some("claude-haiku-5-5")), "claude-haiku-5-5, not in the price table");
+        assert_eq!(price_label(None), "unknown model");
     }
 
     #[test]
@@ -790,10 +826,15 @@ mod tests {
         assert_eq!(u, Usage { input: 12, cache_read: 20000, cache_write_5m: 400, cache_write_1h: 1000, output: 120 });
         assert_eq!(u.raw(), 21532);
         // 12 + 2000 + 500 + 2000 + 600
-        assert_eq!(u.weighted(), 5112);
+        assert_eq!(u.weighted(None), 5112);
         assert_eq!(
-            u.describe(),
-            "5,112 weighted (input 12, cache read 20,000, cache write 400 5m + 1,000 1h, output 120)"
+            u.describe(None),
+            "5,112 weighted at unknown model (input 12, cache read 20,000 ×0.1, cache write 400 5m + 1,000 1h, output 120)"
+        );
+        // Sonnet 5.5 reads cache at 0.05: 12 + 1000 + 500 + 2000 + 600.
+        assert_eq!(
+            u.describe(Some("claude-sonnet-5-5")),
+            "4,112 weighted at claude-sonnet-5-5 (input 12, cache read 20,000 ×0.05, cache write 400 5m + 1,000 1h, output 120)"
         );
     }
 

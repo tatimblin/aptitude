@@ -5,9 +5,12 @@
 //!   assertions may be a trigger problem rather than the skill's content.
 //! - `script_errors`: a command running a file under an installed skill's `scripts/` ended
 //!   in an error, even when every assertion passed.
-//! - `denials`: denied tool calls with the reason Claude Code gave; when the command runs a
-//!   skill script that the skill's own docs prescribe in a fenced block, the prescribing
-//!   line is named.
+//! - `denials`: denied tool calls with the reason Claude Code gave; for a Bash call, the
+//!   line of an installed skill's docs (`SKILL.md`, `references/**/*.md`) that prescribed
+//!   it, by [`crate::steering::prescribe`] (the function `profile` attributes with, so the two
+//!   never disagree): each simple command of a compound call on its own line, the first
+//!   primary; and the `needs-approval` lint finding that predicted the denial, only when the
+//!   call exhibits its construct (for a variable, where the docs set it).
 //! - `outside_reads`: Read / Grep / Glob / Bash reads of paths outside the workspace.
 //! - `unused_allow_rules`: `allowed_tools` entries that matched no call that ran; those
 //!   that matched only denied calls are also in `allow_rules_only_denied`.
@@ -18,14 +21,18 @@
 //! These are facts (design doc §6.2), never pass/fail inputs. They are attached to the
 //! [`TestReport`](crate::report::TestReport) and summarized into the run ledger.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::parser::{ToolCall, ToolOutcome};
+use crate::steering::prescribe::{self, Doc};
+pub(crate) use crate::steering::prescribe::{mentions, mentions_script};
 use crate::steering::shell::{self, uses_shell_vars};
+#[cfg(test)]
+use crate::steering::prescribe::subcommand_after;
 #[cfg(test)]
 use crate::steering::shell::wildcard;
 
@@ -69,27 +76,19 @@ impl InstalledSkill {
             .collect()
     }
 
-    /// Lines inside fenced code blocks of `SKILL.md` and `references/**/*.md`:
-    /// `(file relative to the skill, 1-based line, text)`.
-    pub fn fenced_lines(&self) -> Vec<(String, usize, String)> {
-        let mut docs = vec![self.source.join("SKILL.md")];
-        let mut refs: Vec<PathBuf> = walkdir::WalkDir::new(self.source.join("references"))
+    /// The skill's docs, relative to its directory: `SKILL.md`, then `references/**/*.md`
+    /// in path order.
+    pub fn docs(&self) -> Vec<String> {
+        let mut refs: Vec<String> = walkdir::WalkDir::new(self.source.join("references"))
             .follow_links(true)
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "md"))
-            .map(|e| e.into_path())
+            .filter_map(|e| Some(e.path().strip_prefix(&self.source).ok()?.to_string_lossy().replace('\\', "/")))
             .collect();
         refs.sort();
-        docs.extend(refs);
-        let mut out = Vec::new();
-        for doc in docs {
-            let Ok(text) = std::fs::read_to_string(&doc) else { continue };
-            let rel = doc.strip_prefix(&self.source).unwrap_or(&doc).to_string_lossy().replace('\\', "/");
-            for l in shell::fenced_lines(&text) {
-                out.push((rel.clone(), l.line, l.text.trim().to_string()));
-            }
-        }
+        let mut out = vec!["SKILL.md".to_string()];
+        out.extend(refs);
         out
     }
 }
@@ -183,18 +182,30 @@ pub struct Prescribed {
     pub skill: String,
     /// The doc, relative to the skill directory (`SKILL.md`, `references/x.md`).
     pub file: String,
+    /// The line in the working tree; with `removed`, the line of the version the session
+    /// saw (from its log), changed or deleted since.
     pub line: usize,
-    /// The fenced line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+    /// The line as the session saw it.
     pub text: String,
     /// Both use (or both avoid) shell variables / substitutions: the agent copied the form.
     pub same_shape: bool,
     /// What the match rests on: `script`, ``subcommand `add` ``, `` `--at` ``, `same shape`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub basis: Vec<String>,
-    /// The line has a `needs-approval` lint finding: Claude Code's `bashMissKind` for it
-    /// (`assigned-variable`, ...). The denial was predictable from the docs.
+    /// A `needs-approval` lint finding predicted the denial: Claude Code's `bashMissKind`
+    /// for it (`assigned-variable`, ...). Set only when the call itself exhibits the
+    /// construct (it sets a variable it uses, ...), never because the line has a finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_approval: Option<String>,
+    /// Where that finding is (`SKILL.md:53`, where the variable is set) when not on `line`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_approval_at: Option<String>,
+    /// The lines the call's other simple commands landed on (`SKILL.md:77`; another skill's
+    /// as `other:SKILL.md:12`): the same call, named once with its primary `line`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
 }
 
 /// A denied tool call.
@@ -328,110 +339,234 @@ fn target_of(call: &ToolCall) -> String {
     call.target().to_string()
 }
 
-/// Whether `text` mentions `script` (`scripts/x.py`) as a whole path segment.
-pub(crate) fn mentions_script(text: &str, script: &str) -> bool {
-    mentions(text, script, true)
+/// One version of one skill doc, as [`prescribe`] reads it.
+struct DocEntry {
+    skill: String,
+    /// The doc, relative to the skill directory.
+    rel: String,
+    /// The skill's directory name (to recognize a read of the doc by its path).
+    dir: String,
+    /// Index of the working tree's version of this doc.
+    base: usize,
+    doc: Doc,
+    /// Its `needs-approval` constructs ([`shell::doc_asks`]).
+    asks: Vec<(usize, shell::Ask)>,
+    /// For a version the session saw that differs from the working tree's: per line
+    /// (0-based), the current line it is unchanged as ([`crate::profile::versions::line_map`]).
+    map: Option<Vec<Option<u32>>>,
 }
 
-/// Whether `text` contains `name` not glued to a longer name. With `strict`, a following
-/// `.` also counts as glued (`x.py.bak`); without, it does not (a regex `x.py.*`).
-pub(crate) fn mentions(text: &str, script: &str, strict: bool) -> bool {
-    mention_end(text, script, strict).is_some()
+/// The docs of the installed skills, and the versions of them the session saw.
+struct SkillDocs {
+    docs: Vec<DocEntry>,
+    /// Files of the skills, relative to their dirs (`scripts/x.py`, `references/a.md`).
+    scripts: Vec<String>,
+    /// Per skill dir name: its source dir (for git history).
+    sources: HashMap<String, PathBuf>,
+    /// What the session log shows of the docs: by tool_use id, a Skill call's injected
+    /// SKILL.md body (`(1, hash, text)`) or a Read's text (`(first line, hash, text)`).
+    logged: HashMap<String, (u32, u64, String)>,
 }
 
-/// The end (byte index) of the first mention of `script` in `text` per [`mentions`].
-fn mention_end(text: &str, script: &str, strict: bool) -> Option<usize> {
-    let mut from = 0;
-    while let Some(i) = text[from..].find(script) {
-        let start = from + i;
-        let end = start + script.len();
-        let before_ok = start == 0 || !text[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-');
-        let after_ok =
-            !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-' || (strict && c == '.'));
-        if before_ok && after_ok {
-            return Some(end);
+impl SkillDocs {
+    fn new(skills: &[InstalledSkill], session: Option<&crate::profile::session::Session>) -> SkillDocs {
+        let mut docs = Vec::new();
+        let mut scripts: Vec<String> = Vec::new();
+        let mut sources = HashMap::new();
+        for s in skills {
+            for f in s.files() {
+                if f.contains('/') && !scripts.contains(&f) {
+                    scripts.push(f);
+                }
+            }
+            let dir = s.source.file_name().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            sources.insert(dir.clone(), s.source.clone());
+            for rel in s.docs() {
+                let Ok(text) = std::fs::read_to_string(s.source.join(&rel)) else { continue };
+                let base = docs.len();
+                docs.push(DocEntry {
+                    skill: s.name.clone(),
+                    rel,
+                    dir: dir.clone(),
+                    base,
+                    doc: Doc::markdown(&text),
+                    asks: shell::doc_asks(&text),
+                    map: None,
+                });
+            }
         }
-        from = start + 1;
+        scripts.sort();
+        let mut logged = HashMap::new();
+        if let Some(s) = session {
+            for c in &s.calls {
+                if let Some(t) = s.injected_hash.get(&c.id).and_then(|h| s.texts.get(h).map(|t| (*h, t))) {
+                    logged.insert(c.id.clone(), (1, t.0, t.1.clone()));
+                }
+                if let Some((start, h)) = c.read_text {
+                    if let Some(t) = s.texts.get(&h) {
+                        logged.insert(c.id.clone(), (start, h, t.clone()));
+                    }
+                }
+            }
+        }
+        SkillDocs { docs, scripts, sources, logged }
     }
-    None
-}
 
-/// The subcommand right after `script` in `text`: the next word when it is a plain name
-/// (`x.py add --at 3` gives `add`). None when a flag, path, variable, shell operator or
-/// nothing follows.
-pub(crate) fn subcommand_after(text: &str, script: &str) -> Option<String> {
-    let end = mention_end(text, script, true)?;
-    let rest = text[end..].trim_start_matches(['"', '\'', '`']);
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
+    /// The version of doc `base` that `text` (from line `start`) is: the working tree's when
+    /// it agrees with it there, else a new version mapped onto it through a line diff. A
+    /// SKILL.md body is numbered as a file ([`crate::profile::versions::skill_version`]).
+    fn version(&mut self, base: usize, start: u32, hash: u64, text: &str, body: bool) -> usize {
+        use crate::profile::session::{skill_body, text_hash};
+        let cur = &self.docs[base].doc.lines;
+        let (text, start) = if body {
+            let current = cur.join("\n");
+            if text_hash(skill_body(&current)) == hash {
+                return base;
+            }
+            let src = self.sources.get(&self.docs[base].dir).cloned().unwrap_or_default();
+            let mut history = crate::profile::versions::History::new(&src);
+            crate::profile::versions::skill_version(&mut history, "./SKILL.md", hash, text, &current)
+        } else {
+            let off = start.max(1) as usize - 1;
+            if text.lines().enumerate().all(|(k, l)| cur.get(off + k).is_some_and(|c| c.trim_end() == l.trim_end())) {
+                return base;
+            }
+            (text.to_string(), start.max(1))
+        };
+        let full = format!("{}{text}", "\n".repeat(start as usize - 1));
+        let old: Vec<&str> = text.lines().collect();
+        let cur: Vec<&str> = cur.iter().map(String::as_str).collect();
+        let mut map = vec![None; start as usize - 1];
+        map.extend(crate::profile::versions::line_map(&old, &cur));
+        let b = &self.docs[base];
+        let entry = DocEntry {
+            skill: b.skill.clone(),
+            rel: b.rel.clone(),
+            dir: b.dir.clone(),
+            base,
+            doc: Doc::markdown(&full),
+            asks: shell::doc_asks(&full),
+            map: Some(map),
+        };
+        self.docs.push(entry);
+        self.docs.len() - 1
     }
-    let word = rest.split_whitespace().next()?;
-    let word = word.trim_end_matches([';', ')']);
-    let mut chars = word.chars();
-    let ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    ok.then(|| word.to_string())
-}
 
-/// The `--flag` names after `script` in `text` (values after `=` dropped).
-pub(crate) fn flags_after(text: &str, script: &str) -> HashSet<String> {
-    let Some(end) = mention_end(text, script, true) else { return HashSet::new() };
-    text[end..]
-        .split_whitespace()
-        .map(|w| w.trim_matches(['"', '\'']))
-        .filter(|w| w.len() > 2 && w.starts_with("--") && w[2..].starts_with(|c: char| c.is_ascii_alphanumeric()))
-        .map(|w| w.split('=').next().unwrap_or(w).to_string())
-        .collect()
-}
-
-/// A fenced doc line: `(file relative to the skill, 1-based line, text)`.
-type FencedLine = (String, usize, String);
-
-/// How well doc line `line` (which mentions `script`) prescribes `cmd` running `script`:
-/// an equal subcommand scores 4, each shared `--flag` 1, the same shape (shell variables or
-/// not) 1. Returns the score and its basis (`script`, ``subcommand `add` ``, `` `--at` ``,
-/// `same shape`). Shared with the profile's line attribution.
-pub(crate) fn prescription_score(cmd: &str, script: &str, line: &str) -> (u32, Vec<String>) {
-    let mut basis = vec!["script".to_string()];
-    let mut score = 0;
-    if let Some(s) = subcommand_after(cmd, script).filter(|s| subcommand_after(line, script).as_ref() == Some(s)) {
-        score += 4;
-        basis.push(format!("subcommand `{s}`"));
-    }
-    let flags = flags_after(cmd, script);
-    let theirs = flags_after(line, script);
-    let mut shared: Vec<&String> = flags.intersection(&theirs).collect();
-    shared.sort();
-    for f in shared {
-        score += 1;
-        basis.push(format!("`{f}`"));
-    }
-    if uses_shell_vars(line) == uses_shell_vars(cmd) {
-        score += 1;
-        basis.push("same shape".to_string());
-    }
-    (score, basis)
-}
-
-/// The fenced doc line that best matches a command running `script`, with the basis of
-/// the match (see [`prescription_score`]). Every candidate mentions the script. A command
-/// whose subcommand no candidate shares has no prescribing line. Ties go to the first
-/// candidate (SKILL.md before references).
-fn best_prescription<'a>(cmd: &str, script: &str, lines: &'a [FencedLine]) -> Option<(&'a FencedLine, Vec<String>)> {
-    let cands: Vec<&FencedLine> = lines.iter().filter(|(_, _, t)| mentions_script(t, script)).collect();
-    if let Some(sub) = &subcommand_after(cmd, script) {
-        if !cands.iter().any(|(_, _, t)| subcommand_after(t, script).as_ref() == Some(sub)) {
-            return None;
+    /// The docs `call` (one that ran) brings into context, as `profile` has it: a skill's
+    /// `SKILL.md` at its invocation, a doc at a read of it (Read, or a Bash read); each in
+    /// the version the session log shows, when it shows one.
+    fn activate(&mut self, active: &mut Vec<usize>, call: &ToolCall) {
+        let logged = call.id.as_ref().and_then(|id| self.logged.get(id)).cloned();
+        let mut bases: Vec<usize> = Vec::new();
+        let mut body = false;
+        if call.name == "Skill" {
+            if let Some(name) = str_param(call, "skill") {
+                let name = name.trim_start_matches('/');
+                bases = (0..self.docs.len())
+                    .filter(|&i| {
+                        let d = &self.docs[i];
+                        d.base == i && d.rel == "SKILL.md" && crate::trigger::skill_matches(name, &d.skill)
+                    })
+                    .collect();
+                body = true;
+            }
+        } else {
+            let paths: Vec<String> = match call.name.as_str() {
+                "Read" => str_param(call, "file_path").into_iter().map(str::to_string).collect(),
+                "Bash" => str_param(call, "command").map(crate::fluent::shell_reads::bash_reads).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for p in paths {
+                for (i, d) in self.docs.iter().enumerate() {
+                    let tail = format!("{}/{}", d.dir, d.rel);
+                    if d.base == i && (p == tail || p.ends_with(&format!("/{tail}"))) {
+                        bases.push(i);
+                    }
+                }
+            }
+        }
+        for base in bases {
+            let v = match &logged {
+                Some((start, hash, text)) if logs_text(call) => self.version(base, *start, *hash, text, body),
+                _ => base,
+            };
+            active.retain(|&a| self.docs[a].base != base);
+            active.push(v);
         }
     }
-    let mut best: Option<(u32, &FencedLine, Vec<String>)> = None;
-    for c in cands {
-        let (score, basis) = prescription_score(cmd, script, &c.2);
-        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
-            best = Some((score, c, basis));
+
+    /// Line `l` of doc `d` in the working tree: `Some(current line)`, None when changed or
+    /// removed since.
+    fn current(&self, d: usize, l: u32) -> Option<u32> {
+        match &self.docs[d].map {
+            None => Some(l),
+            Some(m) => m.get(l as usize - 1).copied().flatten(),
         }
     }
-    best.map(|(_, c, basis)| (c, basis))
+
+    /// Line `l` of doc `d` as named from a note on skill `skill`: `SKILL.md:77`,
+    /// `other:SKILL.md:12`, `SKILL.md old line 53, removed since`.
+    fn name(&self, d: usize, l: u32, skill: &str) -> String {
+        let e = &self.docs[d];
+        let f = if e.skill == skill { e.rel.clone() } else { format!("{}:{}", e.skill, e.rel) };
+        match self.current(d, l) {
+            Some(c) => format!("{f}:{c}"),
+            None => format!("{f} old line {l}, removed since"),
+        }
+    }
+
+    /// The prescribing line of denied Bash command `cmd` (`reason`: the denial text and
+    /// code) among the `active` docs, per [`prescribe::prescribe`]; None when no part lands
+    /// on a line.
+    fn prescribed(&self, active: &[usize], cmd: &str, reason: &str) -> Option<Prescribed> {
+        let views: Vec<prescribe::DocRef> = active.iter().map(|&i| self.docs[i].doc.view()).collect();
+        let p = prescribe::prescribe(&views, cmd, &self.scripts);
+        let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
+        let &(d0, l0) = lines.first()?;
+        let e0 = &self.docs[d0];
+        let also = lines[1..].iter().map(|&(d, l)| self.name(d, l, &e0.skill)).collect();
+        // The lint finding that predicted it: only for a construct the call exhibits.
+        let ex = prescribe::exhibited(cmd, reason);
+        let mut needs_approval = None;
+        let mut needs_approval_at = None;
+        if !ex.is_empty() {
+            let mut seen: Vec<usize> = Vec::new();
+            for &(d, _) in &lines {
+                if seen.contains(&d) {
+                    continue;
+                }
+                seen.push(d);
+                let ls: Vec<u32> = lines.iter().filter(|x| x.0 == d).map(|x| x.1).collect();
+                if let Some((at, ask)) = prescribe::predicted_ask(&ex, &self.docs[d].asks, &ls) {
+                    needs_approval = Some(ask.kind.code().to_string());
+                    if (d, *at as u32) != (d0, l0) {
+                        needs_approval_at = Some(self.name(d, *at as u32, &e0.skill));
+                    }
+                    break;
+                }
+            }
+        }
+        let text = e0.doc.lines[l0 as usize - 1].trim().to_string();
+        let current = self.current(d0, l0);
+        Some(Prescribed {
+            skill: e0.skill.clone(),
+            file: e0.rel.clone(),
+            line: current.unwrap_or(l0) as usize,
+            removed: current.is_none(),
+            same_shape: uses_shell_vars(&text) == uses_shell_vars(cmd),
+            text,
+            basis: p.primary_basis(),
+            needs_approval,
+            needs_approval_at,
+            also,
+        })
+    }
+}
+
+/// Whether a logged text belongs to the doc a call activates: a Skill call's body, or a
+/// Read's result (a Bash read logs no text).
+fn logs_text(call: &ToolCall) -> bool {
+    matches!(call.name.as_str(), "Skill" | "Read")
 }
 
 /// The skill scripts `cmd` runs: `(skill, scripts/<rel>)`.
@@ -505,8 +640,12 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
     let facts = input.session_log.map(read_log_facts).unwrap_or_default();
     let home = home_dir();
     let skill_scripts: Vec<(&InstalledSkill, Vec<String>)> = input.skills.iter().map(|s| (s, s.scripts())).collect();
-    let mut fenced_cache: BTreeMap<String, Vec<(String, usize, String)>> = BTreeMap::new();
-    let mut asks_cache: BTreeMap<(String, String), Vec<(usize, shell::Ask)>> = BTreeMap::new();
+    let session = match (input.session_log, input.skills.is_empty()) {
+        (Some(log), false) => crate::profile::session::parse_file(log, crate::profile::session::Origin::Run, 4.0).ok(),
+        _ => None,
+    };
+    let mut docs = SkillDocs::new(input.skills, session.as_ref());
+    let mut active: Vec<usize> = Vec::new();
 
     let mut ev = Evidence {
         skills_installed: input.skills.iter().map(|s| s.name.clone()).collect(),
@@ -546,35 +685,12 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                     .cloned()
                     .unwrap_or_default();
                 let target = target_of(call);
-                let mut prescribed = None;
-                if let Some(cmd) = cmd {
-                    for (skill, script) in scripts_in(cmd, &skill_scripts) {
-                        let Some(s) = input.skills.iter().find(|s| s.name == skill) else { continue };
-                        let lines = fenced_cache.entry(skill.clone()).or_insert_with(|| s.fenced_lines());
-                        if let Some(((file, line, text), basis)) = best_prescription(cmd, &script, lines) {
-                            let asks = asks_cache.entry((skill.clone(), file.clone())).or_insert_with(|| {
-                                std::fs::read_to_string(s.source.join(file)).map(|t| shell::doc_asks(&t)).unwrap_or_default()
-                            });
-                            let needs_approval = asks
-                                .iter()
-                                .find(|(l, a)| *l == *line || a.used_on.contains(line))
-                                .map(|(_, a)| a.kind.code().to_string());
-                            prescribed = Some(Prescribed {
-                                skill: skill.clone(),
-                                file: file.clone(),
-                                line: *line,
-                                text: text.clone(),
-                                same_shape: uses_shell_vars(text) == uses_shell_vars(cmd),
-                                basis,
-                                needs_approval,
-                            });
-                            break;
-                        }
-                    }
-                }
+                let prescribed = cmd.and_then(|cmd| {
+                    docs.prescribed(&active, cmd, &format!("{reason}\n{}", reason_code.as_deref().unwrap_or("")))
+                });
                 ev.denials.push(Denial { tool: call.name.clone(), target, reason, reason_code, prescribed });
             }
-            _ => {}
+            _ => docs.activate(&mut active, call),
         }
         if let (Some(w), false) = (input.workdir, call.is_denied()) {
             for p in read_paths(call, home.as_deref()) {
@@ -642,24 +758,36 @@ impl Evidence {
         }
         for d in &self.denials {
             let mut line = format!("denied: {} `{}`", d.tool, short(&d.target, 100));
-            match &d.prescribed {
-                Some(p) if p.same_shape => {
-                    line.push_str(&format!(" — the form {}:{} prescribes ({})", p.file, p.line, p.skill))
+            if let Some(p) = &d.prescribed {
+                let at = if p.removed {
+                    format!("{} old line {} (removed since)", p.file, p.line)
+                } else {
+                    format!("{}:{}", p.file, p.line)
+                };
+                if p.same_shape && !p.removed {
+                    line.push_str(&format!(" — the form {at} prescribes ({})", p.skill))
+                } else {
+                    line.push_str(&format!(" — {at} ({}) prescribes `{}`", p.skill, short(&p.text, 80)))
                 }
-                Some(p) => line.push_str(&format!(
-                    " — {}:{} ({}) prescribes `{}`",
-                    p.file,
-                    p.line,
-                    p.skill,
-                    short(&p.text, 80)
-                )),
-                None => {}
             }
-            if d.prescribed.as_ref().is_some_and(|p| p.needs_approval.is_some()) {
-                line.push_str(" (lint: needs-approval)");
+            if let Some(p) = &d.prescribed {
+                if !p.also.is_empty() {
+                    line.push_str(&format!("; also {}", p.also.join(", ")));
+                }
+                match (&p.needs_approval, &p.needs_approval_at) {
+                    (Some(k), Some(at)) if k == shell::AskKind::AssignedVariable.code() && at.ends_with("removed since") => {
+                        line.push_str(&format!("; variable set at {at}"))
+                    }
+                    (Some(k), Some(at)) if k == shell::AskKind::AssignedVariable.code() => {
+                        line.push_str(&format!("; variable set at {at} (lint: needs-approval)"))
+                    }
+                    (Some(_), Some(at)) => line.push_str(&format!("; {at} (lint: needs-approval)")),
+                    (Some(_), None) => line.push_str(" (lint: needs-approval)"),
+                    _ => {}
+                }
             }
             if let Some(p) = d.prescribed.as_ref().filter(|p| !p.basis.is_empty()) {
-                line.push_str(&format!(", matched by {}", p.basis.join(" + ")));
+                line.push_str(&format!("; matched by {}", p.basis.join(" + ")));
             }
             if !d.reason.is_empty() {
                 line.push_str(&format!(" [{}]", short(&d.reason, 90)));
@@ -751,7 +879,12 @@ mod tests {
                 json!({"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":5}}}),
             ],
         );
+        // Docs prescribe only once in context: here read (not invoked).
+        let read = |rel: &str, id: &str| {
+            call("Read", json!({ "file_path": format!(".claude/skills/planner/{rel}") }), Some(ToolOutcome::Success), id)
+        };
         let calls = vec![
+            read("SKILL.md", "r1"),
             call("Bash", json!({"command": "python3 .claude/skills/planner/scripts/plan.py"}), Some(ToolOutcome::Error), "t1"),
             call(
                 "Bash",
@@ -794,7 +927,11 @@ mod tests {
         assert_eq!(ev.skills_invoked, ["planner"]);
 
         // A plain-form denial picks the plain-form doc line.
-        let plain = [call("Bash", json!({"command": "python3 scripts/plan.py"}), Some(ToolOutcome::Denied), "t9")];
+        let plain = [
+            read("SKILL.md", "r1"),
+            read("references/more.md", "r2"),
+            call("Bash", json!({"command": "python3 scripts/plan.py"}), Some(ToolOutcome::Denied), "t9"),
+        ];
         let ev = analyze(EvidenceInput { calls: &plain, skills: &skills, ..Default::default() });
         let p = ev.denials[0].prescribed.as_ref().unwrap();
         assert_eq!((p.file.as_str(), p.line), ("references/more.md", 2));
@@ -884,8 +1021,9 @@ mod tests {
         std::fs::write(root.join("references/hooks.md"), "```\n/abs/path/tasks/scripts/x.py check\n```\n").unwrap();
         std::fs::write(root.join("scripts/x.py"), "").unwrap();
         let skills = [InstalledSkill { name: "tasks".into(), source: root }];
+        let read = |rel: &str| call("Read", json!({ "file_path": format!("/ws/.claude/skills/tasks/{rel}") }), Some(ToolOutcome::Success), rel);
         let prescribed = |cmd: &str| {
-            let calls = [call("Bash", json!({ "command": cmd }), Some(ToolOutcome::Denied), "t")];
+            let calls = [read("SKILL.md"), read("references/hooks.md"), call("Bash", json!({ "command": cmd }), Some(ToolOutcome::Denied), "t")];
             analyze(EvidenceInput { calls: &calls, skills: &skills, ..Default::default() }).denials[0].prescribed.clone()
         };
 
@@ -898,11 +1036,11 @@ mod tests {
         assert_eq!((p.file.as_str(), p.line), ("references/hooks.md", 2));
         // A subcommand no doc line shares: no prescribing line.
         assert_eq!(prescribed("python3 scripts/x.py audit"), None);
-        // No subcommand: the first line (by shape) still applies.
-        let p = prescribed("python3 scripts/x.py --help").unwrap();
-        assert_eq!(p.basis, ["script", "same shape"]);
+        // No subcommand: SKILL.md:4 and hooks.md:2 tie (same shape, no extra flag): no line,
+        // never the first one (profile counts the same call as a tie).
+        assert_eq!(prescribed("python3 scripts/x.py --help"), None);
 
-        let calls = [call("Bash", json!({"command": "python3 scripts/x.py add --at 1"}), Some(ToolOutcome::Denied), "t")];
+        let calls = [read("SKILL.md"), call("Bash", json!({"command": "python3 scripts/x.py add --at 1"}), Some(ToolOutcome::Denied), "t")];
         let notes = analyze(EvidenceInput { calls: &calls, skills: &skills, ..Default::default() }).notes(false);
         assert!(notes[1].contains("matched by script + subcommand `add` + `--at` + same shape"), "{notes:?}");
 

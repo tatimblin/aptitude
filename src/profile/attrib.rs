@@ -12,7 +12,8 @@
 //!
 //! - calls: per line, the failed calls (denied, errored) and the permission prompts the
 //!   user answered with an approval (`decided_by` `user_*`), with the sessions, commands and
-//!   reasons behind them: what `profile`'s findings list.
+//!   reasons behind them: what `profile`'s findings list. One call is one entry, on its
+//!   primary line.
 //!
 //! Versions: a session's line numbers belong to the text it saw. When that differs from the
 //! working tree, calls are matched against the text the session saw (see
@@ -33,16 +34,19 @@
 //! unlabeled), outside heredoc bodies, plus inline code spans of two or more words outside
 //! fences. YAML/JSON/other fences and heredoc bodies are data, in a doc and in a command.
 //!
-//! - **Bash.** The command (heredoc bodies dropped) is split into simple commands on
-//!   unquoted `;`, `&&`, `||`, `|`, newlines; each lands on its own unique best line (a call
-//!   running two prescribed commands counts once on each). One that mentions a script (a
-//!   file of an in-context skill, or a `script`/`path` reference of an in-context line)
-//!   matches the lines mentioning that script, command lines first, then inline code, then
-//!   the rest. They are scored by [`crate::evidence::prescription_score`]: subcommand 4,
-//!   each shared `--flag` 1, same shape 1, then fewer flags the line has and the command
-//!   lacks; flag values never count; a line continued with `\` is scored as one. A
-//!   subcommand that no candidate shares matches nothing. Any other simple command matches
+//! - **Bash.** [`crate::steering::prescribe`], the one function run evidence uses too: the
+//!   command (heredoc bodies dropped) is split into its simple commands (parts); each lands
+//!   on its own unique best line. One that mentions a script (a file of an in-context skill,
+//!   or a `script`/`path` reference of an in-context line) matches the lines mentioning
+//!   that script, command lines first, then inline code, then the rest, scored by
+//!   subcommand 4, each shared `--flag` 1, same shape 1, then fewer flags the line has and
+//!   the command lacks; flag values never count; a line continued with `\` is scored as
+//!   one. A subcommand that no candidate shares matches nothing. Any other part matches
 //!   command lines that run the same command word and subcommand, scored by shared flags.
+//!   pprof's `actions` count the call on each part's line; the findings count it once, on
+//!   its first part's line (primary), naming the others as `also`, and add the
+//!   `needs-approval` finding that predicted it only when the call exhibits its construct
+//!   (for a variable, where the version the session saw set it).
 //! - **Read / Edit / Write / NotebookEdit / Glob / Grep.** The target path matches lines
 //!   whose `path`/`script` refs resolve to it: exactly 3, as a template 2 (placeholders such
 //!   as `YYYY-MM-DD`, `<name>`, `{x}`, `*` match within one path segment). A directory ref
@@ -59,8 +63,9 @@ use serde_json::Value;
 
 use super::measure::{is_build_artifact, Context, PathMap};
 use super::session::{skill_body, text_hash, Call, Session};
-use super::versions::{epoch, line_map, History, Via};
-use crate::evidence::{flags_after, mentions_script, prescription_score, subcommand_after};
+use super::versions::{epoch, line_map, skill_version, History, Via};
+use crate::steering::prescribe::{line_kinds, logical_lines, mentions_script, prescribe, split_commands, strip_heredocs, DocRef};
+use crate::steering::shell::Ask;
 use crate::parser::ToolOutcome;
 use crate::steering::{ItemKind, RefKind, SourceKind};
 use crate::trigger::detect::skill_matches;
@@ -160,6 +165,15 @@ pub struct CallTally {
     pub targets: BTreeMap<String, u64>,
     /// By reason (first line of the result text of a failed call).
     pub reasons: BTreeMap<String, u64>,
+    /// The lines of the calls' other parts (a compound command), counted here only: `:77`,
+    /// `other.md:12`, `a line removed since`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub also: BTreeMap<String, u64>,
+    /// The `needs-approval` finding that predicted the calls, when the call exhibits its
+    /// construct: `lint: needs-approval` (on this line), `variable set at :53 (lint:
+    /// needs-approval)`, `variable set at old line 76, removed since`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lint: BTreeMap<String, u64>,
 }
 
 /// `text` with the session's cwd written as `.` (and `./` dropped), in both macOS forms
@@ -311,6 +325,15 @@ struct Src {
     dir_ref: Vec<bool>,
     /// For a skill: files of the skill, relative to its dir (`scripts/x.py`).
     skill_files: Vec<String>,
+    /// The `needs-approval` constructs of its shell blocks ([`crate::steering::shell::doc_asks`]).
+    asks: Vec<(usize, Ask)>,
+}
+
+impl Src {
+    /// The lines as [`prescribe`] reads them.
+    fn doc(&self) -> DocRef<'_> {
+        DocRef { lines: &self.lines, logical: &self.logical, shell: &self.shell, code: &self.code }
+    }
 }
 
 struct Index<'a> {
@@ -341,17 +364,7 @@ fn make_src(
     let lines: Vec<String> = text.lines().map(String::from).collect();
     let mut code = vec![false; lines.len()];
     let (shell, heading) = line_kinds(text, lines.len());
-    let logical: Vec<String> = (0..lines.len())
-        .map(|i| {
-            let mut t = lines[i].clone();
-            let mut j = i;
-            while t.trim_end().ends_with('\\') && j + 1 < lines.len() {
-                t = format!("{} {}", t.trim_end().trim_end_matches('\\'), lines[j + 1].trim());
-                j += 1;
-            }
-            t
-        })
-        .collect();
+    let logical = logical_lines(&lines);
     let mut refs = Vec::new();
     let mut templates = Vec::new();
     let mut dir_ref = Vec::new();
@@ -409,6 +422,7 @@ fn make_src(
         templates,
         dir_ref,
         skill_files: Vec::new(),
+        asks: crate::steering::shell::doc_asks(text),
     }
 }
 
@@ -429,106 +443,6 @@ fn join_rel(base: &Path, rel: &str) -> Option<String> {
         }
     }
     Some(out.join("/"))
-}
-
-/// Fence languages whose lines are shell commands (`""`: an unlabeled fence).
-const SHELL_LANGS: &[&str] = &["", "bash", "sh", "zsh", "shell", "console", "shell-session", "terminal"];
-
-/// Per line of a markdown file: `(shell command line, heading)`. A command line is inside a
-/// fence in [`SHELL_LANGS`] and not inside a heredoc body there.
-fn line_kinds(text: &str, n: usize) -> (Vec<bool>, Vec<bool>) {
-    use crate::steering::markdown::{parse, Fence};
-    let mut shell = vec![false; n];
-    let mut heading = vec![false; n];
-    for b in parse(text).blocks {
-        if b.kind == ItemKind::Heading {
-            if let Some(h) = heading.get_mut(b.start as usize - 1) {
-                *h = true;
-            }
-        }
-        let mut delim: Option<String> = None;
-        for l in &b.lines {
-            let Fence::Inside(lang) = &l.fence else { continue };
-            if !SHELL_LANGS.contains(&lang.as_str()) {
-                continue;
-            }
-            if let Some(d) = &delim {
-                if l.text.trim() == d {
-                    delim = None;
-                }
-                continue;
-            }
-            // A comment line documents; it runs nothing.
-            if !l.text.trim_start().starts_with('#') {
-                if let Some(x) = shell.get_mut(l.no as usize - 1) {
-                    *x = true;
-                }
-            }
-            delim = heredoc_delim(&l.text);
-        }
-    }
-    (shell, heading)
-}
-
-/// The delimiter of a heredoc opened on `line` (`<<EOF`, `<<'EOF'`, `<<-"EOF"`), if any.
-fn heredoc_delim(line: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#).unwrap());
-    re.captures(line).map(|c| c[1].to_string())
-}
-
-/// `text` without heredoc bodies: the opening line stays, the body and its delimiter go.
-fn strip_heredocs(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut delim: Option<String> = None;
-    for line in text.lines() {
-        if let Some(d) = &delim {
-            if line.trim() == d {
-                delim = None;
-            }
-            continue;
-        }
-        out.push(line);
-        delim = heredoc_delim(line);
-    }
-    out.join("\n")
-}
-
-/// The simple commands of shell `text`, split on unquoted newlines, `;`, `|`, `&` (and,
-/// with `parens`, `(` and `)`). A `\` line continuation joins lines.
-fn split_commands(text: &str, parens: bool) -> Vec<String> {
-    let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut esc = false;
-    for c in text.chars() {
-        if esc {
-            esc = false;
-            cur.push(c);
-            continue;
-        }
-        match (quote, c) {
-            (Some('"'), '\\') => esc = true,
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\\') => esc = true,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '\n' | ';' | '|' | '&') => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            (None, '(' | ')') if parens => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    out.push(cur);
-    out.retain(|s| !s.trim().is_empty());
-    out
 }
 
 /// A template path ref (`rules/proposed/YYYY-MM-DD.xml`, `scripts/<name>.py`, `a/{x}.md`,
@@ -765,17 +679,24 @@ impl<'a> Index<'a> {
 
     /// The version of `base` a session logged with content hash `hash`: the working tree's
     /// when equal, else from the logged text, else from a commit with that hash, else
-    /// unknown.
+    /// unknown. A logged SKILL.md is its body (no frontmatter): its lines are numbered as in
+    /// the commit whose body it is, when there is one, else after the working tree's
+    /// frontmatter, so an old line number reads as a line of the file.
     fn logged(&mut self, base: usize, hash: u64, s: &Session) -> usize {
         if self.srcs[base].hash == hash {
             return base;
         }
-        if let Some(t) = s.texts.get(&hash) {
-            return self.variant(base, t, 1, Via::Logged);
-        }
         let key = self.srcs[base].key.clone();
         let skill = self.srcs[base].kind == SourceKind::Skill;
         let hash_of = move |t: &str| if skill { text_hash(skill_body(t)) } else { text_hash(t) };
+        if let Some(t) = s.texts.get(&hash) {
+            if !skill {
+                return self.variant(base, t, 1, Via::Logged);
+            }
+            let current = self.srcs[base].lines.join("\n");
+            let (text, start) = skill_version(&mut self.history, &key, hash, t, &current);
+            return self.variant(base, &text, start, Via::Logged);
+        }
         match self.history.with_hash(&key, hash, hash_of) {
             Some(t) => self.variant(base, &t, 1, Via::GitHash),
             None => self.unknown(base),
@@ -863,6 +784,53 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// Line `l` of version `a` as named from a row of version `from`'s file: `:77` (same
+    /// file), `other.md:77`, `old line 76, removed since`, `an older version of other.md`.
+    fn label(&self, a: usize, l: u32, from: usize) -> String {
+        let same = self.srcs[a].key == self.srcs[from].key;
+        let file = if same { String::new() } else { self.srcs[a].key.clone() };
+        match self.place(a, l) {
+            Place::Line(c, _) => format!("{file}:{c}"),
+            Place::Removed { .. } if same => format!("old line {l}, removed since"),
+            Place::Removed { .. } => format!("{file} old line {l}, removed since"),
+            Place::Older => format!("an older version of {}", self.srcs[a].key),
+        }
+    }
+
+    /// The `needs-approval` finding that predicted Bash call `c` landing on `lines`
+    /// ([`crate::steering::prescribe::predicted_ask`], as run evidence names it), named from
+    /// the primary line's file: on that line, `lint: needs-approval`; a variable set on
+    /// another, `variable set at :53 (lint: needs-approval)` or `variable set at old line 76,
+    /// removed since`.
+    fn lint_note(&self, c: &Call, lines: &[(usize, u32)]) -> Option<String> {
+        use crate::steering::prescribe::{exhibited, predicted_ask};
+        use crate::steering::shell::AskKind;
+        let cmd = c.input.get("command").and_then(Value::as_str)?;
+        let ex = exhibited(cmd, c.reason.as_deref().unwrap_or(""));
+        if ex.is_empty() {
+            return None;
+        }
+        let (a0, l0) = lines[0];
+        let mut seen: Vec<usize> = Vec::new();
+        for &(a, _) in lines {
+            if seen.contains(&a) {
+                continue;
+            }
+            seen.push(a);
+            let ls: Vec<u32> = lines.iter().filter(|x| x.0 == a).map(|x| x.1).collect();
+            let Some((at, ask)) = predicted_ask(&ex, &self.srcs[a].asks, &ls) else { continue };
+            let at = *at as u32;
+            if a == a0 && at == l0 {
+                return Some("lint: needs-approval".into());
+            }
+            let place = self.label(a, at, a0);
+            let removed = matches!(self.place(a, at), Place::Removed { .. } | Place::Older);
+            let what = if ask.kind == AskKind::AssignedVariable { "variable set at" } else { "needs-approval at" };
+            return Some(if removed { format!("{what} {place}") } else { format!("{what} {place} (lint: needs-approval)") });
+        }
+        None
+    }
+
     /// The source index of a logged path, if it is a steering source.
     fn source_of(&self, abs: &str, s: &Session) -> Option<usize> {
         let (key, _) = self.map.key(abs, s);
@@ -905,60 +873,6 @@ fn unique_best(mut cands: Vec<(u32, usize, u32)>) -> Match {
     }
 }
 
-/// Inline code spans of a markdown line (text between backtick pairs).
-fn code_spans(line: &str) -> Vec<&str> {
-    line.split('`').skip(1).step_by(2).collect()
-}
-
-/// How much line `l` (0-based) of `src` reads as a command for `needle`: 2 on a shell
-/// command line, 1 when `needle` sits in an inline code span outside fences, else 0 (prose,
-/// other fences, heredoc bodies).
-fn code_tier(src: &Src, l: usize, needle: &str) -> u8 {
-    if src.shell.get(l).copied().unwrap_or(false) {
-        2
-    } else if !src.code.get(l).copied().unwrap_or(false) && code_spans(&src.lines[l]).iter().any(|s| mentions_script(s, needle)) {
-        1
-    } else {
-        0
-    }
-}
-
-/// Shell builtins that never identify a prescribing line.
-const TRIVIAL: &[&str] = &["cd", "echo", "printf", "export", "set", "true", "false", "sleep", "test", "[", "exit", "source", "."];
-
-/// `(command word, subcommand, --flags)` of one simple command.
-fn parse_simple(simple: &str) -> Option<(String, Option<String>, Vec<String>)> {
-    let words: Vec<&str> = simple
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
-        .skip_while(|w| *w == "$" || (w.contains('=') && !w.starts_with('-')) || *w == "sudo" || *w == "env")
-        // A trailing `# comment` is not part of the command.
-        .take_while(|w| !w.starts_with('#'))
-        .collect();
-    let first = words.first()?;
-    let word = first.rsplit('/').next().unwrap_or(first).to_string();
-    if word.is_empty() || TRIVIAL.contains(&word.as_str()) || !word.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let sub = words.get(1).filter(|w| {
-        let mut ch = w.chars();
-        ch.next().is_some_and(|c| c.is_ascii_alphabetic()) && ch.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
-    });
-    let flags = words
-        .iter()
-        .skip(1)
-        .filter(|w| w.len() > 2 && w.starts_with("--"))
-        .map(|w| w.split('=').next().unwrap_or(w).to_string())
-        .collect();
-    Some((word, sub.map(|s| s.to_string()), flags))
-}
-
-/// `(command word, subcommand, --flags)` of each simple command in `text` (heredoc bodies
-/// are data, never commands).
-fn simple_commands(text: &str) -> Vec<(String, Option<String>, Vec<String>)> {
-    split_commands(&strip_heredocs(text), true).iter().filter_map(|s| parse_simple(s)).collect()
-}
-
 /// Script names (`scripts/x.py`, `references/a.md`) that in-context steering knows and
 /// `cmd` mentions: files of in-context skills, and files of `script`/`path` refs.
 fn script_names(ix: &Index, active: &[usize], cmd: &str) -> Vec<String> {
@@ -987,107 +901,20 @@ fn script_names(ix: &Index, active: &[usize], cmd: &str) -> Vec<String> {
     names
 }
 
-/// One simple command that runs a known script, against the lines mentioning it.
-fn script_match(ix: &Index, active: &[usize], cmd: &str, names: &[String]) -> Match {
-    // Per line, the best score over the names it mentions.
-    let mut cands: Vec<(u32, usize, u32)> = Vec::new();
-    for name in names {
-        let mut found: Vec<(usize, usize)> = Vec::new();
-        for &a in active {
-            for (l, text) in ix.srcs[a].lines.iter().enumerate() {
-                if mentions_script(text, name) {
-                    found.push((a, l));
-                }
-            }
-        }
-        // Prescriptions first: shell command lines, then inline code, then the rest.
-        let top = found.iter().map(|&(a, l)| code_tier(&ix.srcs[a], l, name)).max().unwrap_or(0);
-        found.retain(|&(a, l)| code_tier(&ix.srcs[a], l, name) == top);
-        let logical = |a: usize, l: usize| ix.srcs[a].logical[l].as_str();
-        if let Some(sub) = subcommand_after(cmd, name) {
-            if !found.iter().any(|&(a, l)| subcommand_after(logical(a, l), name).as_ref() == Some(&sub)) {
-                continue;
-            }
-        }
-        let ours = flags_after(cmd, name);
-        for (a, l) in found {
-            // Tiebreak: fewer flags the line has and the command does not.
-            let extra = flags_after(logical(a, l), name).difference(&ours).count().min(99) as u32;
-            let score = prescription_score(cmd, name, logical(a, l)).0 * 100 + (99 - extra);
-            let line = l as u32 + 1;
-            match cands.iter_mut().find(|c| c.1 == a && c.2 == line) {
-                Some(c) => c.0 = c.0.max(score),
-                None => cands.push((score, a, line)),
-            }
-        }
-    }
-    unique_best(cands)
-}
-
-/// One plain simple command against shell command lines and inline code spans: same
-/// command word and subcommand, scored by shared flags.
-fn plain_match(ix: &Index, active: &[usize], (word, sub, flags): &(String, Option<String>, Vec<String>)) -> Match {
-    let mut cands: Vec<(u32, usize, u32)> = Vec::new();
-    for &a in active {
-        let src = &ix.srcs[a];
-        for (l, text) in src.lines.iter().enumerate() {
-            let segs: Vec<&str> = if src.shell[l] {
-                vec![src.logical[l].as_str()]
-            } else if src.code[l] {
-                Vec::new()
-            } else {
-                // A one-word span names a thing (`git`, `fixture`); a command has arguments.
-                code_spans(text).into_iter().filter(|s| s.split_whitespace().nth(1).is_some()).collect()
-            };
-            let best = segs
-                .iter()
-                .flat_map(|seg| simple_commands(seg))
-                .filter(|(w, s, _)| w == word && s == sub)
-                // No subcommand: the flags must agree (`claude --version` is not `claude --print`).
-                .filter(|(_, s, f)| s.is_some() || (f.is_empty() && flags.is_empty()) || f.iter().any(|x| flags.contains(x)))
-                .map(|(_, s, f)| 2 + if s.is_some() { 4 } else { 0 } + f.iter().filter(|x| flags.contains(x)).count() as u32)
-                .max();
-            if let Some(score) = best {
-                cands.push((score, a, l as u32 + 1));
-            }
-        }
-    }
-    unique_best(cands)
-}
-
-/// A Bash command: each simple command lands on its own unique best line (a call running
-/// two prescribed commands counts once on each). A simple command that runs a known
-/// script is matched as a script command, any other as a plain command.
+/// A Bash command against the in-context lines: [`prescribe`] (one function with run
+/// evidence). Each part lands on its own unique best line; the lines come in part order, the
+/// first primary.
 fn bash_match(ix: &Index, active: &[usize], cmd: &str) -> Match {
-    let cmd = strip_heredocs(cmd);
-    let names = script_names(ix, active, &cmd);
-    let mut matched: Vec<(usize, u32)> = Vec::new();
-    let mut tie = false;
-    let mut take = |m: Match| match m {
-        Match::Lines(v) => {
-            for x in v {
-                if !matched.contains(&x) {
-                    matched.push(x);
-                }
-            }
-        }
-        Match::Tie(_) => tie = true,
-        _ => {}
-    };
-    for seg in split_commands(&cmd, false) {
-        let ours: Vec<String> = names.iter().filter(|n| mentions_script(&seg, n)).cloned().collect();
-        if !ours.is_empty() {
-            take(script_match(ix, active, &seg, &ours));
-        } else {
-            for simple in split_commands(&seg, true).iter().filter_map(|s| parse_simple(s)) {
-                take(plain_match(ix, active, &simple));
-            }
-        }
-    }
-    match (matched.is_empty(), tie) {
-        (false, _) => Match::Lines(matched),
-        (true, true) => Match::Tie(Vec::new()),
-        (true, false) => Match::None,
+    let names = script_names(ix, active, cmd);
+    let docs: Vec<DocRef> = active.iter().map(|&a| ix.srcs[a].doc()).collect();
+    let p = prescribe(&docs, cmd, &names);
+    let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
+    if !lines.is_empty() {
+        Match::Lines(lines)
+    } else if p.tied() {
+        Match::Tie(Vec::new())
+    } else {
+        Match::None
     }
 }
 
@@ -1378,15 +1205,31 @@ fn attribute_one(ix: &mut Index, s: &Session, out: &mut Attribution) {
                         _ => {}
                     }
                     h.prompts += u64::from(prompted);
-                    let (spot, via) = ix.place(a, l).spot();
-                    let key = (ix.srcs[a].key.clone(), spot);
+                    hot_now.push((a, l));
+                }
+                // Findings: one call is one failure (or prompt), counted on its primary line
+                // (its first part's); the lines of its other parts are named as `also`.
+                if failed || prompted {
+                    let (a0, l0) = hot_now[0];
+                    let (spot, via) = ix.place(a0, l0).spot();
+                    let key = (ix.srcs[a0].key.clone(), spot);
+                    let also: Vec<String> = hot_now[1..].iter().map(|&(a, l)| ix.label(a, l, a0)).collect();
+                    let lint = if c.name == "Bash" { ix.lint_note(c, &hot_now) } else { None };
+                    let tally = |t: &mut CallTally| {
+                        t.add(s, c, via);
+                        for x in &also {
+                            *t.also.entry(x.clone()).or_default() += 1;
+                        }
+                        if let Some(n) = &lint {
+                            *t.lint.entry(n.clone()).or_default() += 1;
+                        }
+                    };
                     if failed {
-                        out.failures.entry(key.clone()).or_default().add(s, c, via);
+                        tally(out.failures.entry(key.clone()).or_default());
                     }
                     if prompted {
-                        out.prompts.entry(key).or_default().add(s, c, via);
+                        tally(out.prompts.entry(key).or_default());
                     }
-                    hot_now.push((a, l));
                 }
             }
         }
@@ -2082,5 +1925,85 @@ mod tests {
         for ((f, l, t), n) in a.edges.iter() {
             eprintln!("edge {f}:{l} -> {t}: {n}");
         }
+    }
+
+    /// Shapes from a proof run, after the skill's fix: the session saw a body that set
+    /// `SKILL_DIR` once (old line 8) and had a plugin check (old 14) and a grep (old 18); the
+    /// fix removed all three and kept the `add` examples (old 24/27, now 16/19).
+    const PROOF_FIXED: &str = "---\nname: foo\ndescription: d\n---\n# Foo\n\n## Check\n\n```bash\npython3 scripts/run.py status\n```\n\n## Register\n\n```bash\npython3 \"$SKILL_DIR\"/scripts/run.py add \\\n  --cron \"x\" --prompt p\n\npython3 \"$SKILL_DIR\"/scripts/run.py add \\\n  --at \"t\" --prompt p\n```\n";
+    const PROOF_OLD_BODY: &str = "# Foo\n\n```bash\nSKILL_DIR=/absolute/path/to/foo\n```\n\n## Check\n\n```bash\nclaude plugin details foo 2>&1\n```\n\n```bash\ngrep -A5 Start ~/.cfg | grep -q foo\n```\n\n## Register\n\n```bash\npython3 \"$SKILL_DIR\"/scripts/run.py add \\\n  --cron \"x\" --prompt p\n\npython3 \"$SKILL_DIR\"/scripts/run.py add \\\n  --at \"t\" --prompt p\n```";
+
+    fn proof_log(r: &str) -> Log {
+        let mut l = Log::new(r);
+        l.invoke_body("s1", &format!("{r}/skills/foo"), PROOF_OLD_BODY);
+        let no = "This command requires approval";
+        // The construct lint flags at old :8, plus the plugin check and the grep: one call.
+        l.decided("b1", &format!("SKILL_DIR={r}/skills/foo; ls \"$SKILL_DIR\"; claude plugin details foo 2>&1 | head -20; grep -A5 Start ~/.cfg | grep -q foo && echo ok"), reject(), no);
+        // Absolute path, no variable: the `--at` line, and no lint finding.
+        l.decided("b2", &format!("python3 {r}/skills/foo/scripts/run.py add --at 2027 --prompt x"), reject(), no);
+        // Another variable name, set and used: the `--at` line; the doc set its variable at old :8.
+        l.decided("b3", &format!("D={r}/skills/foo; python3 $D/scripts/run.py add --at 2027 --prompt x"), reject(), no);
+        // Prescribed by nothing.
+        l.decided("b4", "ls /nowhere", reject(), no);
+        l
+    }
+
+    #[test]
+    fn a_compound_call_is_one_failure_on_its_first_part_and_names_the_removed_variable_line() {
+        let (_d, root) = repo_with(&[("skills/foo/SKILL.md", PROOF_FIXED), ("skills/foo/scripts/run.py", "")]);
+        let r = root.to_string_lossy().into_owned();
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[proof_log(&r).session()]));
+        let md = "skills/foo/SKILL.md".to_string();
+        let plugin = Spot::Removed { heading: Some((7, "## Check".into())), text: "claude plugin details foo 2>&1".into() };
+        let t = &a.failures[&(md.clone(), plugin)];
+        assert_eq!(t.calls, 1);
+        assert_eq!(t.also, BTreeMap::from([("old line 18, removed since".to_string(), 1)]));
+        assert_eq!(t.lint, BTreeMap::from([("variable set at old line 8, removed since".to_string(), 1)]));
+        let add = &a.failures[&(md.clone(), Spot::Line(19))];
+        assert_eq!((add.calls, add.from_older), (2, 2));
+        assert_eq!(add.lint, BTreeMap::from([("variable set at old line 8, removed since".to_string(), 1)]), "b3 only");
+        // One call is one failure: the rows sum to the traced calls; b4 is untraced.
+        assert_eq!(a.failed_calls, 4);
+        assert_eq!(a.failures.values().map(|t| t.calls).sum::<u64>(), 3);
+        assert_eq!(a.failures.len(), 2, "the grep part is an `also`, not a row");
+        // pprof still sees each part on its line.
+        assert_eq!(a.off_lines[&(md, OffLine::Removed(Some(7)), "main".into())].denials, 2);
+    }
+
+    #[test]
+    fn run_evidence_names_the_lines_profile_names() {
+        let (d, root) = repo_with(&[("skills/foo/SKILL.md", PROOF_FIXED), ("skills/foo/scripts/run.py", "")]);
+        let r = root.to_string_lossy().into_owned();
+        let l = proof_log(&r);
+        let log = d.path().join("run.jsonl");
+        std::fs::write(&log, l.lines.join("\n")).unwrap();
+        let calls = crate::parser::parse_jsonl_file(&log).unwrap();
+        let skills = [crate::evidence::InstalledSkill { name: "foo".into(), source: root.join("skills/foo") }];
+        let ev = crate::evidence::analyze(crate::evidence::EvidenceInput {
+            calls: &calls,
+            session_log: Some(&log),
+            skills: &skills,
+            ..Default::default()
+        });
+        type Named = (usize, bool, Vec<String>, Option<String>);
+        let got: Vec<Option<Named>> = ev
+            .denials
+            .iter()
+            .map(|d| d.prescribed.as_ref().map(|p| (p.line, p.removed, p.also.clone(), p.needs_approval_at.clone())))
+            .collect();
+        let old8 = Some("SKILL.md old line 8, removed since".to_string());
+        assert_eq!(
+            got,
+            [
+                Some((14, true, vec!["SKILL.md old line 18, removed since".to_string()], old8.clone())),
+                Some((19, false, vec![], None)),
+                Some((19, false, vec![], old8)),
+                None,
+            ]
+        );
+        assert_eq!(ev.denials[1].prescribed.as_ref().unwrap().needs_approval, None, "no variable in the call: no lint");
+        let notes = ev.notes(false);
+        assert!(notes[0].contains("SKILL.md old line 14 (removed since) (foo) prescribes `claude plugin details foo 2>&1`; also SKILL.md old line 18, removed since; variable set at SKILL.md old line 8, removed since"), "{notes:?}");
+        assert!(!notes[1].contains("lint"), "{notes:?}");
     }
 }

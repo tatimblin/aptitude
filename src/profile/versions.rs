@@ -151,6 +151,21 @@ impl History {
     }
 }
 
+/// A SKILL.md version a session logged as its body (`body`, [`super::session::text_hash`]
+/// of it `hash`; the injected text has no frontmatter), numbered as a file: the whole file
+/// of the commit whose body it is (start 1), else the body starting after the working
+/// tree's frontmatter (`current`, an inference). Returns `(text, 1-based first line)`.
+/// Shared by `profile` and run evidence, so both name the same old line.
+pub fn skill_version(history: &mut History, path: &str, hash: u64, body: &str, current: &str) -> (String, u32) {
+    use super::session::{skill_body, text_hash};
+    if let Some(full) = history.with_hash(path, hash, |t| text_hash(skill_body(t))) {
+        return (full, 1);
+    }
+    let cur_body = skill_body(current);
+    let start = current.find(cur_body).filter(|_| !cur_body.is_empty()).map_or(0, |i| current[..i].lines().count());
+    (body.to_string(), start as u32 + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

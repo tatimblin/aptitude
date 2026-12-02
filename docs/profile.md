@@ -38,11 +38,14 @@ With logs, the report starts with findings: facts that point at a steering line.
 
 ```
 findings (41 sessions: 12 yours, 29 runs)
-  failed calls by steering line (162 failed calls in all):
-    skills/local-routine/SKILL.md:70  5 denied in 4/41 sessions  `D=skills/local-routine; claude plugin …`
+  failed calls by steering line (162 failed calls in all; each on one line, a compound command on its first part's):
+    skills/local-routine/SKILL.md:70  5 denied in 4/41 sessions (variable set at :53 (lint: needs-approval))  `D=skills/local-routine; claude plugin …`
+        also: :77 (same calls, counted once on this line)
         [This Bash command contains multiple operations. The following part requires approval: …]
-    skills/refresh-calendar/SKILL.md:119  5 denied in 3/41 sessions (incl. 5 from older versions)  `SKILL_DIR=…`
+    skills/refresh-calendar/SKILL.md:119  5 denied in 3/41 sessions (incl. 5 from older versions; variable set at old line 76, removed since)  `SKILL_DIR=…`
     skills/x/SKILL.md ## Resolving script paths (line removed since: `SKILL_DIR=/abs…`)  2 denied in 2/41 sessions  `SKILL_DIR=…`
+    + 14 more lines with 31 calls (--files or --json lists all)
+    + 119 calls traced to no line (no match, or a tie)
   permission prompts you answered, by steering line (6 approved in all):
     skills/x/SKILL.md:30  4 prompts (approved once) in 2/41 sessions  `python3 scripts/x.py add`
   costliest always-loaded sections (weighted tokens):
@@ -56,6 +59,29 @@ findings (41 sessions: 12 yours, 29 runs)
   session's cwd written as `.`), and in brackets the most frequent reason: the first line of
   the tool result, which for a denial is Claude Code's message (for an error, the line
   after `Exit code N`). The header counts every failed call, traced or not.
+
+  One call is one failure. A compound command (`a; b | c && d`) is matched per simple
+  command, each part on its own line, but the call is counted once: on its first part's
+  line (primary), with the other parts' lines under it as `also: :77` (with a count when
+  only some of the row's calls had that part). So the rows, the `+ N more lines with M
+  calls` line and the `+ K calls traced to no line` line add up to the header's total.
+  (pprof's `actions` and `denials` count the call on every part's line: a line view, not
+  a count of calls.)
+
+  The `needs-approval` note names the lint finding that predicted the calls, only for
+  calls that exhibit its construct (they set a variable they use, run two `cd`s, ...; or
+  the denial reason is that construct's): `lint: needs-approval` when the finding is on the
+  row's line; for a variable the docs set on another line, `variable set at :53 (lint:
+  needs-approval)`, or `variable set at old line 76, removed since` when the version the
+  sessions saw set it on a line the working tree no longer has. A call written without the
+  construct (an absolute path, no variable) never inherits its line's finding. `N: ` before
+  the note when it covers only N of the row's calls.
+
+  Run evidence (`run`, `analyze`) names a denied Bash call's prescribing line with the
+  same function (`src/steering/prescribe.rs`), over the same docs (a skill's `SKILL.md`
+  once invoked, a doc once read, each in the version the session log shows), with the same
+  tie rule (a tie names no line) and the same `also` and `needs-approval` notes, so the
+  two never name different lines for one call.
 - **Permission prompts you answered**: calls whose `permissionDecision.source` says the user
   approved them (`user_temporary`, once or for the session; `user_permanent`, saved as a
   rule). Rejections count as failed calls. Calls allowed by a rule, the permission mode or
@@ -71,7 +97,8 @@ Older versions: line numbers are only meaningful against the text the session sa
 are matched against that text and each hit is mapped onto the working tree's file through a
 line diff. The text, best source first: the logged `instructions` / `nested_memory` content
 for loaded files, the injected body for SKILL.md (frontmatter stripped, `ARGUMENTS:`
-dropped), a successful `Read` result for a markdown file (a ranged read gives a slice); else
+dropped; numbered as the file of the commit whose body it is, else as if after the working
+tree's frontmatter, so `old line N` is a line of the file), a successful `Read` result for a markdown file (a ranged read gives a slice); else
 git: a commit whose blob has the logged content's hash, or, when nothing was logged and the
 file was modified after the session began, the file at the newest commit before it began (an
 inference: `via_git_time` in `--json`). A line unchanged since lands on its current line, and
@@ -123,7 +150,9 @@ and `findings`: `{sessions, failed_calls, failures, prompted_calls, prompts,
 costly_sections, unopened}`, each line entry with `path`, `line` (`null` for a removed line
 or an older version), `removed` (`{heading, heading_line, text}`, for a removed line),
 `calls`, `from_older`, `via_git_time` (when not 0), `denied`, `errored`, `sessions`,
-`decided_by`, `example` and `reason`.
+`decided_by`, `example`, `reason`, `also` (other parts' lines → calls) and `lint` (the
+`needs-approval` note → calls); `failed_untraced` and `prompted_untraced` count the calls
+traced to no line.
 
 ## Other projects (`--installed`)
 

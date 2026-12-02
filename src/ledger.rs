@@ -93,8 +93,9 @@ pub struct RunRecord {
     pub skill_invoked: Option<bool>,
     /// Skills invoked during the run (Skill tool `skill` values), in order.
     pub skills_invoked: Vec<String>,
-    /// Total tokens (input + cache + output), deduplicated by message id. Kept for v1
-    /// readers; [`RunRecord::usage`] has the split.
+    /// Raw total tokens, written by older ledger writers only and still read from their
+    /// lines. [`RunRecord::usage`] has the split; [`RunRecord::raw_tokens`] reads either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
     /// Token usage by kind, from the session log (v2; `None` in v1 lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +131,11 @@ impl RunRecord {
         }
         let log = std::fs::read_to_string(self.session_log.as_deref()?).ok()?;
         model_of_log(&log)
+    }
+
+    /// Raw total tokens: the recorded `tokens` of older lines, else [`Usage::total`].
+    pub fn raw_tokens(&self) -> Option<u64> {
+        self.tokens.or_else(|| self.usage.map(|u| u.total()))
     }
 
     /// [`Usage::weighted`] of the run at its [`RunRecord::model_id`]: the recorded usage, or
@@ -923,11 +929,16 @@ mod tests {
     fn v1_lines_read_without_usage() {
         let line = r#"{"v":1,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"x","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5}"#;
         let r: RunRecord = serde_json::from_str(line).unwrap();
-        assert_eq!((r.tokens, r.usage), (Some(5), None));
+        assert_eq!((r.tokens, r.usage, r.raw_tokens()), (Some(5), None, Some(5)));
         let mut r2 = r.clone();
         r2.usage = Some(Usage { input: 1, ..Default::default() });
         let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r2).unwrap()).unwrap();
         assert_eq!(back, r2);
+        // Current writers leave `tokens` out; the raw count comes from the usage.
+        r2.tokens = None;
+        let line = serde_json::to_string(&r2).unwrap();
+        assert!(!line.contains("\"tokens\""), "{line}");
+        assert_eq!(serde_json::from_str::<RunRecord>(&line).unwrap().raw_tokens(), Some(1));
     }
 
     #[test]

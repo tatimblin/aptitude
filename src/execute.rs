@@ -264,7 +264,7 @@ pub fn execute_test_with_options(
                 .collect(),
             skill_invoked: (!evidence.skills_installed.is_empty()).then_some(!evidence.skill_not_invoked),
             skills_invoked: evidence.skills_invoked.clone(),
-            tokens: evidence.tokens,
+            tokens: None,
             usage,
             input_hash: Some(inputs.hash()),
             inputs: Some(inputs),

@@ -152,7 +152,7 @@ impl RunRecord {
     }
 
     fn from_ledger(r: &ledger::RunRecord) -> Self {
-        RunRecord { passed: r.passed, assertions: r.assertions.clone(), tokens: r.tokens, skill_invoked: r.skill_invoked }
+        RunRecord { passed: r.passed, assertions: r.assertions.clone(), tokens: r.raw_tokens(), skill_invoked: r.skill_invoked }
     }
 
     fn assertion_passed(&self, id: &str) -> bool {
@@ -1286,7 +1286,7 @@ fn ensure_runs(
                         assertions: rec.assertions,
                         skill_invoked,
                         skills_invoked: invoked,
-                        tokens: rec.tokens,
+                        tokens: None,
                         usage: report.usage,
                         input_hash: Some(inputs.hash()),
                         inputs: Some(inputs.clone()),

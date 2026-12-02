@@ -255,7 +255,7 @@ impl<'a> LedgerCtx<'a> {
             assertions: Vec::new(),
             skill_invoked: Some(ev.triggered),
             skills_invoked: ev.skills_invoked.clone(),
-            tokens: Some(ev.tokens),
+            tokens: None,
             usage: Some(run.usage),
             input_hash: None,
             inputs: None,
@@ -303,7 +303,7 @@ impl RunResult {
                 triggered: r.skill_invoked.unwrap_or(false),
                 skills_invoked: r.skills_invoked.clone(),
                 listed,
-                tokens: r.tokens.unwrap_or(0),
+                tokens: r.raw_tokens().unwrap_or(0),
                 max_turns_reached: false,
             }),
             usage: r.usage.unwrap_or_default(),
@@ -1017,7 +1017,7 @@ mod tests {
         let r = &recs[0];
         assert_eq!(r.arm, crate::ledger::Arm::Trigger { skill: "k0".into(), expect: "should_not".into() });
         assert!(!r.passed, "triggered on a should-not prompt");
-        assert_eq!((r.skill_invoked, r.tokens, r.source.as_str()), (Some(true), Some(7), "trigger"));
+        assert_eq!((r.skill_invoked, r.tokens, r.source.as_str()), (Some(true), None, "trigger"));
         assert_eq!(r.test_path, PathBuf::from("skills/k0/SKILL.md"));
         assert_eq!(r.steering_hash, keys[&(0, PromptKind::ShouldNot, 0)]);
         assert_eq!(r.usage, Some(usage));

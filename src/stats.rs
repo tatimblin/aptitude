@@ -51,7 +51,7 @@ impl StatsConfig {
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
         match path {
             None => Ok(Self::default()),
-            Some(p) => crate::config::Config::load(p)?.0.stats(),
+            Some(p) => crate::config::Config::load(p)?.stats(),
         }
     }
 }
@@ -442,11 +442,6 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
     out
 }
 
-/// Stats for every test in the ledger (or only `tests`, repo-relative), in path order.
-pub fn compute(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cfg: &StatsConfig) -> Vec<TestStats> {
-    report(root, records, tests, cfg, By::Test).tests
-}
-
 /// The version tables (grouped `by`) and the discrimination stats.
 pub fn report(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cfg: &StatsConfig, by: By) -> StatsReport {
     let relevant =
@@ -770,8 +765,8 @@ impl LogEval {
         let (mut test, opts) = crate::yaml::load_test_with_options(path).ok()?;
         let defaults = path
             .parent()
-            .and_then(crate::config::Config::discover)
-            .map(|(c, _)| c.defaults)
+            .and_then(|p| crate::config::Config::find(p).ok())
+            .map(|c| c.defaults)
             .unwrap_or_default();
         let allowed_tools = defaults.merged_with(&opts.run_settings()).allowed_tools.unwrap_or_default();
         let decided = |a: &Assertion| {
@@ -828,13 +823,6 @@ impl LogEval {
                 && a.params.as_ref().is_none_or(|p| crate::fluent::params_match_in(p, &call.params, workdir))
         })
     }
-}
-
-/// Evaluate the current assertions of the test at `test_path` on a stored session log
-/// (`stored`: the run's recorded results, kept for assertions a log cannot decide). `None`
-/// when the test does not load or the log is gone.
-pub fn reevaluate(test_path: &Path, log: &Path, stored: &[AssertionResult]) -> Option<Vec<AssertionResult>> {
-    LogEval::load(test_path)?.on_log(log, stored)
 }
 
 /// Ids (from `ids`, the ledger's ids in assertion order) of the test's positive assertions
@@ -1192,9 +1180,9 @@ mod tests {
             rec("tests/other.aptitude.yaml", Arm::AsIs, "h", &[("z", true)]),
         ];
         let d = tempfile::tempdir().unwrap();
-        let all = compute(d.path(), &records, None, &lax());
+        let all = report(d.path(), &records, None, &lax(), By::Test).tests;
         assert_eq!(all.len(), 2);
-        let only = compute(d.path(), &records, Some(&[PathBuf::from(x)]), &lax());
+        let only = report(d.path(), &records, Some(&[PathBuf::from(x)]), &lax(), By::Test).tests;
         assert_eq!(only.len(), 1);
         let s = &only[0];
         assert_eq!(s.steering_hash, "new");
@@ -1214,7 +1202,7 @@ mod tests {
         let json = serde_json::to_value(&only).unwrap();
         assert_eq!(json[0]["assertions"][0]["labels"][0]["name"], "discriminates");
         // The default thresholds call 1/2 vs 0/2 insufficient.
-        let strict = compute(d.path(), &records, Some(&[PathBuf::from(x)]), &StatsConfig::default());
+        let strict = report(d.path(), &records, Some(&[PathBuf::from(x)]), &StatsConfig::default(), By::Test).tests;
         assert_eq!(strict[0].assertions[0].labels, [Label::InsufficientData]);
     }
 

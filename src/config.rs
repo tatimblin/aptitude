@@ -352,32 +352,20 @@ impl Config {
     /// The config found from `start` upward, or the default without a file. A file that
     /// cannot be read or parsed is an error. [`Config::file`] says which file was read.
     pub fn find(start: &Path) -> Result<Self> {
-        Ok(Self::try_discover(start)?.map(|(c, _)| c).unwrap_or_default())
+        match find_config_file(start) {
+            Some(path) => Self::load(&path),
+            None => Ok(Self::default()),
+        }
     }
 
-    /// Discover config by searching from start_dir upward.
-    /// Returns (config, config_dir) for root path resolution.
-    ///
-    /// A config file that exists but fails to parse is ignored; use
-    /// [`Config::try_discover`] to surface that error.
-    pub fn discover(start_dir: &Path) -> Option<(Self, PathBuf)> {
-        Self::try_discover(start_dir).ok().flatten()
+    /// Load the config file at `path`.
+    pub fn load(path: &Path) -> Result<Self> {
+        load_config(path)
     }
 
-    /// Like [`Config::discover`], but returns an error when a config file is
-    /// found and cannot be read or parsed.
-    pub fn try_discover(start_dir: &Path) -> Result<Option<(Self, PathBuf)>> {
-        let Some(config_path) = find_config_file(start_dir) else {
-            return Ok(None);
-        };
-        Self::load(&config_path).map(Some)
-    }
-
-    /// Load config from explicit path.
-    pub fn load(path: &Path) -> Result<(Self, PathBuf)> {
-        let config_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let config = load_config(path)?;
-        Ok((config, config_dir))
+    /// The directory of [`Config::file`] (root path resolution); `None` for the default config.
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.file.as_deref().map(|f| f.parent().unwrap_or(Path::new(".")).to_path_buf())
     }
 
     /// The file this config was read from; `None` for the default config.
@@ -558,11 +546,10 @@ mod tests {
     }
 
     #[test]
-    fn test_try_discover_reports_parse_errors() {
+    fn test_find_reports_parse_errors() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".aptitude.yaml"), "recursive: [not a bool\n").unwrap();
-        assert!(Config::try_discover(dir.path()).is_err());
-        assert!(Config::discover(dir.path()).is_none());
+        assert!(Config::find(dir.path()).is_err());
     }
 
     #[test]
@@ -807,7 +794,6 @@ stats: { min_gap: 0.4 }
             assert_eq!(e.to_string(), format!("Failed to parse config file: {p:?}"), "{yaml}");
             assert_eq!(e.root_cause().to_string(), cause, "{yaml}");
             assert_eq!(Config::load(&p).unwrap_err().to_string(), e.to_string());
-            assert!(Config::discover(d.path()).is_none(), "discover ignores a broken file");
         }
         let d = tempfile::tempdir().unwrap();
         let missing = d.path().join("nope.yaml");

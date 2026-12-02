@@ -79,11 +79,6 @@ impl LineIndex {
         parse(text).index
     }
 
-    /// The index as prescription reads it ([`crate::attribute`]).
-    pub fn view(&self) -> &LineIndex {
-        self
-    }
-
     /// Line `i` (0-based) is a shell command line.
     pub fn is_shell(&self, i: usize) -> bool {
         self.kinds.get(i) == Some(&LineKind::Shell)

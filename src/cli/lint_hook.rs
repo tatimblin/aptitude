@@ -217,19 +217,8 @@ pub fn maybe_steering(root: &Path, rel: &Path, include: &[String]) -> bool {
 }
 
 /// Warning/error findings in `rel` (repo-relative) that its baseline doesn't have: the
-/// pre-edit content `original` when given, else its HEAD version. Empty if `rel` is not a
+/// pre-edit content `original` when given, else its HEAD version. `None` if `rel` is not a
 /// steering source.
-pub fn new_findings(
-    root: &Path,
-    rel: &Path,
-    original: Option<&[u8]>,
-    config: &Config,
-    build: BuildFn,
-) -> anyhow::Result<Vec<Diagnostic>> {
-    Ok(findings_if_steering(root, rel, original, config, build)?.unwrap_or_default())
-}
-
-/// [`new_findings`], or `None` if `rel` is not a steering source.
 fn findings_if_steering(
     root: &Path,
     rel: &Path,

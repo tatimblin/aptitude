@@ -610,9 +610,9 @@ mod tests {
         assert_eq!(parse_simple("tool -e \"run --fast now\""), Some(("tool".into(), None, vec!["--fast".into()])));
         // So a flag inside a quoted script keeps a plain `tool x` doc line from matching.
         let d = doc("```bash\ntool scripts/y.js\n```\n");
-        let p = prescribe(&[d.view()], "tool -e \"run --fast now\"", &[]);
+        let p = prescribe(&[&d], "tool -e \"run --fast now\"", &[]);
         assert!(p.lines().is_empty() && !p.tied());
-        assert_eq!(lines_of(&prescribe(&[d.view()], "tool -e x", &[])), [2]);
+        assert_eq!(lines_of(&prescribe(&[&d], "tool -e x", &[])), [2]);
     }
 
     /// Shapes from a proof run: a skill that sets `SKILL_DIR` once, then runs plain and
@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn a_compound_call_lands_per_part_with_the_first_primary() {
         let d = doc(SKILL);
-        let docs = [d.view()];
+        let docs = [&d];
         let scripts = vec!["scripts/r.py".to_string()];
         let p = prescribe(&docs, "SKILL_DIR=/w/s; ls \"$SKILL_DIR\" ; claude plugin details s 2>&1 | head -20; grep -A5 '\"Start\"' ~/.cfg | grep -q s && echo ok", &scripts);
         assert_eq!(lines_of(&p), [8, 12], "primary :8, also :12; ls, head and echo prescribe nothing");
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn a_needs_approval_finding_needs_the_construct_in_the_call() {
         let d = doc(SKILL);
-        let docs = [d.view()];
+        let docs = [&d];
         let scripts = vec!["scripts/r.py".to_string()];
         let asks = shell::doc_asks(SKILL);
         // Absolute path, no variable: lands on the `--at` line, inherits no finding.
@@ -657,7 +657,7 @@ mod tests {
     fn ties_land_nowhere() {
         let md = "```bash\npython3 scripts/r.py add --name a --x 1\npython3 scripts/r.py add --name b --y 2\n```\n";
         let d = doc(md);
-        let p = prescribe(&[d.view()], "python3 scripts/r.py add --name z", &["scripts/r.py".to_string()]);
+        let p = prescribe(&[&d], "python3 scripts/r.py add --name z", &["scripts/r.py".to_string()]);
         assert!(p.lines().is_empty());
         assert!(p.tied());
         assert_eq!(p.tied_lines(), [(0, 2), (0, 3)], "the tie names its lines");
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn a_landed_part_names_the_lines_it_was_chosen_over() {
         let d = doc(SKILL);
-        let docs = [d.view()];
+        let docs = [&d];
         let scripts = vec!["scripts/r.py".to_string()];
         // `--at` + `--prompt`: :22 wins over the `--cron` example at :17, both `add`.
         let p = prescribe(&docs, "python3 /w/s/scripts/r.py add --at 1 --prompt x", &scripts);

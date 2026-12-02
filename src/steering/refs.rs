@@ -392,20 +392,8 @@ fn has_script_ext(s: &str) -> bool {
 
 /// Lexically join `rel` onto repo-relative `base`; `None` if it escapes the repo.
 pub(crate) fn join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for c in base.join(rel).components() {
-        match c {
-            Component::Normal(p) => out.push(p),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(out)
+    let (p, above) = crate::paths::lexical(&base.join(rel));
+    (above == 0 && p.components().all(|c| matches!(c, Component::Normal(_)))).then_some(p)
 }
 
 /// A shell command line as the simple commands it runs ([`Script::parts`]; backticks are
@@ -1195,6 +1183,14 @@ fn parse_makefile(src: &str) -> MakeInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_rel_stays_inside_the_repo() {
+        assert_eq!(join_rel(Path::new("a/b"), "../c"), Some(PathBuf::from("a/c")));
+        assert_eq!(join_rel(Path::new("a"), "x/../.."), Some(PathBuf::new()));
+        assert_eq!(join_rel(Path::new("a"), "../../c"), None, "escapes the repo");
+        assert_eq!(join_rel(Path::new("a"), "/etc/x"), None, "absolute");
+    }
 
     #[test]
     fn spans() {

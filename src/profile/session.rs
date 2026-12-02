@@ -271,16 +271,6 @@ impl Session {
     }
 }
 
-/// Parse a main session log text plus subagent log texts.
-pub fn parse_texts(path: &Path, origin: Origin, main: &str, subagents: &[String], cpt: f64) -> Session {
-    let subs: Vec<crate::trace::SubagentLog> = subagents
-        .iter()
-        .enumerate()
-        .map(|(i, t)| crate::trace::SubagentLog { id: i.to_string(), text: t.clone(), ..Default::default() })
-        .collect();
-    Session::from_trace(&crate::trace::decode_claude(main, Some(&subs)), path, origin, cpt)
-}
-
 /// Read and parse a session log file and its `subagents/agent-*.jsonl`.
 pub fn parse_file(path: &Path, origin: Origin, cpt: f64) -> std::io::Result<Session> {
     let trace = crate::trace::read_claude(path, std::time::Duration::ZERO).map_err(|e| std::io::Error::other(format!("{e:#}")))?;

@@ -193,14 +193,9 @@ fn skill_cells(r: &SkillRow, measured: bool) -> Vec<String> {
 /// Unopened files named in full up to this many; beyond it, only counted.
 const NAME_UNOPENED: usize = 5;
 
-/// The default text report, without findings.
-pub fn text(p: &Profile) -> String {
-    text_with(p, None)
-}
-
 /// The default text report: the header, the findings (top [`super::findings::TOP`] of each
 /// list) when sessions were read, then the tables.
-pub fn text_with(p: &Profile, findings: Option<&super::findings::Findings>) -> String {
+pub fn text(p: &Profile, findings: Option<&super::findings::Findings>) -> String {
     let measured = p.sessions.total > 0;
     let mut o = header(p);
     if let Some(f) = findings.filter(|_| measured) {

@@ -533,20 +533,10 @@ pub fn repo_relative(root: &Path, cwd: &Path, p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Lexically drop `.` and resolve `..` components.
+/// Lexically drop `.` and resolve `..` components ([`crate::paths::lexical`]; a `..` above
+/// the start is dropped).
 fn normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    crate::paths::lexical(p).0
 }
 
 fn list_items(items: &[&Item]) -> String {
@@ -1049,9 +1039,9 @@ fn ensure_runs(
     while done < n {
         let batch = (n - done).min(PARALLEL_RUNS);
         progress(&format!("{}: {}, runs {}-{} of {n}", t.test_path.display(), kind.describe(), done + 1, done + batch));
-        let results: Vec<Result<TestReport>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..batch).map(|_| s.spawn(|| runner.run(job))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("agent run panicked")))).collect()
+        let results: Vec<Result<TestReport>> = super::parallel_map(&vec![(); batch], batch, |_, _| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run(job)))
+                .unwrap_or_else(|_| Err(anyhow!("agent run panicked")))
         });
         let mut first_err = None;
         for r in results {
@@ -1346,11 +1336,6 @@ pub fn item_terms(item: &Item) -> Vec<String> {
     out
 }
 
-/// Every string an assertion of `test` checks (see [`assertion_texts_of`]).
-pub fn assertion_texts(test: &Test) -> Vec<String> {
-    test.assertions.iter().flat_map(assertion_texts_of).collect()
-}
-
 /// Every string assertion `a` checks: tool names, parameter patterns (all call forms and
 /// ordering references), file globs and patterns, `in_agent`, and stdout review text.
 pub fn assertion_texts_of(a: &Assertion) -> Vec<String> {
@@ -1595,6 +1580,13 @@ mod tests {
     use std::sync::Mutex;
 
     const CLAUDE_MD: &str = "# slugkit\n\n- Use pnpm.\n- Write clean code.\n";
+
+    #[test]
+    fn normalize_drops_dotdot_above_the_start() {
+        assert_eq!(normalize(Path::new("/a/./b/../c")), Path::new("/a/c"));
+        assert_eq!(normalize(Path::new("/a/../../b")), Path::new("/b"));
+        assert_eq!(normalize(Path::new("../a/./b/..")), Path::new("a"));
+    }
 
     fn rec(passed: bool, asserts: &[(&str, bool)]) -> RunRecord {
         RunRecord {
@@ -2344,7 +2336,7 @@ mod tests {
             "name: T\nprompt: p\nassertions:\n  - tool: Bash\n    params: { command: \"remind add\" }\n  - tool: [Edit, Write]\n    called: false\n    called_after: { tool: Bash, params: { command: \"make check\" } }\n  - file_read: \"docs/**\"\n  - file_contains: { path: README.md, pattern: \"v0\\\\.5\" }\n  - stdout:\n      review: \"mentions the deadline\"\n",
         );
         let test = crate::yaml::load_test(&p).unwrap();
-        let texts = assertion_texts(&test);
+        let texts: Vec<String> = test.assertions.iter().flat_map(assertion_texts_of).collect();
         for want in ["Bash", "remind add", "Edit", "make check", "docs/**", "README.md", "v0\\.5", "mentions the deadline"] {
             assert!(texts.iter().any(|t| t == want), "{want} missing from {texts:?}");
         }

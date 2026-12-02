@@ -1,21 +1,7 @@
 //! Output formatting for test results, tool calls, and agent responses.
 //!
-//! Provides configurable output display for the test harness,
-//! with support for showing tool calls and responses either always,
-//! on failure, or never.
-//!
-//! # Example
-//!
-//! ```rust,ignore
-//! use aptitude::output::{OutputConfig, OutputFormatter, OutputMode};
-//!
-//! let config = OutputConfig::new()
-//!     .tool_calls(OutputMode::Always)
-//!     .response(OutputMode::OnFailure);
-//!
-//! let formatter = OutputFormatter::new(config);
-//! formatter.print_tool_calls(&tool_calls, test_passed);
-//! ```
+//! Tool calls and responses are shown always ([`OutputConfig::verbose`]) or only on
+//! failure ([`OutputConfig::new`]).
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -71,22 +57,9 @@ pub enum OutputMode {
     /// Only show output when tests fail (default).
     #[default]
     OnFailure,
-    /// Never show output.
-    Never,
 }
 
 /// Configuration for output display.
-///
-/// Use the builder pattern to configure what gets displayed:
-///
-/// ```rust,ignore
-/// use aptitude::output::{OutputConfig, OutputMode};
-///
-/// let config = OutputConfig::new()
-///     .tool_calls(OutputMode::Always)
-///     .response(OutputMode::OnFailure)
-///     .truncate_at(80);
-/// ```
 #[derive(Debug, Clone)]
 pub struct OutputConfig {
     /// When to show tool calls made during execution.
@@ -113,19 +86,29 @@ impl Default for OutputConfig {
     }
 }
 
-/// Detect whether the terminal supports OSC 8 hyperlinks.
-///
-/// Requires stdout to be a TTY and disables inside tmux/screen where
-/// passthrough is unreliable.
+/// Whether stdout's terminal supports OSC 8 hyperlinks.
 fn detect_hyperlinks() -> bool {
-    if !std::io::stdout().is_terminal() {
+    hyperlinks_from_env(|k| std::env::var(k).ok(), std::io::stdout().is_terminal())
+}
+
+/// The `supports-hyperlinks` crate's check: `FORCE_HYPERLINK` (anything but `0`) forces
+/// them on, else a TTY whose terminal is known to render them (by `TERM_PROGRAM`, `TERM`,
+/// `VTE_VERSION`, ...). Off inside tmux/screen, where passthrough is unreliable.
+fn hyperlinks_from_env(var: impl Fn(&str) -> Option<String>, tty: bool) -> bool {
+    if let Some(force) = var("FORCE_HYPERLINK") {
+        return force.trim() != "0";
+    }
+    if !tty || var("TMUX").is_some() || var("STY").is_some() {
         return false;
     }
-    // tmux/screen may not pass through OSC 8 reliably
-    if std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some() {
-        return false;
-    }
-    true
+    let is = |k: &str, any: &[&str]| var(k).is_some_and(|v| any.contains(&v.as_str()));
+    var("DOMTERM").is_some()
+        || var("WT_SESSION").is_some()
+        || var("KONSOLE_VERSION").is_some()
+        || var("VTE_VERSION").and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 5000)
+        || is("TERM_PROGRAM", &["Hyper", "iTerm.app", "terminology", "WezTerm", "vscode", "ghostty", "zed"])
+        || is("TERM", &["xterm-kitty", "alacritty", "alacritty-direct", "xterm-ghostty"])
+        || is("COLORTERM", &["xfce4-terminal"])
 }
 
 impl OutputConfig {
@@ -137,50 +120,11 @@ impl OutputConfig {
         Self::default()
     }
 
-    /// Configure when to show tool calls.
-    pub fn tool_calls(mut self, mode: OutputMode) -> Self {
-        self.tool_calls = mode;
-        self
-    }
-
-    /// Configure when to show Claude's response.
-    pub fn response(mut self, mode: OutputMode) -> Self {
-        self.response = mode;
-        self
-    }
-
-    /// Set the maximum characters before truncating parameter values.
-    pub fn truncate_at(mut self, chars: usize) -> Self {
-        self.truncate_at = chars;
-        self
-    }
-
-    /// Enable or disable ANSI colors.
-    pub fn colors(mut self, enabled: bool) -> Self {
-        self.colors_enabled = enabled;
-        self
-    }
-
-    /// Enable or disable OSC 8 terminal hyperlinks.
-    pub fn hyperlinks(mut self, enabled: bool) -> Self {
-        self.hyperlinks_enabled = enabled;
-        self
-    }
-
     /// Create a verbose configuration that always shows everything.
     pub fn verbose() -> Self {
         Self {
             tool_calls: OutputMode::Always,
             response: OutputMode::Always,
-            ..Self::default()
-        }
-    }
-
-    /// Create a quiet configuration that never shows output.
-    pub fn quiet() -> Self {
-        Self {
-            tool_calls: OutputMode::Never,
-            response: OutputMode::Never,
             ..Self::default()
         }
     }
@@ -218,7 +162,6 @@ impl OutputFormatter {
         match self.config.tool_calls {
             OutputMode::Always => true,
             OutputMode::OnFailure => !test_passed,
-            OutputMode::Never => false,
         }
     }
 
@@ -227,7 +170,6 @@ impl OutputFormatter {
         match self.config.response {
             OutputMode::Always => true,
             OutputMode::OnFailure => !test_passed,
-            OutputMode::Never => false,
         }
     }
 
@@ -244,8 +186,8 @@ impl OutputFormatter {
                 .or_else(|| obj.values().next());
 
             match primary {
-                Some(Value::String(s)) => self.truncate(&self.make_relative(s)),
-                Some(other) => self.truncate(&other.to_string()),
+                Some(Value::String(s)) => crate::fmt::truncate_chars(&self.make_relative(s), self.config.truncate_at),
+                Some(other) => crate::fmt::truncate_chars(&other.to_string(), self.config.truncate_at),
                 None => String::new(),
             }
         } else {
@@ -347,10 +289,6 @@ impl OutputFormatter {
         }
     }
 
-    /// Truncate a string to the configured maximum length (in characters).
-    fn truncate(&self, s: &str) -> String {
-        crate::fmt::truncate_chars(s, self.config.truncate_at)
-    }
 }
 
 /// Convert a filesystem path to a `file://` URI.
@@ -401,61 +339,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn test_default_config() {
-        let config = OutputConfig::new();
-        assert_eq!(config.tool_calls, OutputMode::OnFailure);
-        assert_eq!(config.response, OutputMode::OnFailure);
-        assert_eq!(config.truncate_at, 1000);
-    }
-
-    #[test]
-    fn test_verbose_config() {
-        let config = OutputConfig::verbose();
-        assert_eq!(config.tool_calls, OutputMode::Always);
-        assert_eq!(config.response, OutputMode::Always);
-    }
-
-    #[test]
-    fn test_quiet_config() {
-        let config = OutputConfig::quiet();
-        assert_eq!(config.tool_calls, OutputMode::Never);
-        assert_eq!(config.response, OutputMode::Never);
-    }
-
-    #[test]
-    fn test_builder_chain() {
-        let config = OutputConfig::new()
-            .tool_calls(OutputMode::Always)
-            .response(OutputMode::Never)
-            .truncate_at(100)
-            .colors(false);
-
-        assert_eq!(config.tool_calls, OutputMode::Always);
-        assert_eq!(config.response, OutputMode::Never);
-        assert_eq!(config.truncate_at, 100);
-        assert!(!config.colors_enabled);
-    }
-
-    #[test]
-    fn test_truncate_short_string() {
-        let formatter = OutputFormatter::new(OutputConfig::new().truncate_at(60));
-        assert_eq!(formatter.truncate("hello"), "hello");
-    }
-
-    #[test]
-    fn test_truncate_long_string() {
-        let formatter = OutputFormatter::new(OutputConfig::new().truncate_at(10));
-        assert_eq!(formatter.truncate("hello world!"), "hello w...");
-    }
-
-    #[test]
-    fn test_truncate_unicode() {
-        let formatter = OutputFormatter::new(OutputConfig::new().truncate_at(6));
-        let result = formatter.truncate("日本語ですよね");
-        assert!(result.ends_with("..."));
-        assert_eq!(result.chars().count(), 6);
-        assert_eq!(result, "日本語...");
+    fn no_links() -> OutputFormatter {
+        OutputFormatter::new(OutputConfig { hyperlinks_enabled: false, ..OutputConfig::new() })
     }
 
     #[test]
@@ -478,27 +363,12 @@ mod tests {
     }
 
     #[test]
-    fn test_should_show_always() {
-        let config = OutputConfig::new().tool_calls(OutputMode::Always);
-        let formatter = OutputFormatter::new(config);
-        assert!(formatter.should_show_tool_calls(true));
-        assert!(formatter.should_show_tool_calls(false));
-    }
-
-    #[test]
-    fn test_should_show_on_failure() {
-        let config = OutputConfig::new().tool_calls(OutputMode::OnFailure);
-        let formatter = OutputFormatter::new(config);
-        assert!(!formatter.should_show_tool_calls(true));
-        assert!(formatter.should_show_tool_calls(false));
-    }
-
-    #[test]
-    fn test_should_show_never() {
-        let config = OutputConfig::new().tool_calls(OutputMode::Never);
-        let formatter = OutputFormatter::new(config);
-        assert!(!formatter.should_show_tool_calls(true));
-        assert!(!formatter.should_show_tool_calls(false));
+    fn test_should_show_always_or_on_failure() {
+        let verbose = OutputFormatter::new(OutputConfig::verbose());
+        assert!(verbose.should_show_tool_calls(true) && verbose.should_show_response(true));
+        let default = OutputFormatter::new(OutputConfig::new());
+        assert!(!default.should_show_tool_calls(true) && default.should_show_tool_calls(false));
+        assert!(!default.should_show_response(true) && default.should_show_response(false));
     }
 
     #[test]
@@ -552,66 +422,51 @@ mod tests {
     fn test_file_uri_construction() {
         let uri = path_to_file_uri(Path::new("/tmp/sessions/abc-123.jsonl"));
         assert_eq!(uri, "file:///tmp/sessions/abc-123.jsonl");
-    }
-
-    #[test]
-    fn test_file_uri_spaces_are_encoded() {
         let uri = path_to_file_uri(Path::new("/tmp/my sessions/abc.jsonl"));
         assert_eq!(uri, "file:///tmp/my%20sessions/abc.jsonl");
     }
 
     #[test]
-    fn test_format_session_path_plain() {
-        let config = OutputConfig::new().hyperlinks(false);
-        let formatter = OutputFormatter::new(config);
+    fn test_format_session_path_without_hyperlinks_is_the_path_once() {
         let path = Path::new("/home/user/.claude/projects/test/fdbb606e-98de-49f3-896c-0aa1b4e57af1.jsonl");
-        let result = formatter.format_session_path(path, false);
-        assert_eq!(result, path.display().to_string(), "without hyperlinks the path itself");
-    }
-
-    #[test]
-    fn test_format_session_path_non_uuid_stem() {
-        let config = OutputConfig::new().hyperlinks(false);
-        let formatter = OutputFormatter::new(config);
-        let path = Path::new("/tmp/my-session.jsonl");
-        let result = formatter.format_session_path(path, false);
-        assert_eq!(result, "/tmp/my-session.jsonl");
+        for verbose in [false, true] {
+            assert_eq!(no_links().format_session_path(path, verbose), path.display().to_string());
+        }
     }
 
     #[test]
     fn test_format_session_path_with_hyperlink() {
-        let config = OutputConfig::new().hyperlinks(true);
+        let config = OutputConfig { hyperlinks_enabled: true, ..OutputConfig::new() };
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/tmp/abc-123.jsonl");
         let result = formatter.format_session_path(path, false);
         assert!(result.starts_with("\x1b]8;;file:///"));
         assert!(result.contains("abc-123.jsonl"));
-        assert!(result.contains("abc-123"));
         assert!(result.ends_with("\x1b]8;;\x1b\\"));
     }
 
     #[test]
-    fn test_format_session_path_hyperlink_disabled_no_escapes() {
-        let config = OutputConfig::new().hyperlinks(false);
-        let formatter = OutputFormatter::new(config);
-        let path = Path::new("/tmp/abc-123.jsonl");
-        let result = formatter.format_session_path(path, false);
-        assert!(!result.contains("\x1b"));
-        assert_eq!(result, "/tmp/abc-123.jsonl");
+    fn test_hyperlinks_from_env() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert!(hyperlinks_from_env(env(&[("TERM_PROGRAM", "iTerm.app")]), true));
+        assert!(hyperlinks_from_env(env(&[("TERM", "xterm-kitty")]), true));
+        assert!(hyperlinks_from_env(env(&[("VTE_VERSION", "6003")]), true));
+        assert!(hyperlinks_from_env(env(&[("WT_SESSION", "x")]), true));
+        // Unknown terminals (Apple Terminal), VTE too old, piped, tmux: off.
+        assert!(!hyperlinks_from_env(env(&[("TERM_PROGRAM", "Apple_Terminal")]), true));
+        assert!(!hyperlinks_from_env(env(&[("VTE_VERSION", "4600")]), true));
+        assert!(!hyperlinks_from_env(env(&[("TERM_PROGRAM", "iTerm.app")]), false));
+        assert!(!hyperlinks_from_env(env(&[("TERM_PROGRAM", "iTerm.app"), ("TMUX", "/t")]), true));
+        // FORCE_HYPERLINK decides, TTY or not.
+        assert!(hyperlinks_from_env(env(&[("FORCE_HYPERLINK", "1")]), false));
+        assert!(!hyperlinks_from_env(env(&[("FORCE_HYPERLINK", "0"), ("TERM_PROGRAM", "vscode")]), true));
     }
 
     #[test]
     fn test_paint_only_when_enabled() {
         assert_eq!(paint_if(false, "32", "ok"), "ok");
         assert_eq!(paint_if(true, "32", "ok"), "\x1b[32mok\x1b[0m");
-    }
-
-    #[test]
-    fn test_format_session_path_verbose_shows_full_path() {
-        let config = OutputConfig::new().hyperlinks(false);
-        let formatter = OutputFormatter::new(config);
-        let path = Path::new("/home/user/.claude/projects/test/abc-123.jsonl");
-        let result = formatter.format_session_path(path, true);
-        assert_eq!(result, "/home/user/.claude/projects/test/abc-123.jsonl", "the path once, not twice");
     }
 }

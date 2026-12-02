@@ -1,5 +1,6 @@
 //! Paths against steering lines: the `path`/`script` refs of a doc ([`Refs`]), a path
-//! tool's target against them ([`path_match`]), and which lines of a file a read covers
+//! tool's target against them ([`path_match`]), the static edges of a skill without logs
+//! ([`static_edges`]), and which lines of a file a read covers
 //! ([`bash_reads`], [`line_range`]).
 //!
 //! A target path matches lines whose refs resolve to it: exactly 3, as a template 2
@@ -8,12 +9,13 @@
 //! under it, and never from a heading. Refs resolve against the source's directory, its
 //! skill's directory and the repo root.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::{unique_best, Line, Match};
 use crate::command::Script;
 use crate::steering::markdown::LineIndex;
-use crate::steering::RefKind;
+use crate::steering::{RefKind, SkillDir, SteeringModel};
 
 /// The `path`/`script` refs of one doc version.
 #[derive(Debug, Clone, Default)]
@@ -273,4 +275,57 @@ pub fn line_range(off: u64, lim: Option<u64>, len: usize) -> std::ops::RangeIncl
     let lim = lim.unwrap_or(len as u64);
     let end = (off + lim).saturating_sub(1).min(len as u64);
     (off as u32)..=(end as u32)
+}
+
+/// Normalize a reference value against candidate bases; true if it names `target`.
+fn ref_names(value: &str, bases: &[&Path], target: &Path) -> bool {
+    let v = value.trim_start_matches("./").trim_end_matches('/');
+    if v.is_empty() {
+        return false;
+    }
+    let norm = |p: PathBuf| -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    std::iter::once(PathBuf::from(v)).chain(bases.iter().map(|b| b.join(v))).any(|c| norm(c) == target)
+}
+
+/// Static edges (no session logs): each of skill `sd`'s `files` under the first reference line
+/// naming it, as `file → (from file, line)` (SKILL.md first,
+/// then the other files in path order).
+pub fn static_edges(model: &SteeringModel, sd: &SkillDir, files: &[String]) -> BTreeMap<String, (String, u32)> {
+    let md = sd.skill_md.to_string_lossy().into_owned();
+    let mut froms = vec![md];
+    froms.extend(files.iter().cloned());
+    let mut out = BTreeMap::new();
+    for to in files {
+        let target = Path::new(to);
+        'from: for from in &froms {
+            if from == to {
+                continue;
+            }
+            let from_dir = Path::new(from).parent().unwrap_or(Path::new(""));
+            for it in model.items.iter().filter(|i| i.source == Path::new(from)) {
+                for r in &it.refs {
+                    if !matches!(r.kind, RefKind::Path | RefKind::Script) {
+                        continue;
+                    }
+                    if ref_names(&r.value, &[sd.dir.as_path(), from_dir], target) {
+                        out.insert(to.clone(), (from.clone(), r.line));
+                        break 'from;
+                    }
+                }
+            }
+        }
+    }
+    out
 }

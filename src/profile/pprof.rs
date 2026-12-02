@@ -31,7 +31,7 @@ use super::attrib::{Attribution, Labels, LineHits, OffLine};
 use super::measure::{is_build_artifact, Profile};
 use super::render::HotLines;
 use crate::ledger::{Arm, RunRecord};
-use crate::steering::{ItemKind, RefKind, SkillDir, SourceKind, SteeringModel};
+use crate::steering::{ItemKind, SkillDir, SourceKind, SteeringModel};
 
 /// Sample type indices, in the order they are declared.
 pub const TOKENS: usize = 0;
@@ -701,58 +701,6 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
     out
 }
 
-/// Normalize a reference value against candidate bases; true if it names `target`.
-fn ref_names(value: &str, bases: &[&Path], target: &Path) -> bool {
-    let v = value.trim_start_matches("./").trim_end_matches('/');
-    if v.is_empty() {
-        return false;
-    }
-    let norm = |p: PathBuf| -> PathBuf {
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                c => out.push(c),
-            }
-        }
-        out
-    };
-    std::iter::once(PathBuf::from(v)).chain(bases.iter().map(|b| b.join(v))).any(|c| norm(c) == target)
-}
-
-/// Static edges: each skill file under the first reference line naming it (SKILL.md first,
-/// then the other files in path order).
-fn static_edges(model: &SteeringModel, sd: &SkillDir, files: &[String]) -> BTreeMap<String, (String, u32)> {
-    let md = sd.skill_md.to_string_lossy().into_owned();
-    let mut froms = vec![md];
-    froms.extend(files.iter().cloned());
-    let mut out = BTreeMap::new();
-    for to in files {
-        let target = Path::new(to);
-        'from: for from in &froms {
-            if from == to {
-                continue;
-            }
-            let from_dir = Path::new(from).parent().unwrap_or(Path::new(""));
-            for it in model.items.iter().filter(|i| i.source == Path::new(from)) {
-                for r in &it.refs {
-                    if !matches!(r.kind, RefKind::Path | RefKind::Script) {
-                        continue;
-                    }
-                    if ref_names(&r.value, &[sd.dir.as_path(), from_dir], target) {
-                        out.insert(to.clone(), (from.clone(), r.line));
-                        break 'from;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Emit one group.
 fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
     let inp = st.inp;
@@ -824,7 +772,7 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
                 }
             }
         } else {
-            for (to, (from, line)) in static_edges(model, sd, &names) {
+            for (to, (from, line)) in crate::attribute::paths::static_edges(model, sd, &names) {
                 incoming.entry(to).or_default().push((from, line, 1));
             }
         }

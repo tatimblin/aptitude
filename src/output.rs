@@ -389,6 +389,22 @@ fn extract_time(ts: &str) -> &str {
     ts.get(11..19).unwrap_or("??:??:??")
 }
 
+/// Print one live stream event (a tool call, the detected session log, or a stream error).
+pub fn print_stream_event(event: &crate::streaming::StreamEvent, formatter: &OutputFormatter, verbose: bool) {
+    match event {
+        crate::streaming::StreamEvent::ToolCall(tc) => {
+            println!("  {}", formatter.format_tool_call(tc));
+        }
+        crate::streaming::StreamEvent::SessionDetected(path) => {
+            let formatted = formatter.format_session_path(path, verbose);
+            println!("  {}", paint("2", &format!("[session: {formatted}]")));
+        }
+        crate::streaming::StreamEvent::Error(msg) => {
+            eprintln!("  {}", paint_err("33", &format!("[stream error: {msg}]")));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

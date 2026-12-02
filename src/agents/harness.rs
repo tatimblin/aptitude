@@ -24,6 +24,16 @@ pub enum AgentType {
     Kiro,
 }
 
+/// Parse an `--agent` value: `None` stays `None`; an unknown name is an error.
+pub fn parse_agent_type(agent: Option<&str>) -> Result<Option<AgentType>> {
+    match agent {
+        None => Ok(None),
+        Some(name) => AgentType::from_str(name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown agent: '{}'. Use 'aptitude agents' to list available agents.", name))
+            .map(Some),
+    }
+}
+
 impl AgentType {
     /// Parse an agent type from a string.
     pub fn from_str(s: &str) -> Option<Self> {

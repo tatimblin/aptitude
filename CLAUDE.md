@@ -93,8 +93,8 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches the subcommands (`lint`/`profile` to `cli/`; `run` modes to `run/`), builds `RunOptions`
-  from flags, renders `TestReport`s (text or `--json`), and sets exit codes. No test logic.
+- **main.rs** — CLI entry point (`clap`). Dispatches `lint`/`run`/`analyze`/`profile` to `cli/`, sets
+  exit codes, and holds the small `log` and `agents` commands. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
 - **execute.rs** *(feature `yaml`)* — `execute_test(&Test, path, &RunOptions) -> TestReport`:
@@ -166,7 +166,8 @@ assertions are written against canonical names regardless of which agent produce
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
   names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report
   the hot-line share (traced / ties / no match).
-- **cli/** — `lint`, `profile`, `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
+- **cli/** — `lint`, `profile`, `run.rs` (`run` and `analyze`: `RunArgs` → `RunOptions`, test/trigger
+  selection, `TestReport` rendering as text or `--json`; the steering modes it calls live in `run/`), `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
   `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
 
 Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.

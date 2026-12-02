@@ -523,7 +523,7 @@ mod tests {
     use super::*;
     use crate::attribute::paths::template;
     use crate::profile::collect::{reduce, Attributor};
-    use crate::profile::session::{parse_texts, Origin};
+    use crate::profile::session::{Origin, Session};
     use crate::steering::{self, SteeringConfig};
 
     const CLAUDE_MD: &str = "# Proj\n\nRun `make check` before commit.\n\nSee `docs/guide.md` for details.\n";
@@ -610,7 +610,7 @@ mod tests {
             self.push(json!({"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}));
         }
         fn session(&self) -> Session {
-            parse_texts(Path::new("s.jsonl"), Origin::Run, &self.lines.join("\n"), &[], 4.0)
+            Session::from_trace(&crate::trace::decode_claude(&self.lines.join("\n"), Some(&[])), Path::new("s.jsonl"), Origin::Run, 4.0)
         }
     }
 

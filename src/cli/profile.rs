@@ -141,7 +141,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         }
         print!("{}", render::files(&profile, &model));
     } else {
-        print!("{}", render::text_with(&profile, found.as_ref()));
+        print!("{}", render::text(&profile, found.as_ref()));
     }
     Ok(0)
 }

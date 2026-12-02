@@ -1346,11 +1346,6 @@ pub fn item_terms(item: &Item) -> Vec<String> {
     out
 }
 
-/// Every string an assertion of `test` checks (see [`assertion_texts_of`]).
-pub fn assertion_texts(test: &Test) -> Vec<String> {
-    test.assertions.iter().flat_map(assertion_texts_of).collect()
-}
-
 /// Every string assertion `a` checks: tool names, parameter patterns (all call forms and
 /// ordering references), file globs and patterns, `in_agent`, and stdout review text.
 pub fn assertion_texts_of(a: &Assertion) -> Vec<String> {
@@ -2344,7 +2339,7 @@ mod tests {
             "name: T\nprompt: p\nassertions:\n  - tool: Bash\n    params: { command: \"remind add\" }\n  - tool: [Edit, Write]\n    called: false\n    called_after: { tool: Bash, params: { command: \"make check\" } }\n  - file_read: \"docs/**\"\n  - file_contains: { path: README.md, pattern: \"v0\\\\.5\" }\n  - stdout:\n      review: \"mentions the deadline\"\n",
         );
         let test = crate::yaml::load_test(&p).unwrap();
-        let texts = assertion_texts(&test);
+        let texts: Vec<String> = test.assertions.iter().flat_map(assertion_texts_of).collect();
         for want in ["Bash", "remind add", "Edit", "make check", "docs/**", "README.md", "v0\\.5", "mentions the deadline"] {
             assert!(texts.iter().any(|t| t == want), "{want} missing from {texts:?}");
         }

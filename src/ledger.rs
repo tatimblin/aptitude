@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fmt::thousands;
+
 /// Ledger format version written by this build.
 pub const VERSION: u32 = 3;
 
@@ -534,19 +536,6 @@ pub fn model_of_log(text: &str) -> Option<String> {
         }
         v.pointer("/message/model")?.as_str().filter(|m| !m.starts_with('<')).map(str::to_string)
     })
-}
-
-/// Group digits: 1234567 -> "1,234,567".
-pub fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// `<root>/.aptitude/runs.jsonl`.

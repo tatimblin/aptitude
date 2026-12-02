@@ -1331,18 +1331,6 @@ fn now() -> i64 {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn fmt_tokens(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn fmt_opt(t: &Option<Tally>) -> String {
     t.map(|t| t.to_string()).unwrap_or_else(|| "-".into())
 }
@@ -1480,7 +1468,7 @@ pub fn render_text(r: &VariantReport) -> String {
     }
     s.push_str(&format!("\n  runs: {} new, {}", r.stats.new_runs, render_reuse(&r.stats)));
     if r.stats.new_runs > 0 {
-        s.push_str(&format!("; tokens used: {}", fmt_tokens(r.stats.tokens_used)));
+        s.push_str(&format!("; tokens used: {}", crate::fmt::thousands(r.stats.tokens_used)));
     }
     s.push('\n');
     s

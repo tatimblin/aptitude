@@ -115,6 +115,7 @@ assertions are written against canonical names regardless of which agent produce
 - **reasons.rs** — Claude Code denial reason codes (`bashMiss:*`, ...) → short plain text; the code itself stays in `--json`.
 - **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
   without-context rates, labels, flaky tests) for `run --stats`; `measured_label` is also the `run --without` vocabulary.
+- **fmt.rs** — Shared text formatting helpers (`thousands` digit grouping, `truncate_chars`).
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
   `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
 - **parser.rs** — Parses Claude Code JSONL session logs into

@@ -237,7 +237,7 @@ fn tokens_line(usage: &Usage, model_id: Option<&str>, new_runs: u32, reused: u32
     let mut s = format!("tokens: {}", usage.describe(model_id));
     if new_runs > 0 {
         let per_run = usage.weighted(model_id) / new_runs as u64;
-        s.push_str(&format!("; {}/run over {new_runs} new run(s)", crate::ledger::thousands(per_run)));
+        s.push_str(&format!("; {}/run over {new_runs} new run(s)", crate::fmt::thousands(per_run)));
     }
     if reused > 0 {
         s.push_str(&format!("; {reused} run(s) reused from the ledger"));

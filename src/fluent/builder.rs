@@ -1155,16 +1155,6 @@ impl NthCallAssertion {
     }
 }
 
-/// Truncate `s` to at most `max` characters (not bytes), replacing the tail
-/// with `...` when it is cut. Safe on multi-byte UTF-8.
-pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let kept: String = s.chars().take(max.saturating_sub(3)).collect();
-    format!("{kept}...")
-}
-
 /// Format tool calls for inclusion in assertion error messages.
 pub(crate) fn format_tool_calls(calls: &[ToolCall]) -> String {
     if calls.is_empty() {
@@ -1179,7 +1169,7 @@ pub(crate) fn format_tool_calls(calls: &[ToolCall]) -> String {
             .or_else(|| call.params.get("command"))
             .or_else(|| call.params.get("pattern"))
             .and_then(|v| v.as_str())
-            .map(|s| truncate_chars(s, 50))
+            .map(|s| crate::fmt::truncate_chars(s, 50))
             .unwrap_or_else(|| "...".to_string());
         output.push_str(&format!(
             "    {}. {} {{ {} }}\n",

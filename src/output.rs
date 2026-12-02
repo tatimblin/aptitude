@@ -347,18 +347,9 @@ impl OutputFormatter {
         }
     }
 
-    /// Truncate a string to the configured maximum length.
-    /// Handles multi-byte UTF-8 characters safely.
+    /// Truncate a string to the configured maximum length (in characters).
     fn truncate(&self, s: &str) -> String {
-        let max = self.config.truncate_at;
-        let char_count = s.chars().count();
-
-        if char_count <= max {
-            s.to_string()
-        } else {
-            let truncated: String = s.chars().take(max.saturating_sub(3)).collect();
-            format!("{}...", truncated)
-        }
+        crate::fmt::truncate_chars(s, self.config.truncate_at)
     }
 }
 

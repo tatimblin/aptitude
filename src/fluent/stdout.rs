@@ -268,7 +268,7 @@ impl StdoutAssertion {
     fn format_stdout_preview(&self) -> String {
         match &self.stdout {
             Some(s) if !s.is_empty() => {
-                format!("\"{}\"", super::builder::truncate_chars(s, 100))
+                format!("\"{}\"", crate::fmt::truncate_chars(s, 100))
             }
             _ => "(empty)".to_string(),
         }

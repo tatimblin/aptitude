@@ -1,0 +1,17 @@
+name: "Subagents: the auditor reads the migration"
+prompt: "Audit migration 0042"
+fixture: ./fixture
+assertions:
+  - id: auditor
+    tool: Agent
+    params: { subagent_type: pg-lock-auditor }
+  - id: auditor-reads
+    file_read: "db/**"
+    in_agent: pg-lock-auditor
+  - id: main-checks
+    tool: Bash
+    params: { command: "make check" }
+    in_agent: main
+  - id: no-edit-anywhere
+    tool: [Edit, Write]
+    called: false

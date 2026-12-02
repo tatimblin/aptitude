@@ -392,20 +392,8 @@ fn has_script_ext(s: &str) -> bool {
 
 /// Lexically join `rel` onto repo-relative `base`; `None` if it escapes the repo.
 pub(crate) fn join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for c in base.join(rel).components() {
-        match c {
-            Component::Normal(p) => out.push(p),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(out)
+    let (p, above) = crate::paths::lexical(&base.join(rel));
+    (above == 0 && p.components().all(|c| matches!(c, Component::Normal(_)))).then_some(p)
 }
 
 /// A shell command line as the simple commands it runs ([`Script::parts`]; backticks are

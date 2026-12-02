@@ -533,20 +533,10 @@ pub fn repo_relative(root: &Path, cwd: &Path, p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Lexically drop `.` and resolve `..` components.
+/// Lexically drop `.` and resolve `..` components ([`crate::paths::lexical`]; a `..` above
+/// the start is dropped).
 fn normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    crate::paths::lexical(p).0
 }
 
 fn list_items(items: &[&Item]) -> String {

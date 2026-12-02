@@ -7,7 +7,7 @@
 //! `/tmp` ↔ `/private/tmp` aliases, so a workdir given in either form matches
 //! paths reported in the other.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Every string form of `workdir` worth comparing against: as given, its
 /// canonical form (if it exists), and the `/private` alias of each.
@@ -88,27 +88,41 @@ pub fn relativize(path: &str, workdir: &Path) -> Option<String> {
 /// assert_eq!(normalize_lexical("/.."), "/");
 /// ```
 pub fn normalize_lexical(path: &str) -> String {
-    let absolute = path.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => match parts.last() {
-                Some(&last) if last != ".." => {
-                    parts.pop();
+    let (p, above) = lexical(Path::new(path));
+    let p = p.to_string_lossy();
+    if path.starts_with('/') {
+        return p.into_owned();
+    }
+    let mut parts = vec![".."; above];
+    if !p.is_empty() {
+        parts.push(&p);
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// `p` with `.` dropped and each `..` resolved against the component before it, lexically
+/// (symlinks are not followed), and the number of `..` that had nothing to resolve against
+/// (above the start of a relative path, or the root of an absolute one). Those are left out
+/// of the path; each caller decides what climbing above the start means.
+pub fn lexical(p: &Path) -> (PathBuf, usize) {
+    let mut out = PathBuf::new();
+    let mut above = 0;
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    above += 1;
                 }
-                _ if absolute => {}
-                _ => parts.push(".."),
-            },
-            c => parts.push(c),
+            }
+            c => out.push(c),
         }
     }
-    let joined = parts.join("/");
-    match (absolute, joined.is_empty()) {
-        (true, _) => format!("/{joined}"),
-        (false, true) => ".".to_string(),
-        (false, false) => joined,
-    }
+    (out, above)
 }
 
 /// [`relativize`] against precomputed [`workdir_forms`]. `path` is lexically

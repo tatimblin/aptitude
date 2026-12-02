@@ -68,23 +68,16 @@ impl Refs {
     }
 }
 
+/// `rel` (a `#fragment` and trailing `/` dropped; a leading `/` is relative too) joined onto
+/// `base`; `None` if empty or it climbs above `base`'s start.
 fn join_rel(base: &Path, rel: &str) -> Option<String> {
     let rel = rel.trim_end_matches('/');
     let rel = rel.split('#').next().unwrap_or(rel);
     if rel.is_empty() {
         return None;
     }
-    let mut out: Vec<String> = base.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    for part in rel.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                out.pop()?;
-            }
-            p => out.push(p.to_string()),
-        }
-    }
-    Some(out.join("/"))
+    let (p, above) = crate::paths::lexical(&base.join(rel.trim_start_matches('/')));
+    (above == 0).then(|| p.to_string_lossy().into_owned())
 }
 
 /// A template path ref (`rules/proposed/YYYY-MM-DD.xml`, `scripts/<name>.py`, `a/{x}.md`,
@@ -283,20 +276,9 @@ fn ref_names(value: &str, bases: &[&Path], target: &Path) -> bool {
     if v.is_empty() {
         return false;
     }
-    let norm = |p: PathBuf| -> PathBuf {
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                c => out.push(c),
-            }
-        }
-        out
-    };
-    std::iter::once(PathBuf::from(v)).chain(bases.iter().map(|b| b.join(v))).any(|c| norm(c) == target)
+    std::iter::once(PathBuf::from(v))
+        .chain(bases.iter().map(|b| b.join(v)))
+        .any(|c| crate::paths::lexical(&c).0 == target)
 }
 
 /// Static edges (no session logs): each of skill `sd`'s `files` under the first reference line

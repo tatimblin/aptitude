@@ -67,21 +67,22 @@ pub fn run(args: &LintArgs) -> anyhow::Result<i32> {
 
     let cwd = std::env::current_dir()?;
     let root = lint_root(&args.paths, &cwd);
-    let (cfg, cfg_path) = LintConfig::discover(&root)?;
-    let scfg = super::steering_config(&root, &cfg.steering);
+    let config = crate::config::Config::find(&root)?;
+    let (cfg, cfg_path) = (LintConfig::from(&config), config.file());
+    let scfg = config.steering_config(&root);
     let model = crate::steering::build(&root, &scfg)?;
-    let coverage = compute_coverage(&root, &model, coverage_on(&cfg, cfg_path.as_deref(), &root, &args.rule));
+    let coverage = compute_coverage(&root, &config, &model, coverage_on(&cfg, cfg_path, &root, &args.rule));
     let base = match &args.base {
         Some(rev) => Some(crate::lint::diff::build_base(&root, rev, &scfg)?),
         None => None,
     };
     let mut result =
-        engine::lint_against(&model, base.as_ref().map(|(_, m)| m), &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
+        engine::lint_against(&model, base.as_ref().map(|(_, m)| m), &cfg, cfg_path, coverage.as_ref(), &args.rule)?;
     let keep = relative_paths(&args.paths, &cwd, &root);
     result.retain_paths(&keep);
     if let (Some((tree, base_model)), false) = (&base, args.all) {
         // The base lint runs every rule the head lint does, script rules included.
-        let mut before = engine::lint(base_model, &cfg, cfg_path.as_deref(), coverage.as_ref(), &args.rule)?;
+        let mut before = engine::lint(base_model, &cfg, cfg_path, coverage.as_ref(), &args.rule)?;
         let mut base_model = base_model.clone();
         crate::lint::baseline::remap(&mut base_model, &mut before.diagnostics, &crate::lint::baseline::renames(&root, &tree.sha));
         let diff = crate::lint::diff::match_items(&base_model, &model);
@@ -207,11 +208,11 @@ fn coverage_on(cfg: &LintConfig, cfg_path: Option<&Path>, root: &Path, only: &[S
 /// fail to load are reported on stderr only when `report` (the `coverage` rule is on).
 fn compute_coverage(
     root: &std::path::Path,
+    config: &crate::config::Config,
     model: &crate::steering::SteeringModel,
     report: bool,
 ) -> Option<crate::steering::Coverage> {
-    let config = crate::config::Config::discover(root).map(|(c, _)| c).unwrap_or_default();
-    match crate::experiment::coverage::build(root, &config, model) {
+    match crate::experiment::coverage::build(root, config, model) {
         Ok((coverage, warnings)) => {
             for w in warnings.iter().filter(|_| report) {
                 eprintln!("aptitude lint: coverage: {w}");
@@ -277,7 +278,7 @@ mod tests {
         )
         .unwrap();
         let cfg = LintConfig::default();
-        let scfg = crate::cli::steering_config(&root, &cfg.steering);
+        let scfg = crate::config::Config::find(&root).unwrap().steering_config(&root);
         let model = crate::steering::build(&root, &scfg).unwrap();
         assert!(model.source(Path::new("CLAUDE.md")).is_some());
         assert!(model.source(Path::new("tests/a/fixture/CLAUDE.md")).is_none(), "a fixture is test data");

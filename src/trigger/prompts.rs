@@ -110,7 +110,7 @@ mod tests {
     fn reads_the_configured_location() {
         let root = fixture_root();
         let skill = super::super::skills::load_skill(&root.join(".claude/skills/demo-greeter"), &root).unwrap();
-        let loc = PromptsLocation::new(&root, crate::lint::config::DEFAULT_PROMPTS_TEMPLATE);
+        let loc = PromptsLocation::new(&root, crate::config::DEFAULT_PROMPTS_TEMPLATE);
         assert_eq!(loc.existing(&skill), Some(root.join("tests/greeter/triggers.yaml")));
         let p = load_prompts(&skill, &loc).unwrap();
         assert_eq!(p.should.len(), 2);
@@ -127,7 +127,7 @@ mod tests {
     fn missing_prompts_file_names_the_path() {
         let root = fixture_root();
         let skill = super::super::skills::load_skill(&root.join("skills/dir-named"), &root).unwrap();
-        let loc = PromptsLocation::new(&root, crate::lint::config::DEFAULT_PROMPTS_TEMPLATE);
+        let loc = PromptsLocation::new(&root, crate::config::DEFAULT_PROMPTS_TEMPLATE);
         let err = load_prompts(&skill, &loc).unwrap_err().to_string();
         assert!(err.contains("tests/dir-named/triggers.yaml"), "{err}");
     }

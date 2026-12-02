@@ -367,7 +367,7 @@ fn build_plan(ctx: &RunContext, sel: &Selected) -> Result<RunPlan> {
                 &skill.name,
                 prompts.len(),
                 tplan.runs,
-                g.ctx.cfg.confirm_runs,
+                g.ctx.trigger().confirm_runs,
                 args.model.as_deref(),
             );
             row.reused = reused;
@@ -431,7 +431,7 @@ fn execute_selection(ctx: &RunContext, mut sel: Selected, header: Option<String>
             .filter(|r| g.files.iter().any(|f| f.skill.name == r.name))
             .map(|r| r.runs)
             .sum();
-        g.ctx.cfg.max_runs = u32::try_from(first + left).unwrap_or(u32::MAX);
+        g.ctx.config.trigger.max_runs = u32::try_from(first + left).unwrap_or(u32::MAX);
         let settings = trigger_settings(args, &g.config, &g.ctx.root);
         let o = triggers::run(&g.ctx, &g.files, &settings, &LiveTriggerRunner)?;
         outcome = Some(match outcome {
@@ -555,9 +555,14 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
     let cwd = std::env::current_dir()?;
     let start = args.path.first().map(|p| cwd.join(p)).unwrap_or_else(|| cwd.clone());
     let root = project_root_of(&start);
-    let (lint_cfg, cfg_path) = crate::lint::LintConfig::discover(&root)?;
-    let (config, _) = load_or_discover_config(&root, args.config.as_deref())?;
-    let model = crate::steering::build(&root, &crate::cli::steering_config(&root, &lint_cfg.steering))?;
+    // `prune:`, `steering:` and `stats:` come from the project's file; the run settings from
+    // `--config` when given.
+    let project = Config::find(&root)?;
+    let config = match args.config.as_deref() {
+        Some(path) => Config::load(path)?.0,
+        None => project.clone(),
+    };
+    let model = crate::steering::build(&root, &project.steering_config(&root))?;
     let item = variant::resolve_target(&model, &root, &cwd, target)?;
     let selection = match args.path.first() {
         None => variant::Selection::Covering,
@@ -575,10 +580,10 @@ fn run_without(args: &RunArgs, target: &str) -> Result<i32> {
         }
     };
     let opts = variant::VariantOptions {
-        runs: args.runs.unwrap_or(lint_cfg.prune.runs),
+        runs: args.runs.unwrap_or(project.prune.runs),
         cli: args.settings(),
         config: config.clone(),
-        stats: crate::stats::StatsConfig::load(cfg_path.as_deref())?,
+        stats: crate::stats::StatsConfig::load(project.file())?,
         persist: config.ledger,
         selection,
     };

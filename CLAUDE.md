@@ -123,8 +123,11 @@ assertions are written against canonical names regardless of which agent produce
   `tool_use_id` into `ToolOutcome` (`Success`/`Error`/`Denied`), and loads
   `<session>/subagents/agent-*.jsonl` (+ `.meta.json`) tagging calls with `AgentRef`.
   `parse_line_internal` is reused by the streaming module.
-- **config.rs** — Loads/discovers `.aptitude.yaml` (test glob pattern, recursion, excludes, and a
-  `defaults:` block of `RunSettings`). Defaults are embedded at compile time from
+- **config.rs** — The one reader of `.aptitude.yaml`: `Config` (`Config::find`, loaded once and
+  passed down) holds every key: discovery (pattern, recursion, excludes), the run side
+  (`defaults:` of `RunSettings`, `ledger`, `run:` incl. `cache_ttl`, `prune:`, `trigger:`) and
+  the lint side (`extends`, `rules`, `steering`; `lint::LintConfig` is built from it), plus
+  `steering_config` (steering minus test fixtures). Defaults are embedded at compile time from
   `default.aptitude.yaml`. `RunSettings::resolve` implements the option precedence.
 - **discovery.rs** — Walks a directory (via `walkdir`) applying the config's pattern/excludes to
   find test files.
@@ -170,7 +173,7 @@ assertions are written against canonical names regardless of which agent produce
   the hot-line share (traced / ties / no match).
 - **cli/** — `lint`, `profile`, `run.rs` (`run` and `analyze`: `RunArgs` → `RunOptions`, test/trigger
   selection, `TestReport` rendering as text or `--json`; the steering modes it calls live in `run/`), `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
-  `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
+  `originalFile`, never runs script rules, exits 0 on any error).
 
 Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.
 

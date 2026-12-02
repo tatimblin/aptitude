@@ -193,7 +193,7 @@ pub fn execute_test_with_options(
     let config = ExecutionConfig::new()
         .with_working_dir(workdir.clone())
         .with_options(options)
-        .with_env(crate::agents::CacheTtl::discover(&test_dir)?.env());
+        .with_env(opts.config.cache_ttl()?.env());
 
     let run = run_agent(&harness, agent_type, &prompt, config, &workdir, workspace.is_some(), opts)?;
     let usage = run.session_log_path.as_deref().and_then(crate::ledger::Usage::from_session);

@@ -223,9 +223,9 @@ impl<'a> LedgerCtx<'a> {
     fn new(plan: &TriggerPlan, opts: &'a TriggerRunOptions, keys: HashMap<PromptId, String>) -> Option<Self> {
         let target = opts.ledger.as_ref()?;
         let root = &target.root;
-        let loc = crate::lint::LintConfig::discover(root)
+        let loc = crate::config::Config::find(root)
             .ok()
-            .map(|(cfg, p)| super::PromptsLocation::from_config(p.as_deref(), root, &cfg.trigger.prompts));
+            .map(|cfg| super::PromptsLocation::from_config(cfg.file(), root, &cfg.trigger.prompts));
         let test_paths = plan
             .skills
             .iter()

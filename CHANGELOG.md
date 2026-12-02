@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `.aptitude.yaml` is read by one config loader. A key with an invalid value now fails every command that reads the config, with the same error text. Before, some commands ignored keys they didn't use (for example `lint` ignored a bad `recursive`).
+- `cache_ttl` for a test run comes from the run's config, which `--config` can override. A nested `.aptitude.yaml` next to a test no longer sets it.
+
 ## 0.6.0
 
 aptitude now covers agent steering (CLAUDE.md, rules, skills, settings) with three verbs:

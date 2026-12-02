@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::markdown::{Block, Fence};
+use super::markdown::{Block, Fence, SHELL_LANGS};
+use crate::command::Script;
 use super::model::{Qualifier, Ref, RefKind, Resolved};
 
 /// Common CLIs recognized as commands in inline spans and untyped fences.
@@ -101,18 +102,11 @@ pub(crate) const INTERPRETERS: &[&str] = &[
     "ts-node",
 ];
 
-/// Fence languages whose lines are shell commands.
-pub(crate) const SHELL_LANGS: &[&str] = &[
-    "bash",
-    "sh",
-    "shell",
-    "zsh",
-    "console",
-    "shell-session",
-    "terminal",
-    "fish",
-    "shellsession",
-];
+/// Whether a fence of language `lang` holds shell command lines: [`SHELL_LANGS`], plus
+/// `fish` (refs only: `needs-approval` and prescription do not read fish fences).
+fn is_shell_lang(lang: &str) -> bool {
+    SHELL_LANGS.contains(&lang) || lang == "fish"
+}
 
 /// File extensions that make a token look like a file.
 const KNOWN_EXTS: &[&str] = &[
@@ -414,58 +408,22 @@ pub(crate) fn join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Split a shell command line into segments (on `&&`, `||`, `;`, `|`) of unquoted words.
-/// Stops at an unquoted `#` comment.
+/// A shell command line as the simple commands it runs ([`Script::parts`]; backticks are
+/// not opened, they quote code in prose), each as its unquoted words and redirect targets in
+/// order. Comments and redirect operators are dropped.
 pub(crate) fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
-    let mut segs = vec![Vec::new()];
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
-    let flush = |segs: &mut Vec<Vec<String>>, word: &mut String, in_word: &mut bool| {
-        if *in_word {
-            segs.last_mut().unwrap().push(std::mem::take(word));
-            *in_word = false;
-        }
-    };
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else {
-                word.push(c);
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' => {
-                quote = Some(c);
-                in_word = true;
-            }
-            '#' if !in_word => break,
-            c if c.is_whitespace() => flush(&mut segs, &mut word, &mut in_word),
-            ';' | '|' | '&' | '(' | ')' => {
-                flush(&mut segs, &mut word, &mut in_word);
-                while matches!(chars.peek(), Some('|') | Some('&')) {
-                    chars.next();
-                }
-                segs.push(Vec::new());
-            }
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    word.push(n);
-                    in_word = true;
-                }
-            }
-            _ => {
-                word.push(c);
-                in_word = true;
-            }
-        }
-    }
-    flush(&mut segs, &mut word, &mut in_word);
-    segs.retain(|s| !s.is_empty());
-    segs
+    Script::parse(cmd)
+        .parts
+        .iter()
+        .filter(|p| !p.in_backticks())
+        .map(|p| {
+            let mut toks: Vec<&crate::command::Word> =
+                p.all_words().chain(p.redirects.iter().filter_map(|r| r.target.as_ref())).collect();
+            toks.sort_by_key(|w| w.span.start);
+            toks.into_iter().map(|w| w.text.clone()).collect::<Vec<String>>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub(crate) fn is_env_assignment(w: &str) -> bool {
@@ -615,8 +573,7 @@ impl Resolver {
             match &line.fence {
                 Fence::Delim => continued = false,
                 Fence::Inside(lang) => {
-                    let shell = SHELL_LANGS.contains(&lang.as_str());
-                    if !shell && !lang.is_empty() {
+                    if !is_shell_lang(lang) {
                         continue;
                     }
                     let mut t = line.text.trim();

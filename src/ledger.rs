@@ -333,22 +333,15 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Weights relative to one uncached input token, in field order: input 1, cache read
-    /// (the default; [`cache_read_weight`] has the price by model), 5m cache write 1.25, 1h
-    /// cache write 2, output 5.
-    pub const WEIGHTS: [f64; 5] = [1.0, 0.1, 1.25, 2.0, 5.0];
-
     fn parts(&self) -> [u64; 5] {
         [self.input, self.cache_read, self.cache_write_5m, self.cache_write_1h, self.output]
     }
 
     /// Weighted tokens (input-token equivalents) for `model_id`: each kind times its
-    /// [`Usage::WEIGHTS`] entry, with the cache-read weight of the model from
-    /// [`cache_read_weight`], rounded. The one weighting every token number uses: per-run
-    /// lines, trigger reports, plan estimates, `--stats`.
+    /// [`PRICES`] weight at that model, rounded. The one weighting every token number uses:
+    /// per-run lines, trigger reports, plan estimates, `--stats`.
     pub fn weighted(&self, model_id: Option<&str>) -> u64 {
-        let mut w = Self::WEIGHTS;
-        w[1] = cache_read_weight(model_id).0;
+        let w = PRICES.weights(model_id);
         self.parts().iter().zip(w).map(|(n, w)| *n as f64 * w).sum::<f64>().round() as u64
     }
 
@@ -397,30 +390,65 @@ impl Usage {
     }
 }
 
-/// Cache-read price relative to uncached input, by model id (matched by substring, first
-/// match wins). Anthropic pricing, checked 2026-12-01. Cache writes (1.25x 5m, 2x 1h) and
-/// output (5x) are the same for all of these. Haiku 5.5 is not listed: its cache-read price
-/// was not known, so it gets the default 0.1.
-pub const CACHE_READ_WEIGHTS: &[(&str, f64)] = &[
-    ("fable-5-1", 0.025),
-    ("fable-5-2", 0.025),
-    ("mythos-5-1", 0.025),
-    ("mythos-5-2", 0.025),
-    ("sonnet-5-5", 0.05),
-    ("opus-5-5", 0.05),
-    ("sonnet-5", 0.1),
-    ("opus-5", 0.1),
-    ("sonnet-4", 0.1),
-    ("opus-4", 0.1),
-    ("haiku-4-5", 0.1),
-];
+/// Token prices relative to one uncached input token. Only the cache-read price differs by
+/// model; [`PRICES`] is the one table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceTable {
+    /// Uncached input.
+    pub input: f64,
+    /// Cache write with the 5-minute TTL.
+    pub cache_write_5m: f64,
+    /// Cache write with the 1-hour TTL.
+    pub cache_write_1h: f64,
+    /// Output (thinking included).
+    pub output: f64,
+    /// Cache read for models not in `cache_read` (and an unknown model).
+    pub cache_read_default: f64,
+    /// Cache read by model id substring, first match wins.
+    pub cache_read: &'static [(&'static str, f64)],
+}
 
-/// The cache-read weight of `model_id` and whether it is listed in [`CACHE_READ_WEIGHTS`];
-/// unknown models (and `None`) get 0.1.
+/// Anthropic pricing, checked 2026-12-01. Cache writes (1.25x 5m, 2x 1h) and output (5x)
+/// are the same for every listed model. Haiku 5.5 is not listed: its cache-read price was
+/// not known, so it gets the default 0.1.
+pub const PRICES: PriceTable = PriceTable {
+    input: 1.0,
+    cache_write_5m: 1.25,
+    cache_write_1h: 2.0,
+    output: 5.0,
+    cache_read_default: 0.1,
+    cache_read: &[
+        ("fable-5-1", 0.025),
+        ("fable-5-2", 0.025),
+        ("mythos-5-1", 0.025),
+        ("mythos-5-2", 0.025),
+        ("sonnet-5-5", 0.05),
+        ("opus-5-5", 0.05),
+        ("sonnet-5", 0.1),
+        ("opus-5", 0.1),
+        ("sonnet-4", 0.1),
+        ("opus-4", 0.1),
+        ("haiku-4-5", 0.1),
+    ],
+};
+
+impl PriceTable {
+    /// The cache-read weight of `model_id` and whether the model is listed.
+    pub fn cache_read_weight(&self, model_id: Option<&str>) -> (f64, bool) {
+        model_id
+            .and_then(|m| self.cache_read.iter().find(|(p, _)| m.contains(p)))
+            .map_or((self.cache_read_default, false), |(_, w)| (*w, true))
+    }
+
+    /// Weights in [`Usage`] field order: input, cache read, 5m write, 1h write, output.
+    pub fn weights(&self, model_id: Option<&str>) -> [f64; 5] {
+        [self.input, self.cache_read_weight(model_id).0, self.cache_write_5m, self.cache_write_1h, self.output]
+    }
+}
+
+/// [`PriceTable::cache_read_weight`] of [`PRICES`]; unknown models (and `None`) get 0.1.
 pub fn cache_read_weight(model_id: Option<&str>) -> (f64, bool) {
-    model_id
-        .and_then(|m| CACHE_READ_WEIGHTS.iter().find(|(p, _)| m.contains(p)))
-        .map_or((Usage::WEIGHTS[1], false), |(_, w)| (*w, true))
+    PRICES.cache_read_weight(model_id)
 }
 
 /// The model a weighting was priced at: its id, `<id>, not in the price table` (priced at
@@ -728,17 +756,31 @@ mod tests {
     }
 
     #[test]
-    fn cache_read_weight_by_model() {
-        assert_eq!(cache_read_weight(Some("claude-sonnet-5-5")), (0.05, true));
-        assert_eq!(cache_read_weight(Some("claude-opus-5-5-20261101")), (0.05, true));
-        assert_eq!(cache_read_weight(Some("claude-fable-5-2")), (0.025, true));
-        assert_eq!(cache_read_weight(Some("claude-sonnet-5")), (0.1, true));
-        assert_eq!(cache_read_weight(Some("claude-haiku-4-5")), (0.1, true));
-        assert_eq!(cache_read_weight(Some("claude-haiku-5-5")), (0.1, false));
-        assert_eq!(cache_read_weight(None), (0.1, false));
-        let u = Usage { input: 100, cache_read: 10_000, output: 10, ..Default::default() };
-        assert_eq!(u.weighted(None), 100 + 1000 + 50);
-        assert_eq!(u.weighted(Some("claude-sonnet-5-5")), 100 + 500 + 50);
+    fn prices_by_model_family() {
+        let u = Usage { input: 100, cache_read: 10_000, cache_write_5m: 40, cache_write_1h: 10, output: 10 };
+        // input 100 + writes 50 + 20 + output 50 = 220, plus cache reads at the family's weight.
+        let at = |m: Option<&str>| u.weighted(m);
+        // Sonnet / Opus 5.5: 0.05.
+        for m in ["claude-sonnet-5-5", "claude-opus-5-5-20261101"] {
+            assert_eq!(cache_read_weight(Some(m)), (0.05, true), "{m}");
+            assert_eq!(at(Some(m)), 220 + 500, "{m}");
+        }
+        // Fable / Mythos 5.1 and 5.2: 0.025.
+        for m in ["claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2"] {
+            assert_eq!(cache_read_weight(Some(m)), (0.025, true), "{m}");
+            assert_eq!(at(Some(m)), 220 + 250, "{m}");
+        }
+        // Older listed models: 0.1.
+        for m in ["claude-sonnet-5", "claude-opus-5", "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"] {
+            assert_eq!(cache_read_weight(Some(m)), (0.1, true), "{m}");
+            assert_eq!(at(Some(m)), 220 + 1000, "{m}");
+        }
+        // Unknown models and Haiku 5.5 (price not known): the default 0.1, unlisted.
+        for m in [Some("claude-haiku-5-5"), Some("gpt-x"), None] {
+            assert_eq!(cache_read_weight(m), (0.1, false), "{m:?}");
+            assert_eq!(at(m), 220 + 1000, "{m:?}");
+        }
+        assert_eq!(PRICES.weights(None), [1.0, 0.1, 1.25, 2.0, 5.0]);
         assert_eq!(price_label(Some("claude-haiku-5-5")), "claude-haiku-5-5, not in the price table");
         assert_eq!(price_label(None), "unknown model");
     }

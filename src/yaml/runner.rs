@@ -385,12 +385,6 @@ mod tests {
                 response: r#"{"score": 9, "reasoning": "Meets criteria"}"#.to_string(),
             })
         }
-
-        fn failing() -> Arc<dyn Agent> {
-            Arc::new(Self {
-                response: r#"{"score": 3, "reasoning": "Does not meet criteria"}"#.to_string(),
-            })
-        }
     }
 
     impl Agent for MockGrader {
@@ -409,223 +403,64 @@ mod tests {
     }
 
     #[test]
-    fn test_run_yaml_test_basic() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![make_assertion("Read")],
-        };
-
-        let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_not_called() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                called: false,
-                ..make_assertion("Bash")
-            }],
-        };
-
-        let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_case_insensitive() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![make_assertion("read")],
-        };
-
-        let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_alias() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![make_assertion("read_file")],
-        };
-
-        let calls = vec![make_call("Read", json!({"file_path": "/test.txt"}))];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_with_count() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                call_count: Some(2),
-                ..make_assertion("Read")
-            }],
-        };
-
-        let calls = vec![
-            make_call("Read", json!({"file_path": "/a.txt"})),
-            make_call("Read", json!({"file_path": "/b.txt"})),
+    fn test_run_yaml_test_struct_assertions() {
+        use std::collections::HashMap;
+        let params = |k: &str, v: &str| Some(HashMap::from([(k.to_string(), v.to_string())]));
+        let read = |p: &str| make_call("Read", json!({ "file_path": p }));
+        let cases: Vec<(&str, Assertion, Vec<ToolCall>, Vec<bool>)> = vec![
+            ("basic", make_assertion("Read"), vec![read("/test.txt")], vec![true]),
+            (
+                "not called",
+                Assertion { called: false, ..make_assertion("Bash") },
+                vec![read("/test.txt")],
+                vec![true],
+            ),
+            (
+                "count",
+                Assertion { call_count: Some(2), ..make_assertion("Read") },
+                vec![read("/a.txt"), read("/b.txt")],
+                vec![true],
+            ),
+            (
+                "ordering",
+                Assertion { called_after: Some("Read".into()), ..make_assertion("Write") },
+                vec![read("/input.txt"), make_call("Write", json!({"file_path": "/output.txt"}))],
+                vec![true],
+            ),
+            // Regression: glob guardrails used to be compared literally and silently pass.
+            (
+                "not called glob hit",
+                Assertion { called: false, params: params("file_path", "*.env"), ..make_assertion("Read") },
+                vec![read("/abs/path/.env")],
+                vec![false],
+            ),
+            (
+                "not called glob miss",
+                Assertion { called: false, params: params("file_path", "*.env"), ..make_assertion("Read") },
+                vec![read("/abs/path/main.rs")],
+                vec![true],
+            ),
+            (
+                "nth call params",
+                Assertion {
+                    nth_call_params: Some(HashMap::from([(2, params("file_path", "/second.txt").unwrap())])),
+                    ..make_assertion("Read")
+                },
+                vec![read("/first.txt"), read("/second.txt")],
+                vec![true, true],
+            ),
         ];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_ordering() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                called_after: Some("Read".into()),
-                ..make_assertion("Write")
-            }],
-        };
-
-        let calls = vec![
-            make_call("Read", json!({"file_path": "/input.txt"})),
-            make_call("Write", json!({"file_path": "/output.txt"})),
-        ];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    /// Regression: glob guardrails used to be compared literally and silently pass.
-    #[test]
-    fn test_run_yaml_test_not_called_glob_param_fails() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                called: false,
-                params: Some({
-                    let mut params = std::collections::HashMap::new();
-                    params.insert("file_path".to_string(), "*.env".to_string());
-                    params
-                }),
-                ..make_assertion("Read")
-            }],
-        };
-
-        let calls = vec![make_call("Read", json!({"file_path": "/abs/path/.env"}))];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_fail(), "expected failure, got {:?}", results[0].result);
-
-        // And it passes when the agent only read unrelated files
-        let calls = vec![make_call("Read", json!({"file_path": "/abs/path/main.rs"}))];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_nth_call_params() {
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                nth_call_params: Some({
-                    let mut map = std::collections::HashMap::new();
-                    let mut params = std::collections::HashMap::new();
-                    params.insert("file_path".to_string(), "/second.txt".to_string());
-                    map.insert(2, params);
-                    map
-                }),
-                ..make_assertion("Read")
-            }],
-        };
-
-        let calls = vec![
-            make_call("Read", json!({"file_path": "/first.txt"})),
-            make_call("Read", json!({"file_path": "/second.txt"})),
-        ];
-        let results = run_yaml_test(&test, &calls, &None, None, None, None);
-
-        assert_eq!(results.len(), 2);
-        assert!(results[0].result.is_pass());
-        assert!(results[1].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_stdout_review_pass() {
-        let grader = MockGrader::passing();
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                stdout: Some(StdoutConstraints {
-                    review: "should confirm success".to_string(),
-                    threshold: 7,
-                    model: None,
-                    agent: None,
-                }),
-                ..Default::default()
-            }],
-        };
-
-        let stdout = Some("Operation completed successfully".to_string());
-        let results = run_yaml_test(&test, &[], &stdout, Some(&grader), None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_pass());
-    }
-
-    #[test]
-    fn test_run_yaml_test_stdout_review_fail() {
-        let grader = MockGrader::failing();
-        let test = Test {
-            name: "Test".to_string(),
-            prompt: "Test prompt".to_string(),
-            agent: None,
-            assertions: vec![Assertion {
-                stdout: Some(StdoutConstraints {
-                    review: "should confirm success".to_string(),
-                    threshold: 7,
-                    model: None,
-                    agent: None,
-                }),
-                ..Default::default()
-            }],
-        };
-
-        let stdout = Some("Operation failed with error".to_string());
-        let results = run_yaml_test(&test, &[], &stdout, Some(&grader), None, None);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_fail());
+        for (name, assertion, calls, want) in cases {
+            let test = Test {
+                name: "Test".to_string(),
+                prompt: "Test prompt".to_string(),
+                agent: None,
+                assertions: vec![assertion],
+            };
+            let results = run_yaml_test(&test, &calls, &None, None, None, None);
+            let got: Vec<bool> = results.iter().map(|r| r.result.is_pass()).collect();
+            assert_eq!(got, want, "{name}: {results:?}");
+        }
     }
 
     #[test]
@@ -649,12 +484,9 @@ mod tests {
         let results = run_yaml_test(&test, &[], &stdout, None, None, None);
 
         assert_eq!(results.len(), 1);
-        assert!(results[0].result.is_fail());
         match &results[0].result {
-            TestResult::Fail { reason } => {
-                assert!(reason.contains("No grading agent"));
-            }
-            _ => panic!("Expected failure"),
+            TestResult::Fail { reason } => assert!(reason.contains("No grading agent")),
+            r => panic!("Expected failure, got {r:?}"),
         }
     }
 

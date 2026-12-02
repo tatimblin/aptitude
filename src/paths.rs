@@ -192,6 +192,9 @@ mod tests {
         assert_eq!(relativize("/w/proj/../proj2/x", wd), None);
         assert_eq!(normalize_lexical("a/./b/../../.."), "..");
         assert_eq!(normalize_lexical("./"), ".");
+        assert_eq!(normalize_lexical("a/../../b"), "../b");
+        assert_eq!(normalize_lexical("/a/../../b"), "/b");
+        assert_eq!(normalize_lexical("//a/./"), "/a");
     }
 
     #[test]

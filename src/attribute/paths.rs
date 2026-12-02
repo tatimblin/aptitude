@@ -329,3 +329,20 @@ pub fn static_edges(model: &SteeringModel, sd: &SkillDir, files: &[String]) -> B
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_rel_and_ref_names_above_the_start() {
+        assert_eq!(join_rel(Path::new("a"), "../x/").as_deref(), Some("x"));
+        assert_eq!(join_rel(Path::new("a"), "..").as_deref(), Some(""));
+        assert_eq!(join_rel(Path::new("a"), "/x#frag").as_deref(), Some("a/x"));
+        assert_eq!(join_rel(Path::new("a"), "../../x"), None, "escapes the repo");
+        // ref_names drops a `..` that climbs above the start.
+        assert!(ref_names("../x", &[Path::new("a")], Path::new("x")));
+        assert!(ref_names("../../x", &[], Path::new("x")));
+        assert!(!ref_names("../y", &[Path::new("a")], Path::new("x")));
+    }
+}

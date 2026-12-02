@@ -1591,6 +1591,13 @@ mod tests {
 
     const CLAUDE_MD: &str = "# slugkit\n\n- Use pnpm.\n- Write clean code.\n";
 
+    #[test]
+    fn normalize_drops_dotdot_above_the_start() {
+        assert_eq!(normalize(Path::new("/a/./b/../c")), Path::new("/a/c"));
+        assert_eq!(normalize(Path::new("/a/../../b")), Path::new("/b"));
+        assert_eq!(normalize(Path::new("../a/./b/..")), Path::new("a"));
+    }
+
     fn rec(passed: bool, asserts: &[(&str, bool)]) -> RunRecord {
         RunRecord {
             passed,

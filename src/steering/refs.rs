@@ -1197,6 +1197,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn join_rel_stays_inside_the_repo() {
+        assert_eq!(join_rel(Path::new("a/b"), "../c"), Some(PathBuf::from("a/c")));
+        assert_eq!(join_rel(Path::new("a"), "x/../.."), Some(PathBuf::new()));
+        assert_eq!(join_rel(Path::new("a"), "../../c"), None, "escapes the repo");
+        assert_eq!(join_rel(Path::new("a"), "/etc/x"), None, "absolute");
+    }
+
+    #[test]
     fn spans() {
         assert_eq!(
             inline_spans("a `x` b ``y ` z`` `unclosed"),

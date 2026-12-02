@@ -12,6 +12,9 @@
   - a quoted path with spaces is one word.
 - `cache_ttl` for a test run comes from the run's config, which `--config` can override. A nested `.aptitude.yaml` next to a test no longer sets it.
 
+### Fixed
+- A code fence inside a blockquote (`> ```bash`) is now read as code. Its lines are classified by the fence's language, without the `>` markers, so run evidence and `profile` can trace a command to them. `lint` doesn't check these fences yet.
+
 ## 0.6.0
 
 aptitude now covers agent steering (CLAUDE.md, rules, skills, settings) with three verbs:

@@ -543,6 +543,11 @@ pub fn reduce(mut s: Session, attr: &mut Attributor) -> Option<(Session, Vec<(St
     }
     s.base_dirs.retain(|id, _| keep_ids.contains(id));
     s.injected.retain(|id, _| keep_ids.contains(id));
+    s.injected_hash.retain(|id, _| keep_ids.contains(id));
+    // Texts: only the kept skills' bodies and the skill files the kept calls read.
+    let keep: std::collections::HashSet<u64> =
+        s.injected_hash.values().copied().chain(s.calls.iter().filter_map(|c| c.read_text.map(|r| r.1))).collect();
+    s.texts.retain(|h, _| keep.contains(h));
     s.loads.clear();
     s.listed.clear();
     s.test_path = None;

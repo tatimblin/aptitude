@@ -15,6 +15,7 @@ pub mod measure;
 pub mod pprof;
 pub mod render;
 pub mod session;
+pub mod versions;
 
 pub use measure::{Profile, VERSION};
 

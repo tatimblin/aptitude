@@ -41,7 +41,8 @@ findings (41 sessions: 12 yours, 29 runs)
   failed calls by steering line (162 failed calls in all):
     skills/local-routine/SKILL.md:70  5 denied in 4/41 sessions  `D=skills/local-routine; claude plugin …`
         [This Bash command contains multiple operations. The following part requires approval: …]
-    (older version of skills/refresh-calendar/SKILL.md)  5 denied in 3/41 sessions  `SKILL_DIR=…`
+    skills/refresh-calendar/SKILL.md:119  5 denied in 3/41 sessions (incl. 5 from older versions)  `SKILL_DIR=…`
+    skills/x/SKILL.md ## Resolving script paths (line removed since: `SKILL_DIR=/abs…`)  2 denied in 2/41 sessions  `SKILL_DIR=…`
   permission prompts you answered, by steering line (6 approved in all):
     skills/x/SKILL.md:30  4 prompts (approved once) in 2/41 sessions  `python3 scripts/x.py add`
   costliest always-loaded sections (weighted tokens):
@@ -66,11 +67,18 @@ findings (41 sessions: 12 yours, 29 runs)
   sections name the `run --without` command for their largest item.
 - **Skill files never opened**: files of an invoked skill that no invocation's turn opened.
 
-Older versions: line numbers are only meaningful against the text the session saw. A hit is
-placed on a line only when the session's copy of the file matches the working tree: the
-logged `instructions` / `nested_memory` content for loaded files, the injected body for
-SKILL.md (frontmatter stripped, `ARGUMENTS:` dropped). Otherwise it is counted under
-`(older version of <file>)`. Other skill files have no logged text and count as current.
+Older versions: line numbers are only meaningful against the text the session saw, so calls
+are matched against that text and each hit is mapped onto the working tree's file through a
+line diff. The text, best source first: the logged `instructions` / `nested_memory` content
+for loaded files, the injected body for SKILL.md (frontmatter stripped, `ARGUMENTS:`
+dropped), a successful `Read` result for a markdown file (a ranged read gives a slice); else
+git: a commit whose blob has the logged content's hash, or, when nothing was logged and the
+file was modified after the session began, the file at the newest commit before it began (an
+inference: `via_git_time` in `--json`). A line unchanged since lands on its current line, and
+the count says `(incl. N from older versions)`. A line changed or deleted since never lands
+on a current line: it is named as `(line removed since: `<old line>`)` under its nearest
+enclosing heading that survives. A version whose text is unknown is counted under
+`(older version of <file>)`.
 
 Each list shows its top 5 (by calls, then sessions); `--files` prints all of them before the
 file table, and `--json` has them all under `findings`.
@@ -112,8 +120,10 @@ invocations` (skill files). With logs, all findings come first.
 `--json` prints the summary above (sources, skills, skill files, totals, session counts),
 not the item model. With logs it adds `hot_lines`: `{considered, traced, ties, no_match}`,
 and `findings`: `{sessions, failed_calls, failures, prompted_calls, prompts,
-costly_sections, unopened}`, each line entry with `path`, `line` (`null` for an older
-version), `calls`, `denied`, `errored`, `sessions`, `decided_by`, `example` and `reason`.
+costly_sections, unopened}`, each line entry with `path`, `line` (`null` for a removed line
+or an older version), `removed` (`{heading, heading_line, text}`, for a removed line),
+`calls`, `from_older`, `via_git_time` (when not 0), `denied`, `errored`, `sessions`,
+`decided_by`, `example` and `reason`.
 
 ## Other projects (`--installed`)
 
@@ -192,7 +202,10 @@ go tool pprof -list '^## Workflow$' profile.pb.gz                            # o
 
 In the web UI, VIEW › Source does the same for the current focus. Scripts have no items:
 their tokens are spread over their lines on the file frame. Hot lines and reads sit on their
-exact line.
+exact line, mapped from the version the session saw (see Older versions above); a hit on a
+line removed since sits on a `(removed since)` frame under its nearest surviving heading, at
+the heading's line, and a hit from a version with unknown text on an `(older version)` frame
+under the file.
 
 **References.** A skill file reached through a reference is a child of that reference:
 `SKILL.md › ## Heading › → references/x.md › references/x.md › …`, where the `→` frame is at

@@ -1557,10 +1557,13 @@ mod tests {
         assert!(!super::super::render::text(&p).contains("hot lines"));
     }
 
-    /// `go tool pprof` reads the labels and sample types (needs Go).
+    /// `go tool pprof` reads the labels and sample types. Skipped (with a note) without Go.
     #[test]
-    #[ignore]
     fn go_tool_pprof_reads_it() {
+        if std::process::Command::new("go").arg("version").output().is_err() {
+            eprintln!("go_tool_pprof_reads_it: skipped, `go` is not on PATH");
+            return;
+        }
         let f = fx();
         let mut attrib = Attribution::default();
         attrib.lines.insert(("CLAUDE.md".into(), 3, "main".into()), LineHits { reads: 5, ..Default::default() });

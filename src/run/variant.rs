@@ -2349,38 +2349,4 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "{want} missing from {texts:?}");
         }
     }
-
-    /// Live: the filler line and the pnpm line of `tests/fixtures/prune` with haiku, 2 runs
-    /// per arm. Needs `claude` installed and logged in.
-    #[test]
-    #[ignore]
-    fn live_variant_fixture() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prune");
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("repo");
-        copy_dir(&src, &root);
-        let root = root.canonicalize().unwrap();
-        let (cfg, _) = Config::load(&root.join(".aptitude.yaml")).unwrap();
-        let m = crate::steering::build(&root, &cfg.steering).unwrap();
-        let filler = resolve_target(&m, &root, &root, "CLAUDE.md:4").unwrap().id.clone();
-        let pnpm = resolve_target(&m, &root, &root, "CLAUDE.md:3").unwrap().id.clone();
-        let o = VariantOptions { runs: cfg.prune.runs, persist: true, selection: Selection::Covering, ..opts(2) };
-        let runner = LiveRunner { config: Config::default() };
-        for id in [filler, pnpm] {
-            let r = measure(&m, &root, &id, &o, &runner, &|l| eprintln!("  {l}")).unwrap();
-            eprintln!("{}", render_text(&r));
-        }
-    }
-
-    fn copy_dir(from: &Path, to: &Path) {
-        for e in walkdir::WalkDir::new(from) {
-            let e = e.unwrap();
-            let dest = to.join(e.path().strip_prefix(from).unwrap());
-            if e.file_type().is_dir() {
-                std::fs::create_dir_all(&dest).unwrap();
-            } else {
-                std::fs::copy(e.path(), &dest).unwrap();
-            }
-        }
-    }
 }

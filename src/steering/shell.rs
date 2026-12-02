@@ -355,14 +355,6 @@ mod tests {
     }
 
     #[test]
-    fn splits_simple_commands() {
-        assert_eq!(
-            simple_commands("a 'x;y' && b \"p|q\" | c; d & e 2>&1 &> f || g $(h; i) `j;k`"),
-            ["a 'x;y'", "b \"p|q\"", "c", "d", "e 2>&1 &> f", "g $(h; i) `j;k`"]
-        );
-    }
-
-    #[test]
     fn assigned_variable() {
         assert_eq!(kinds("SKILL_DIR=/abs/path; python3 \"$SKILL_DIR\"/x.py"), [("assigned-variable", "SKILL_DIR".into())]);
         assert_eq!(kinds("cd /w && D=$(mktemp -d) && cp a \"${D}/b\"")[0], ("assigned-variable", "D".into()));

@@ -319,9 +319,13 @@ fn profile() {
         .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("runs."))
         .collect();
     files.sort();
+    // The combined profile in full; each arm's split file as a summary (the samples are the
+    // combined profile's, partitioned by the `arm` label).
     for f in files {
-        let _ = writeln!(dump, "=== {}", f.file_name().unwrap().to_string_lossy());
-        dump.push_str(&pprof_dump(&std::fs::read(&f).unwrap()));
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let _ = writeln!(dump, "=== {name}");
+        let gz = std::fs::read(&f).unwrap();
+        dump.push_str(&if name == "runs.pb.gz" { pprof_dump(&gz) } else { pprof_summary(&gz) });
     }
     let text = s.render(&a, &out, Some(("pprof runs.*.pb.gz", &dump)));
     s.check("profile-runs-pprof-split", &text);
@@ -392,26 +396,72 @@ mod pb {
     }
 }
 
+/// The gunzipped profile's top-level fields and its string table.
+fn pprof_decode(gz: &[u8]) -> (pb::Fields, Vec<String>) {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).unwrap();
+    let top = pb::fields(&raw);
+    let strings = top.iter().filter(|x| x.0 == 6).map(|x| String::from_utf8(x.2.clone()).unwrap()).collect();
+    (top, strings)
+}
+
+/// Sample types, default type and comments.
+fn pprof_header(top: &pb::Fields, st: &dyn Fn(u64) -> String) -> String {
+    use pb::*;
+    let mut out = String::new();
+    let types: Vec<String> =
+        top.iter().filter(|x| x.0 == 1).map(|x| fields(&x.2)).map(|fs| format!("{}/{}", st(num(&fs, 1)), st(num(&fs, 2)))).collect();
+    let _ = writeln!(out, "sample types: {}", types.join(", "));
+    let _ = writeln!(out, "default sample type: {}", st(num(top, 14)));
+    for c in repeated(top, 13) {
+        let _ = writeln!(out, "comment: {}", st(c));
+    }
+    out
+}
+
+/// The profile in brief: the header, the sample count, each sample type's total and the
+/// distinct string labels.
+fn pprof_summary(gz: &[u8]) -> String {
+    use pb::*;
+    use std::collections::BTreeSet;
+    let (top, strings) = pprof_decode(gz);
+    let st = |i: u64| strings.get(i as usize).cloned().unwrap_or_else(|| format!("<bad string {i}>"));
+    let mut out = pprof_header(&top, &st);
+    let samples: Vec<Fields> = top.iter().filter(|x| x.0 == 2).map(|x| fields(&x.2)).collect();
+    let mut totals: Vec<i64> = Vec::new();
+    let mut labels = BTreeSet::new();
+    for fs in &samples {
+        for (i, v) in repeated(fs, 2).into_iter().enumerate() {
+            if totals.len() <= i {
+                totals.resize(i + 1, 0);
+            }
+            totals[i] += v as i64;
+        }
+        for x in fs.iter().filter(|x| x.0 == 3) {
+            let l = fields(&x.2);
+            if num(&l, 2) != 0 {
+                labels.insert(format!("{}={}", st(num(&l, 1)), st(num(&l, 2))));
+            }
+        }
+    }
+    let _ = writeln!(out, "samples: {}", samples.len());
+    let totals: Vec<String> = totals.iter().map(i64::to_string).collect();
+    let _ = writeln!(out, "totals: {}", totals.join(" "));
+    let _ = writeln!(out, "labels: {}", labels.into_iter().collect::<Vec<_>>().join(", "));
+    out
+}
+
 /// The profile as text: sample types, default type, comments, then every sample as its
 /// root-first stack (`function @ file:line`, string table resolved), values and labels,
 /// sorted. `time_nanos` is left out (the only field that changes run to run).
 fn pprof_dump(gz: &[u8]) -> String {
     use pb::*;
     use std::collections::HashMap;
-    use std::io::Read;
-    let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).unwrap();
-    let top = fields(&raw);
-    let strings: Vec<String> = top.iter().filter(|x| x.0 == 6).map(|x| String::from_utf8(x.2.clone()).unwrap()).collect();
+    let (top, strings) = pprof_decode(gz);
     let st = |i: u64| strings.get(i as usize).cloned().unwrap_or_else(|| format!("<bad string {i}>"));
     let msgs = |f: u64| top.iter().filter(|x| x.0 == f).map(|x| fields(&x.2)).collect::<Vec<_>>();
-    let mut out = String::new();
-    let types: Vec<String> = msgs(1).iter().map(|fs| format!("{}/{}", st(num(fs, 1)), st(num(fs, 2)))).collect();
-    let _ = writeln!(out, "sample types: {}", types.join(", "));
-    let _ = writeln!(out, "default sample type: {}", st(num(&top, 14)));
-    for c in repeated(&top, 13) {
-        let _ = writeln!(out, "comment: {}", st(c));
-    }
+    let mut out = pprof_header(&top, &st);
     for m in msgs(3) {
         let _ = writeln!(
             out,

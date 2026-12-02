@@ -287,6 +287,33 @@ mod tests {
         assert_eq!(d[0].line, 40);
     }
 
+    /// The default `similarity` is 0.85: with distinct words and only the last word changed,
+    /// n words share n-3 of n-1 shingles, so 15 words (12/14 = 0.857) are a duplicate and
+    /// 14 words (11/13 = 0.846) are not.
+    #[test]
+    fn default_similarity_is_0_85() {
+        let pair = |a: &str, b: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let m = ModelBuilder::new(dir.path())
+                .source("CLAUDE.md", SourceKind::ClaudeMd)
+                .item(ItemKind::Bullet, 1, a)
+                .item(ItemKind::Bullet, 2, b)
+                .build();
+            run(&Duplicate, &m, "")
+        };
+        let above = pair(
+            "- Always run the full unit test suite locally before you open any new pull request",
+            "- Always run the full unit test suite locally before you open any new pull branch",
+        );
+        assert_eq!(above.len(), 1, "{above:?}");
+        assert_eq!(above[0].message, "same as CLAUDE.md:1 (similarity 0.86)");
+        let below = pair(
+            "- Always run the full unit test suite locally before you open any pull request",
+            "- Always run the full unit test suite locally before you open any pull branch",
+        );
+        assert!(below.is_empty(), "{below:?}");
+    }
+
     #[test]
     fn similarity_threshold() {
         let a: HashSet<_> = shingles("a b c d e f", 1).unwrap();

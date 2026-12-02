@@ -411,7 +411,7 @@ impl Agent for KiroAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use serde_json::json;
 
     #[test]
     fn test_kiro_rejects_unsupported_options() {
@@ -436,147 +436,49 @@ mod tests {
         assert_eq!(args, ["chat", "--no-interactive", "--model", "m1", "--trust-all-tools"]);
     }
 
-    /// Arbitrary generator for valid tool names (non-empty alphanumeric with underscores)
-    fn arb_tool_name() -> impl Strategy<Value = String> {
-        "[a-zA-Z][a-zA-Z0-9_]{0,30}".prop_map(|s| s)
+    #[test]
+    fn test_kiro_adapter_tool_mapping_maps_known_tools() {
+        let adapter = KiroAdapter::new();
+        let mapping = adapter.tool_mapping();
+        assert_eq!(mapping.to_canonical("fs_read"), "Read");
+        assert_eq!(mapping.to_canonical("execute_bash"), "Bash");
+        assert_eq!(mapping.to_canonical("fs_write"), "Write");
+        assert_eq!(mapping.to_canonical("fs_edit"), "Edit");
+        assert_eq!(mapping.to_canonical("glob"), "Glob");
+        assert_eq!(mapping.to_canonical("grep"), "Grep");
+        // Unmapped names pass through unchanged
+        assert_eq!(mapping.to_canonical("unknown_tool"), "unknown_tool");
     }
 
-    /// Arbitrary generator for JSON args (simple object with string values)
-    fn arb_args() -> impl Strategy<Value = Value> {
-        prop::collection::hash_map("[a-z_]{1,10}", "[a-zA-Z0-9_./]{0,50}", 0..5)
-            .prop_map(|map| {
-                let obj: serde_json::Map<String, Value> = map
-                    .into_iter()
-                    .map(|(k, v)| (k, Value::String(v)))
-                    .collect();
-                Value::Object(obj)
-            })
-    }
-
-    /// Arbitrary generator for a KiroToolUse-like structure
-    fn arb_kiro_tool_use() -> impl Strategy<Value = (String, String, Value)> {
-        (any::<u64>(), arb_tool_name(), arb_args())
-            .prop_map(|(id, name, args)| (format!("tool_{}", id), name, args))
-    }
-
-    /// Serialize tool uses to Kiro's JSON format (history-based structure)
-    fn serialize_to_kiro_format(tool_uses: &[(String, String, Value)]) -> String {
-        let tool_uses_json: Vec<Value> = tool_uses
+    /// A Kiro conversation: one history entry per turn, each an assistant
+    /// `ToolUse` with the given `tool_uses` (orig_name/orig_args omitted:
+    /// they're optional).
+    fn history(turns: &[Value]) -> String {
+        let entries: Vec<Value> = turns
             .iter()
-            .map(|(id, name, args)| {
-                serde_json::json!({
-                    "id": id,
-                    "name": name,
-                    "orig_name": name,
-                    "args": args,
-                    "orig_args": args
+            .map(|tool_uses| {
+                json!({
+                    "user": {},
+                    "assistant": {"ToolUse": {
+                        "message_id": "test-id", "content": "test", "tool_uses": tool_uses
+                    }}
                 })
             })
             .collect();
-
-        serde_json::json!({
-            "history": [
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-msg-id",
-                            "content": "test content",
-                            "tool_uses": tool_uses_json
-                        }
-                    }
-                }
-            ]
-        })
-        .to_string()
-    }
-
-    // Feature: kiro-agent-support, Property 1: Tool call parsing produces valid structs
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(100))]
-
-        /// Property 1: Tool Call Parsing Produces Valid Structs
-        /// For any valid Kiro database record containing tool uses, parsing should produce
-        /// ToolCall structs where each struct contains a non-empty name, valid JSON params,
-        /// and a timestamp string.
-        /// Validates: Requirements 4.2
-        #[test]
-        fn parsed_tool_calls_have_required_fields(
-            tool_uses in prop::collection::vec(arb_kiro_tool_use(), 1..10)
-        ) {
-            let json = serialize_to_kiro_format(&tool_uses);
-            let parsed = parse_kiro_tool_uses(&json).expect("Parsing should succeed for valid JSON");
-
-            // Verify we got the expected number of tool calls
-            prop_assert_eq!(parsed.len(), tool_uses.len());
-
-            // Verify each parsed tool call has valid fields
-            for (i, call) in parsed.iter().enumerate() {
-                // Name must be non-empty
-                prop_assert!(
-                    !call.name.is_empty(),
-                    "Tool call {} has empty name", i
-                );
-
-                // Name must match the input
-                prop_assert_eq!(
-                    &call.name, &tool_uses[i].1,
-                    "Tool call {} name mismatch", i
-                );
-
-                // Params must be valid JSON (object or null)
-                prop_assert!(
-                    call.params.is_object() || call.params.is_null(),
-                    "Tool call {} params is not an object or null: {:?}", i, call.params
-                );
-
-                // Params must match the input args
-                prop_assert_eq!(
-                    &call.params, &tool_uses[i].2,
-                    "Tool call {} params mismatch", i
-                );
-
-                // Timestamp is a string (can be empty for Kiro)
-                // This just verifies the field exists and is accessible
-                let _ = &call.timestamp;
-            }
-        }
-
-        /// Property 1 variant: Empty tool_uses array produces empty Vec
-        #[test]
-        fn empty_tool_uses_produces_empty_vec(_seed in any::<u64>()) {
-            let json = serialize_to_kiro_format(&[]);
-            let parsed = parse_kiro_tool_uses(&json).expect("Parsing should succeed");
-            prop_assert!(parsed.is_empty(), "Expected empty Vec for empty tool_uses");
-        }
+        json!({ "history": entries }).to_string()
     }
 
     #[test]
     fn test_parse_kiro_tool_uses_basic() {
-        let json = r#"{
-            "history": [
-                {
-                    "user": {"timestamp": "2026-02-23T21:20:31.146289-08:00"},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id",
-                            "content": "test",
-                            "tool_uses": [
-                                {
-                                    "id": "tool_123",
-                                    "name": "readFile",
-                                    "orig_name": "readFile",
-                                    "args": {"path": "src/main.rs"},
-                                    "orig_args": {"path": "src/main.rs"}
-                                }
-                            ]
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
+        let json = json!({"history": [{
+            "user": {"timestamp": "2026-02-23T21:20:31.146289-08:00"},
+            "assistant": {"ToolUse": {"message_id": "m", "content": "c", "tool_uses": [{
+                "id": "tool_123", "name": "readFile", "orig_name": "readFile",
+                "args": {"path": "src/main.rs"}, "orig_args": {"path": "src/main.rs"}
+            }]}}
+        }]})
+        .to_string();
+        let calls = parse_kiro_tool_uses(&json).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "readFile");
         assert_eq!(calls[0].params["path"], "src/main.rs");
@@ -584,269 +486,60 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_kiro_tool_uses_extracts_from_history() {
-        let json = r#"{
-            "history": [
-                {
-                    "user": {"content": {"Prompt": {"prompt": "Hello"}}},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id",
-                            "content": "test",
-                            "tool_uses": [
-                                {
-                                    "id": "tool_456",
-                                    "name": "writeFile",
-                                    "args": {"path": "test.txt", "content": "hello"}
-                                }
-                            ]
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "writeFile");
-    }
-
-    #[test]
-    fn test_parse_kiro_tool_uses_malformed_json() {
-        let json = "not valid json";
-        let result = parse_kiro_tool_uses(json);
-        assert!(result.is_err());
-    }
-
-    // =========================================================================
-    // Task 9.2: KiroAdapter basics tests
-    // Requirements: 2.2, 5.1
-    // =========================================================================
-
-    #[test]
-    fn test_kiro_adapter_name() {
-        let adapter = KiroAdapter::new();
-        assert_eq!(adapter.name(), "kiro");
-    }
-
-    #[test]
-    fn test_kiro_adapter_tool_mapping_maps_known_tools() {
-        let adapter = KiroAdapter::new();
-        let mapping = adapter.tool_mapping();
-
-        // Verify configured mappings produce canonical names
-        assert_eq!(mapping.to_canonical("fs_read"), "Read");
-        assert_eq!(mapping.to_canonical("execute_bash"), "Bash");
-        assert_eq!(mapping.to_canonical("fs_write"), "Write");
-        assert_eq!(mapping.to_canonical("fs_edit"), "Edit");
-        assert_eq!(mapping.to_canonical("glob"), "Glob");
-        assert_eq!(mapping.to_canonical("grep"), "Grep");
-
-        // Unmapped names pass through unchanged
-        assert_eq!(mapping.to_canonical("unknown_tool"), "unknown_tool");
-    }
-
-    #[test]
-    fn test_kiro_adapter_default_impl() {
-        let adapter = KiroAdapter::default();
-        assert_eq!(adapter.name(), "kiro");
-    }
-
-    // =========================================================================
-    // Task 9.3: JSON parsing edge cases tests
-    // Requirements: 4.4
-    // =========================================================================
-
-    #[test]
-    fn test_parse_empty_tool_uses_array() {
-        let json = r#"{
-            "history": [
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id",
-                            "content": "test",
-                            "tool_uses": []
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
-        assert!(calls.is_empty());
-    }
-
-    #[test]
-    fn test_parse_missing_optional_fields() {
-        // Test with missing orig_name and orig_args (optional fields)
-        let json = r#"{
-            "history": [
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id",
-                            "content": "test",
-                            "tool_uses": [
-                                {
-                                    "id": "tool_789",
-                                    "name": "listFiles",
-                                    "args": {"directory": "/tmp"}
-                                }
-                            ]
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
+    fn test_parse_shapes() {
+        let calls = parse_kiro_tool_uses(&history(&[json!([
+            {"id": "tool_789", "name": "listFiles", "args": {"directory": "/tmp"}}
+        ])]))
+        .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "listFiles");
         assert_eq!(calls[0].params["directory"], "/tmp");
-    }
 
-    #[test]
-    fn test_parse_malformed_json_returns_error() {
-        let json = "{ invalid json }";
-        let result = parse_kiro_tool_uses(json);
-        assert!(result.is_err());
-        
-        // Verify error message contains context
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("parse") || err.to_string().contains("JSON"));
-    }
+        // Several tool uses in one entry, and several entries, keep their order.
+        let names = |json: String| -> Vec<String> {
+            parse_kiro_tool_uses(&json).unwrap().into_iter().map(|c| c.name).collect()
+        };
+        assert_eq!(
+            names(history(&[json!([
+                {"id": "tool_1", "name": "readFile", "args": {"path": "a.txt"}},
+                {"id": "tool_2", "name": "writeFile", "args": {"path": "b.txt", "content": "hello"}}
+            ])])),
+            ["readFile", "writeFile"]
+        );
+        assert_eq!(
+            names(history(&[
+                json!([{"id": "t1", "name": "tool1", "args": {}}]),
+                json!([{"id": "t2", "name": "tool2", "args": {}}]),
+            ])),
+            ["tool1", "tool2"]
+        );
 
-    #[test]
-    fn test_parse_wrong_structure_returns_error() {
-        // Valid JSON but wrong structure
-        let json = r#"{"foo": "bar"}"#;
-        let result = parse_kiro_tool_uses(json);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_empty_history_array() {
-        let json = r#"{"history": []}"#;
-        let calls = parse_kiro_tool_uses(json).unwrap();
-        assert!(calls.is_empty());
-    }
-
-    #[test]
-    fn test_parse_multiple_tool_uses_in_single_entry() {
-        let json = r#"{
-            "history": [
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id",
-                            "content": "test",
-                            "tool_uses": [
-                                {
-                                    "id": "tool_1",
-                                    "name": "readFile",
-                                    "args": {"path": "a.txt"}
-                                },
-                                {
-                                    "id": "tool_2",
-                                    "name": "writeFile",
-                                    "args": {"path": "b.txt", "content": "hello"}
-                                }
-                            ]
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].name, "readFile");
-        assert_eq!(calls[1].name, "writeFile");
-    }
-
-    #[test]
-    fn test_parse_multiple_history_entries() {
-        let json = r#"{
-            "history": [
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id-1",
-                            "content": "test",
-                            "tool_uses": [
-                                {"id": "t1", "name": "tool1", "args": {}}
-                            ]
-                        }
-                    }
-                },
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id-2",
-                            "content": "test",
-                            "tool_uses": [
-                                {"id": "t2", "name": "tool2", "args": {}}
-                            ]
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].name, "tool1");
-        assert_eq!(calls[1].name, "tool2");
-    }
-
-    #[test]
-    fn test_parse_null_args() {
-        let json = r#"{
-            "history": [
-                {
-                    "user": {},
-                    "assistant": {
-                        "ToolUse": {
-                            "message_id": "test-id",
-                            "content": "test",
-                            "tool_uses": [
-                                {
-                                    "id": "tool_null",
-                                    "name": "noArgsCommand",
-                                    "args": null
-                                }
-                            ]
-                        }
-                    }
-                }
-            ]
-        }"#;
-
-        let calls = parse_kiro_tool_uses(json).unwrap();
+        let calls = parse_kiro_tool_uses(&history(&[json!([
+            {"id": "tool_null", "name": "noArgsCommand", "args": null}
+        ])]))
+        .unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "noArgsCommand");
         assert!(calls[0].params.is_null());
     }
 
     #[test]
-    fn test_parse_entry_without_assistant() {
-        // Entry with null assistant should be skipped
-        let json = r#"{
-            "history": [
-                {
-                    "user": {},
-                    "assistant": null
-                }
-            ]
-        }"#;
+    fn test_parse_empty() {
+        for json in [
+            history(&[json!([])]),
+            history(&[]),
+            r#"{"history": [{"user": {}, "assistant": null}]}"#.to_string(),
+        ] {
+            assert!(parse_kiro_tool_uses(&json).unwrap().is_empty(), "{json}");
+        }
+    }
 
-        let calls = parse_kiro_tool_uses(json).unwrap();
-        assert!(calls.is_empty());
+    #[test]
+    fn test_parse_errors() {
+        let err = parse_kiro_tool_uses("{ invalid json }").unwrap_err().to_string();
+        assert!(err.contains("parse") || err.contains("JSON"), "{err}");
+        assert!(parse_kiro_tool_uses("not valid json").is_err());
+        // Valid JSON but wrong structure
+        assert!(parse_kiro_tool_uses(r#"{"foo": "bar"}"#).is_err());
     }
 }

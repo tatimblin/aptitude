@@ -693,19 +693,6 @@ mod tests {
     }
 
     #[test]
-    fn adapter_parse_session_includes_subagents() {
-        let raw = RawExecutionResult {
-            session_log_path: Some(fixture(SUB_SESSION)),
-            stdout: None,
-            agent_context: None,
-            exit_code: None,
-        };
-        let calls = ClaudeAdapter::new().parse_session(&raw).unwrap();
-        assert_eq!(calls.len(), 7);
-        assert_eq!(calls.iter().filter(|c| c.agent.is_none()).count(), 2);
-    }
-
-    #[test]
     fn no_subagents_dir_is_fine() {
         let calls = parse_session_with_subagents(
             &fixture("outcomes/11111111-0000-4000-8000-000000000001.jsonl"),

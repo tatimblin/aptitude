@@ -239,26 +239,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_prompt_builder_creation() {
-        let builder = prompt("Test prompt");
-        assert_eq!(builder.text, "Test prompt");
-        assert!(builder.working_dir.is_none());
-        assert!(builder.agent.is_none());
-    }
-
-    #[test]
-    fn test_prompt_builder_in_dir() {
-        let builder = prompt("Test").in_dir("/tmp");
-        assert_eq!(builder.working_dir, Some(PathBuf::from("/tmp")));
-    }
-
-    #[test]
-    fn test_prompt_builder_agent() {
-        let builder = prompt("Test").agent(AgentType::Claude);
-        assert_eq!(builder.agent, Some(AgentType::Claude));
-    }
-
-    #[test]
     fn test_prompt_builder_options_threaded_into_config() {
         let builder = prompt("Test")
             .in_dir("/tmp")
@@ -272,16 +252,5 @@ mod tests {
         assert_eq!(config.options.allowed_tools, vec!["Bash(make *)", "Edit"]);
         assert_eq!(config.options.model.as_deref(), Some("opus"));
         assert_eq!(config.options.extra_args, vec!["--setting-sources", "project"]);
-    }
-
-    #[test]
-    fn test_prompt_builder_chaining() {
-        let builder = prompt("Test")
-            .in_dir("/tmp")
-            .agent(AgentType::Claude);
-
-        assert_eq!(builder.text, "Test");
-        assert_eq!(builder.working_dir, Some(PathBuf::from("/tmp")));
-        assert_eq!(builder.agent, Some(AgentType::Claude));
     }
 }

@@ -111,6 +111,7 @@ assertions are written against canonical names regardless of which agent produce
   `denials` with the prescribing SKILL.md line, `outside_reads`, `unused_allow_rules`),
   attached to `TestReport.evidence`; plus ledger-append helpers (`LedgerTarget`).
 - **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run).
+- **reasons.rs** — Claude Code denial reason codes (`bashMiss:*`, ...) → short plain text; the code itself stays in `--json`.
 - **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
   without-context rates, labels, flaky tests) for `run --stats`; `measured_label` is also the `run --without` vocabulary.
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
@@ -145,7 +146,8 @@ assertions are written against canonical names regardless of which agent produce
 - **lint/** — `diagnostic.rs` (Diagnostic, Rule trait), `engine.rs` (preset/extends/rules
   resolution with origins), YAML and script rules (user rules; opinions belong there, see
   `docs/rules.md`), inline ignores, text/JSON output, `diff.rs` (`--base` tree + git helpers);
-  `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence.
+  `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence. `steering/prescribe.rs` is the one
+  "which steering line prescribed this command" function, used by run evidence and profile alike.
 - **experiment/** — `coverage` (tests' `context:` → sources, fixture excludes), `edit`
   (removing one item → the workspace transform for the variant).
 - **run/** — `run`'s steering modes, each tested with stub runners: `variant.rs`

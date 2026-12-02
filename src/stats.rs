@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{Arm, AssertionResult, RunFacts, RunRecord, Usage};
+use crate::ledger::{Arm, AssertionResult, RunFacts, RunRecord};
 use crate::parser::ToolCall;
 use crate::yaml::{Assertion, Test};
 
@@ -428,7 +428,7 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
         let passed = if stored { r.passed } else { assertions.iter().all(|a| a.passed) };
         let (facts, expected) = match &read {
             Some(l) => {
-                let f = RunFacts::from_parts(&l.calls, &l.texts);
+                let f = RunFacts::from_trace(&l.trace, &l.calls);
                 let expected = l
                     .calls
                     .iter()
@@ -442,22 +442,14 @@ fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) ->
                 (r.facts.clone(), vec![false; n])
             }
         };
-        let usage = r.usage.or_else(|| {
-            read.as_ref().map(|l| {
-                let mut u = Usage::default();
-                for t in &l.texts {
-                    u.add(&Usage::from_log(t));
-                }
-                u
-            })
-        });
+        let usage = r.usage.or_else(|| read.as_ref().map(|l| l.trace.usage()));
         let model_id = facts.as_ref().and_then(|f| f.model_id.clone()).or_else(|| r.model_id());
         let wtok = usage.map(|u| u.weighted(model_id.as_deref()));
         let context = r
             .inputs
             .as_ref()
             .map(|i| i.context.clone())
-            .or_else(|| read.as_ref().and_then(|l| l.seen_context()).map(|h| format!("~{h}")));
+            .or_else(|| read.as_ref().and_then(|l| l.trace.seen_context()).map(|h| format!("~{h}")));
         out.push(View { r, assertions, passed, stored, facts, expected, wtok, context });
     }
     out
@@ -751,54 +743,21 @@ impl DenialSummary {
     }
 }
 
-/// A session log read for the stats: parsed calls (with outcomes and subagents), the
-/// workdir (`cwd`) and the JSONL texts (main log, then subagent logs).
+/// A session log read for the stats: its [`crate::trace::Trace`], the calls (with outcomes
+/// and subagents) and the workdir (`cwd`).
 pub struct LogRead {
     pub calls: Vec<ToolCall>,
     pub workdir: Option<PathBuf>,
-    pub texts: Vec<String>,
+    pub trace: crate::trace::Trace,
 }
 
 impl LogRead {
-    /// Read and parse a Claude Code session log; `None` when it is gone or unreadable.
+    /// Read and decode a Claude Code session log; `None` when it is gone or unreadable.
     pub fn open(log: &Path) -> Option<LogRead> {
-        let texts = crate::ledger::session_texts(log)?;
-        let calls = crate::agents::AgentHarness::new()
-            .parse_session_file(Some(crate::agents::AgentType::Claude), log)
-            .ok()?;
-        let workdir = texts[0].lines().find_map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).ok()?;
-            v.get("cwd")?.as_str().map(PathBuf::from)
-        });
-        Some(LogRead { calls, workdir, texts })
-    }
-
-    /// Hash of the skill text the session loaded (the `Base directory for this skill:`
-    /// messages, minus that first line, which names the temp workspace); `None` when no
-    /// skill was loaded.
-    pub fn seen_context(&self) -> Option<String> {
-        const MARK: &str = "Base directory for this skill:";
-        let mut loaded: Vec<String> = Vec::new();
-        for line in self.texts[0].lines().filter(|l| l.contains(MARK)) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            let content = &v["message"]["content"];
-            let texts: Vec<&str> = match content {
-                serde_json::Value::String(s) => vec![s.as_str()],
-                serde_json::Value::Array(a) => a.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect(),
-                _ => Vec::new(),
-            };
-            for t in texts.into_iter().filter(|t| t.starts_with(MARK)) {
-                // Claude Code appends the invocation's `ARGUMENTS:`; they are the agent's.
-                let body = t.split_once('\n').map_or("", |(_, rest)| rest);
-                let body = body.rfind("\nARGUMENTS: ").map_or(body, |i| &body[..i]);
-                loaded.push(body.trim_end().to_string());
-            }
-        }
-        if loaded.is_empty() {
-            return None;
-        }
-        let refs: Vec<&str> = loaded.iter().map(String::as_str).collect();
-        Some(crate::ledger::content_hash(&refs, &[]))
+        let trace = crate::trace::read_claude(log, std::time::Duration::ZERO).ok()?;
+        let calls = trace.tool_calls().ok()?;
+        let workdir = trace.cwd().map(PathBuf::from);
+        Some(LogRead { calls, workdir, trace })
     }
 }
 

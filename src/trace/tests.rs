@@ -216,14 +216,7 @@ fn equivalent_to_the_old_readers_on_every_fixture() {
             (Err(_), Err(_)) => {}
             (a, b) => panic!("{name}: {:?} vs {:?}", a.map(|v| v.len()), b.map(|v| v.len())),
         }
-        let calls = t.tool_calls().unwrap_or_default();
-        let texts = crate::ledger::session_texts(&p).unwrap();
-        let facts = crate::ledger::RunFacts::from_parts(&calls, &texts);
-        assert_eq!(facts.api_calls as usize, t.api_calls(), "{name}");
-        assert_eq!(facts.model_id.as_deref(), t.first_model_id(), "{name}");
-        assert_eq!(facts.claude_version, t.meta.agent_version, "{name}");
         if let Some(read) = crate::stats::LogRead::open(&p) {
-            assert_eq!(read.seen_context(), t.seen_context(), "{name}");
             assert_eq!(read.workdir.as_ref().map(|w| w.to_string_lossy().into_owned()), t.meta.cwd, "{name}");
         }
     }

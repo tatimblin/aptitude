@@ -212,50 +212,16 @@ pub struct RunFacts {
 }
 
 impl RunFacts {
-    /// Facts of `calls` (parsed with outcomes) and the session JSONL `texts` (main log first,
-    /// then subagent logs).
-    pub fn from_parts(calls: &[crate::parser::ToolCall], texts: &[String]) -> RunFacts {
+    /// Facts of a session's `trace`, whose calls (with outcomes) are `calls`
+    /// ([`crate::trace::Trace::tool_calls`]).
+    pub fn from_trace(trace: &crate::trace::Trace, calls: &[crate::parser::ToolCall]) -> RunFacts {
         use crate::parser::ToolOutcome;
-        let mut f = RunFacts::default();
-        let mut ids = std::collections::HashSet::new();
-        let mut codes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for line in texts.iter().flat_map(|t| t.lines()) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            if f.claude_version.is_none() {
-                f.claude_version = v.get("version").and_then(|x| x.as_str()).map(str::to_string);
-            }
-            match v.get("type").and_then(|t| t.as_str()) {
-                Some("assistant") => {
-                    let msg = &v["message"];
-                    if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
-                        ids.insert(id.to_string());
-                    }
-                    if f.model_id.is_none() {
-                        f.model_id =
-                            msg.get("model").and_then(|m| m.as_str()).filter(|m| !m.starts_with('<')).map(str::to_string);
-                    }
-                }
-                Some("user") => {
-                    let Some(code) = v.pointer("/permissionDecision/reasonCode").and_then(|c| c.as_str()) else {
-                        continue;
-                    };
-                    for b in v.pointer("/message/content").and_then(|c| c.as_array()).into_iter().flatten() {
-                        if let Some(id) = b.get("tool_use_id").and_then(|i| i.as_str()) {
-                            let text = match b.get("content") {
-                                Some(serde_json::Value::String(s)) => s.clone(),
-                                Some(c) => c.to_string(),
-                                None => String::new(),
-                            };
-                            if let Some(code) = crate::reasons::code(Some(code), &text) {
-                                codes.insert(id.to_string(), code);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        f.api_calls = ids.len() as u32;
+        let mut f = RunFacts {
+            api_calls: trace.api_calls() as u32,
+            claude_version: trace.meta.agent_version.clone(),
+            model_id: trace.first_model_id().map(str::to_string),
+            ..Default::default()
+        };
         for c in calls {
             f.calls.total += 1;
             match c.outcome {
@@ -264,7 +230,7 @@ impl RunFacts {
                     f.denials.push(DenialFact {
                         tool: c.name.clone(),
                         shape: call_shape(c),
-                        reason_code: c.id.as_ref().and_then(|i| codes.get(i)).cloned(),
+                        reason_code: c.id.as_deref().and_then(|i| trace.outcome(i)?.reason_code.clone()),
                     });
                 }
                 Some(ToolOutcome::Error) => f.calls.errored += 1,
@@ -277,28 +243,10 @@ impl RunFacts {
     /// Facts of a Claude Code session log (subagent logs included); `None` when it cannot be
     /// read or parsed.
     pub fn from_session(log: &Path) -> Option<RunFacts> {
-        let texts = session_texts(log)?;
-        let calls = crate::agents::AgentHarness::new()
-            .parse_session_file(Some(crate::agents::AgentType::Claude), log)
-            .ok()?;
-        Some(RunFacts::from_parts(&calls, &texts))
+        let trace = crate::trace::read_claude(log, std::time::Duration::ZERO).ok()?;
+        let calls = trace.tool_calls().ok()?;
+        Some(RunFacts::from_trace(&trace, &calls))
     }
-}
-
-/// The text of a session log, then of each `<session>/subagents/*.jsonl` (sorted); `None`
-/// when the log cannot be read.
-pub fn session_texts(log: &Path) -> Option<Vec<String>> {
-    let mut out = vec![std::fs::read_to_string(log).ok()?];
-    if let Ok(rd) = std::fs::read_dir(log.with_extension("").join("subagents")) {
-        let mut files: Vec<PathBuf> = rd
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-            .collect();
-        files.sort();
-        out.extend(files.iter().filter_map(|f| std::fs::read_to_string(f).ok()));
-    }
-    Some(out)
 }
 
 /// The shape of a call, for grouping denials: [`command_shape`] for Bash, the file name of

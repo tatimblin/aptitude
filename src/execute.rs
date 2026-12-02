@@ -245,7 +245,9 @@ pub fn execute_test_with_options(
 
     if let (Some(target), Some((steering_hash, inputs))) = (&opts.ledger, steering) {
         let mut facts = match &run.session_log_path {
-            Some(log) => crate::ledger::session_texts(log).map(|t| crate::ledger::RunFacts::from_parts(&run.tool_calls, &t)),
+            Some(log) => crate::trace::read_claude(log, std::time::Duration::ZERO)
+                .ok()
+                .map(|t| crate::ledger::RunFacts::from_trace(&t, &run.tool_calls)),
             None => None,
         };
         if let Some(f) = facts.as_mut().filter(|f| f.claude_version.is_none() && agent_type == AgentType::Claude) {

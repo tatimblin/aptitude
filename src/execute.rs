@@ -247,15 +247,9 @@ pub fn execute_test_with_options(
         if let Some(f) = facts.as_mut().filter(|f| f.claude_version.is_none() && agent_type == AgentType::Claude) {
             f.claude_version = claude_version();
         }
+        let arm = if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs };
+        let test_path = crate::evidence::rel_to(&target.root, &test_path_abs);
         let record = crate::ledger::RunRecord {
-            v: crate::ledger::VERSION,
-            ts: crate::evidence::now_secs(),
-            source: target.source.clone(),
-            test_path: crate::evidence::rel_to(&target.root, &test_path_abs),
-            test_name: test.name.clone(),
-            arm: if opts.without_context { crate::ledger::Arm::WithoutContext } else { crate::ledger::Arm::AsIs },
-            steering_hash,
-            model,
             session_log: run.session_log_path.clone(),
             passed: assertions.iter().all(|a| a.passed),
             assertions: assertions
@@ -264,12 +258,11 @@ pub fn execute_test_with_options(
                 .collect(),
             skill_invoked: (!evidence.skills_installed.is_empty()).then_some(!evidence.skill_not_invoked),
             skills_invoked: evidence.skills_invoked.clone(),
-            tokens: None,
             usage,
             input_hash: Some(inputs.hash()),
             inputs: Some(inputs),
             facts,
-            truncated: false,
+            ..crate::ledger::RunRecord::new(&target.source, test_path, test.name.clone(), arm, steering_hash, model)
         };
         if let Some(w) = crate::ledger::append_record(&target.root, &record) {
             warnings.push(w);

@@ -16,12 +16,12 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context};
 
-use super::detect::{analyze, builtins_in, scan_log, RunEvidence};
+use super::detect::{analyze_trace, builtins_in, RunEvidence};
 use super::prompts::TriggerPrompts;
 use super::report::{PromptKind, PromptReport, Rate, SkillReport, TriggerReport};
 use super::skills::TriggerSkill;
 use crate::agents::{AgentHarness, AgentOptions, AgentType, ExecutionConfig};
-use crate::ledger::{RunRecord, Usage};
+use crate::ledger::{RunFacts, RunRecord, Usage};
 use crate::workspace::SlotDir;
 
 /// Most agent runs executed at once.
@@ -241,26 +241,16 @@ impl<'a> LedgerCtx<'a> {
         let (skill, _) = &plan.skills[job.skill];
         let should = job.kind == PromptKind::Should;
         let ev = &run.evidence;
+        let arm = crate::ledger::Arm::Trigger { skill: skill.name.clone(), expect: expect_label(job.kind).into() };
+        let key = self.keys.get(&(job.skill, job.kind, job.prompt)).cloned().unwrap_or_default();
         let record = RunRecord {
-            v: crate::ledger::VERSION,
-            ts: crate::evidence::now_secs(),
-            source: self.target.source.clone(),
-            test_path: self.test_paths[job.skill].clone(),
-            test_name: skill.name.clone(),
-            arm: crate::ledger::Arm::Trigger { skill: skill.name.clone(), expect: expect_label(job.kind).into() },
-            steering_hash: self.keys.get(&(job.skill, job.kind, job.prompt)).cloned().unwrap_or_default(),
-            model,
             session_log: run.session_log.clone(),
             passed: ev.triggered == should,
-            assertions: Vec::new(),
             skill_invoked: Some(ev.triggered),
             skills_invoked: ev.skills_invoked.clone(),
-            tokens: None,
             usage: Some(run.usage),
-            input_hash: None,
-            inputs: None,
-            facts: run.session_log.as_deref().and_then(crate::ledger::RunFacts::from_session),
-            truncated: false,
+            facts: run.facts.clone(),
+            ..RunRecord::new(&self.target.source, self.test_paths[job.skill].clone(), skill.name.clone(), arm, key, model)
         };
         if let Some(w) = crate::ledger::append_record(&self.target.root, &record) {
             eprintln!("warning: {w}");
@@ -288,13 +278,17 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    /// A reused ledger run: the evidence from the record, the listing from its session log
+    /// A view of a reused ledger record: the evidence from the record, the listing (and,
+    /// for records without facts, the model id) from its main session log, decoded once,
     /// when the log still exists (else assumed listed, since the log is gone).
     fn from_record(id: PromptId, name: &str, r: &RunRecord) -> RunResult {
-        let listed = match r.session_log.as_deref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(log) => scan_log(&log).listed,
+        let log = r.session_log.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+        let trace = log.map(|l| crate::trace::decode_claude(&l, Some(&[])));
+        let listed = match &trace {
+            Some(t) => t.listed(),
             None => vec![name.to_string()],
         };
+        let model_id = r.facts.as_ref().and_then(|f| f.model_id.clone()).or_else(|| trace?.meta.model_id);
         RunResult {
             skill: id.0,
             kind: id.1,
@@ -307,7 +301,7 @@ impl RunResult {
                 max_turns_reached: false,
             }),
             usage: r.usage.unwrap_or_default(),
-            model_id: r.model_id(),
+            model_id,
             reused: true,
         }
     }
@@ -320,12 +314,14 @@ struct Job {
     prompt: usize,
 }
 
-/// What [`run_once`] returns.
+/// What [`run_once`] returns: everything read from the run's session, decoded once.
 struct RunOutput {
     evidence: RunEvidence,
     usage: Usage,
     model_id: Option<String>,
     session_log: Option<PathBuf>,
+    /// The ledger record's facts.
+    facts: Option<RunFacts>,
 }
 
 /// Every prompt in plan order.
@@ -619,26 +615,30 @@ fn run_once(
         .with_env(opts.env.iter().cloned());
     // A max-turns stop exits 1 but still writes the log; the adapter only fails when the
     // log is missing.
-    let out = harness.execute(Some(AgentType::Claude), prompt, config)?;
-    let log_path = out.session_log_path.context("run produced no session log")?;
-    let log = std::fs::read_to_string(&log_path)
-        .with_context(|| format!("Failed to read {}", log_path.display()))?;
-    let evidence = evidence(&out.result.tool_calls, &log, &skill.name, out.exit_code)?;
-    let usage = Usage::from_session(&log_path).unwrap_or_else(|| Usage::from_log(&log));
-    let model_id = crate::ledger::model_of_log(&log);
-    Ok(RunOutput { evidence, usage, model_id, session_log: Some(log_path) })
+    let (raw, trace) = harness.execute_trace(Some(AgentType::Claude), prompt, config)?;
+    let calls = trace.tool_calls()?;
+    let log_path = raw.session_log_path.context("run produced no session log")?;
+    let evidence = evidence(&calls, &trace, &skill.name, raw.exit_code)?;
+    Ok(RunOutput {
+        evidence,
+        usage: trace.usage(),
+        model_id: trace.model_id().map(str::to_string),
+        session_log: Some(log_path),
+        facts: Some(RunFacts::from_trace(&trace, &calls)),
+    })
 }
 
-/// A run's evidence, or an error when the agent failed: a non-zero exit code is a normal
-/// stop only with a `max_turns_reached` attachment in the log (FACTS section 1); anything
-/// else is an error (excluded from rates), never "not triggered".
+/// A run's evidence from its decoded session, or an error when the agent failed: a
+/// non-zero exit code is a normal stop only with a `max_turns_reached` attachment in the log
+/// (FACTS section 1); anything else is an error (excluded from rates), never "not
+/// triggered".
 pub fn evidence(
     calls: &[crate::parser::ToolCall],
-    log: &str,
+    trace: &crate::trace::Trace,
     name: &str,
     exit_code: Option<i32>,
 ) -> anyhow::Result<RunEvidence> {
-    let ev = analyze(calls, log, name);
+    let ev = analyze_trace(calls, trace, name);
     match exit_code {
         Some(code) if code != 0 && !ev.max_turns_reached => {
             bail!("agent exited with code {code} without reaching max turns")
@@ -913,7 +913,8 @@ mod tests {
         let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-2.1.332/skills");
         let load = |f: &str| {
             let p = fx.join(f);
-            (crate::parser::parse_jsonl_file(&p).unwrap(), std::fs::read_to_string(&p).unwrap())
+            let trace = crate::trace::read_claude(&p, std::time::Duration::ZERO).unwrap();
+            (trace.tool_calls().unwrap(), trace)
         };
         let (calls, log) = load("invoke.jsonl");
         assert!(evidence(&calls, &log, "demo-greeter", Some(0)).unwrap().triggered);
@@ -921,7 +922,7 @@ mod tests {
         let err = evidence(&calls, &log, "demo-greeter", Some(1)).unwrap_err().to_string();
         assert!(err.contains("exited with code 1"), "{err}");
         // A crashed run that never got to the skill is an error too, not "not triggered".
-        assert!(evidence(&[], "", "demo-greeter", Some(137)).is_err());
+        assert!(evidence(&[], &crate::trace::Trace::default(), "demo-greeter", Some(137)).is_err());
 
         // Exit 1 with the max-turns attachment is a normal stop.
         let (calls, log) = load("invoke-max-turns.jsonl");
@@ -936,7 +937,7 @@ mod tests {
                 skill: 0,
                 kind: PromptKind::Should,
                 prompt: 0,
-                outcome: evidence(&[], "", "k0", Some(1)).map_err(|e| e.to_string()),
+                outcome: evidence(&[], &crate::trace::Trace::default(), "k0", Some(1)).map_err(|e| e.to_string()),
                 usage: Usage::default(),
                 model_id: None,
                 reused: false,
@@ -1010,7 +1011,7 @@ mod tests {
         let ctx = LedgerCtx::new(&p, &opts, keys.clone()).unwrap();
         let ev = RunEvidence { triggered: true, skills_invoked: vec!["k0".into()], tokens: 7, ..Default::default() };
         let usage = Usage { input: 3, output: 4, ..Default::default() };
-        let out = RunOutput { evidence: ev, usage, model_id: None, session_log: None };
+        let out = RunOutput { evidence: ev, usage, model_id: None, session_log: None, facts: None };
         ctx.record(&p, &Job { skill: 0, kind: PromptKind::ShouldNot, prompt: 0 }, &out, opts.model.clone());
         let recs = crate::ledger::read(&root);
         assert_eq!(recs.len(), 1);
@@ -1096,7 +1097,6 @@ mod tests {
             input_hash: None,
             inputs: None,
             facts: None,
-            truncated: false,
         }
     }
 

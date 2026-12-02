@@ -57,6 +57,11 @@ impl RunEvidence {
 
 /// Analyze a run: `calls` are the parsed tool calls, `log` the raw session JSONL.
 pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
+    analyze_trace(calls, &crate::trace::decode_claude(log, Some(&[])), name)
+}
+
+/// [`analyze`] with the session already decoded.
+pub fn analyze_trace(calls: &[ToolCall], trace: &crate::trace::Trace, name: &str) -> RunEvidence {
     let skill_md_suffix = format!(".claude/skills/{name}/SKILL.md");
     let mut ev = RunEvidence::default();
     for call in calls {
@@ -79,7 +84,7 @@ pub fn analyze(calls: &[ToolCall], log: &str, name: &str) -> RunEvidence {
             _ => {}
         }
     }
-    let log = scan_log(log);
+    let log = LogScan::of(trace);
     ev.listed = log.listed;
     ev.tokens = log.tokens;
     ev.max_turns_reached = log.max_turns_reached;
@@ -94,11 +99,22 @@ pub(crate) struct LogScan {
     pub max_turns_reached: bool,
 }
 
+impl LogScan {
+    /// Skill listings, the main log's raw tokens, and max-turns of a decoded session.
+    pub(crate) fn of(t: &crate::trace::Trace) -> LogScan {
+        LogScan {
+            listed: t.listed(),
+            tokens: crate::ledger::Usage::of_main_log(t).total(),
+            max_turns_reached: t.max_turns_reached(),
+        }
+    }
+}
+
 /// Scan session JSONL for skill listings, usage and max-turns. Unknown and malformed lines
 /// are skipped.
+#[cfg(test)]
 pub(crate) fn scan_log(log: &str) -> LogScan {
-    let t = crate::trace::decode_claude(log, Some(&[]));
-    LogScan { listed: t.listed(), tokens: t.usage().total(), max_turns_reached: t.max_turns_reached() }
+    LogScan::of(&crate::trace::decode_claude(log, Some(&[])))
 }
 
 /// The listed names that are Claude Code built-ins.

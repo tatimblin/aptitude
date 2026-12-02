@@ -12,9 +12,9 @@
 //! v1 lines read with `usage: None`. v3 added `input_hash` / `inputs` (what the agent saw,
 //! split into prompt, fixture, context and settings; assertions and the test name are not
 //! part of it), `facts` (tool calls by outcome, API calls, denials by command shape, the
-//! Claude Code version and model id) and `truncated`. Older lines read with these empty;
-//! [`RunFacts::from_session`] derives the facts from a session log that still exists, and
-//! readers do that lazily: the ledger file is never rewritten.
+//! Claude Code version and model id). Older lines read with these empty; [`RunFacts::of`]
+//! derives the facts from a session log that still exists, and readers do that lazily: the
+//! ledger file is never rewritten. [`migrate`] reads every line shape ever written.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -93,9 +93,9 @@ pub struct RunRecord {
     pub skill_invoked: Option<bool>,
     /// Skills invoked during the run (Skill tool `skill` values), in order.
     pub skills_invoked: Vec<String>,
-    /// Raw total tokens, written by older ledger writers only and still read from their
-    /// lines. [`RunRecord::usage`] has the split; [`RunRecord::raw_tokens`] reads either.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Raw total tokens of v1/v2 lines: read, never written. [`RunRecord::usage`] has the
+    /// split; [`RunRecord::raw_tokens`] reads either.
+    #[serde(default, skip_serializing)]
     pub tokens: Option<u64>,
     /// Token usage by kind, from the session log (v2; `None` in v1 lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,16 +107,44 @@ pub struct RunRecord {
     /// The parts of `input_hash` (v3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Inputs>,
-    /// Facts from the session log (v3; derive them for older lines with
-    /// [`RunFacts::from_session`]).
+    /// Facts from the session log (v3; derive them for older lines with [`RunFacts::of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<RunFacts>,
-    /// The run was stopped early (reserved; always false so far).
-    #[serde(default)]
-    pub truncated: bool,
 }
 
 impl RunRecord {
+    /// A record of a run that finished now, at [`VERSION`]: which command made it
+    /// (`source`), what ran (`test_path`, `test_name`, `arm`, `steering_hash`, `model`).
+    /// The caller fills in the results, the session (log, usage, [`RunFacts::of`]) and the
+    /// inputs.
+    pub fn new(source: &str, test_path: PathBuf, test_name: String, arm: Arm, steering_hash: String, model: Option<String>) -> Self {
+        RunRecord {
+            v: VERSION,
+            ts: crate::template::now_secs(),
+            source: source.to_string(),
+            test_path,
+            test_name,
+            arm,
+            steering_hash,
+            model,
+            session_log: None,
+            passed: false,
+            assertions: Vec::new(),
+            skill_invoked: None,
+            skills_invoked: Vec::new(),
+            tokens: None,
+            usage: None,
+            input_hash: None,
+            inputs: None,
+            facts: None,
+        }
+    }
+
+    /// Whether assertion `id` passed in this run (a run without it counts as a failure).
+    pub fn assertion_passed(&self, id: &str) -> bool {
+        self.assertions.iter().any(|a| a.id == id && a.passed)
+    }
+
     /// The steering version of the run: `input_hash` when recorded (v3), else the older
     /// `steering_hash`.
     pub fn version(&self) -> &str {
@@ -246,13 +274,12 @@ impl RunFacts {
         f
     }
 
-    /// Facts of a Claude Code session log (subagent logs included); `None` when it cannot be
-    /// read or parsed.
-    pub fn from_session(log: &Path) -> Option<RunFacts> {
-        let trace = crate::trace::read_claude(log, std::time::Duration::ZERO).ok()?;
-        let calls = trace.tool_calls().ok()?;
-        Some(RunFacts::from_trace(&trace, &calls))
+    /// Facts of a decoded session (subagent logs included); `None` when its calls cannot
+    /// all be read ([`crate::trace::Trace::tool_calls`]).
+    pub fn of(trace: &crate::trace::Trace) -> Option<RunFacts> {
+        Some(RunFacts::from_trace(trace, &trace.tool_calls().ok()?))
     }
+
 }
 
 /// The shape of a call, for grouping denials: [`command_shape`] for Bash, the file name of
@@ -389,6 +416,12 @@ impl Usage {
         crate::trace::decode_claude(log, Some(&[])).usage()
     }
 
+    /// Usage of the main log of a decoded session (its subagent logs left out).
+    pub fn of_main_log(trace: &crate::trace::Trace) -> Usage {
+        let events = trace.events.iter().filter(|e| matches!(e, crate::trace::Event::Api(a) if a.file == 0)).cloned().collect();
+        crate::trace::Trace { events, ..Default::default() }.usage()
+    }
+
     /// Usage of a session log plus its `<session>/subagents/*.jsonl`; `None` when the log
     /// cannot be read.
     pub fn from_session(log: &Path) -> Option<Usage> {
@@ -501,13 +534,28 @@ pub fn append(root: &Path, record: &RunRecord) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// All parseable records, oldest first. A missing ledger is an empty list.
+/// One ledger line as a [`RunRecord`], whichever version wrote it; `None` for a line that
+/// is not a record (readers skip it). The shapes:
+///
+/// - v1: no `usage`; the raw total is `tokens` ([`RunRecord::raw_tokens`] reads it).
+/// - v2: `usage` added; `tokens` still written.
+/// - v3: `input_hash`, `inputs`, `facts`; `tokens` no longer written; early v3 lines
+///   carry `truncated` (always false, never read), which is dropped.
+/// - every version: `steering_hash` (the version of v1/v2 lines, see
+///   [`RunRecord::version`]) and `source` as written, older commands' `check` and `prune`
+///   included (`run --without` shows it in its reuse line).
+pub fn migrate(mut line: serde_json::Value) -> Option<RunRecord> {
+    line.as_object_mut()?.remove("truncated");
+    serde_json::from_value(line).ok()
+}
+
+/// All parseable records ([`migrate`]), oldest first. A missing ledger is an empty list.
 pub fn read(root: &Path) -> Vec<RunRecord> {
     let Ok(text) = std::fs::read_to_string(path(root)) else {
         return Vec::new();
     };
     text.lines()
-        .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
+        .filter_map(|l| migrate(serde_json::from_str(l).ok()?))
         .collect()
 }
 
@@ -804,7 +852,7 @@ mod tests {
                 ("Read", serde_json::json!({"file_path": "/w/notes/a.md"}), "ok"),
             ],
         );
-        let f = RunFacts::from_session(&log).unwrap();
+        let f = RunFacts::of(&crate::trace::read_claude(&log, std::time::Duration::ZERO).unwrap()).unwrap();
         assert_eq!(f.calls, Calls { total: 3, denied: 1, errored: 1 });
         assert_eq!(f.api_calls, 3);
         assert_eq!(
@@ -816,27 +864,57 @@ mod tests {
             }]
         );
         assert_eq!((f.claude_version.as_deref(), f.model_id.as_deref()), (Some("2.1.334"), Some("claude-sonnet-5-5")));
-        assert!(RunFacts::from_session(&d.path().join("gone.jsonl")).is_none());
+    }
+
+    fn line(json: &str) -> Option<RunRecord> {
+        migrate(serde_json::from_str(json).unwrap())
     }
 
     #[test]
-    fn v2_lines_read_without_v3_fields_and_v3_round_trips() {
-        let line = r#"{"v":2,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"abcd1234","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}}"#;
-        let r: RunRecord = serde_json::from_str(line).unwrap();
-        assert_eq!((r.input_hash.as_deref(), r.facts.as_ref(), r.truncated), (None, None, false));
-        assert_eq!(r.version(), "abcd1234");
+    fn migrate_reads_v1_lines() {
+        let r = line(r#"{"v":1,"ts":1,"source":"check","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"x","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5}"#).unwrap();
+        assert_eq!((r.v, r.tokens, r.usage, r.raw_tokens()), (1, Some(5), None, Some(5)));
+        assert_eq!((r.source.as_str(), r.version()), ("check", "x"));
+        assert_eq!((r.input_hash.as_ref(), r.facts.as_ref()), (None, None));
+    }
+
+    #[test]
+    fn migrate_reads_v2_lines() {
+        let r = line(r#"{"v":2,"ts":1,"source":"prune","test_path":"t","test_name":"t","arm":{"kind":"variant","item_id":"i"},"steering_hash":"abcd1234","model":"sonnet","session_log":null,"passed":true,"assertions":[{"id":"a","passed":true}],"skill_invoked":null,"skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}}"#).unwrap();
+        assert_eq!((r.tokens, r.raw_tokens()), (Some(5), Some(5)));
+        assert_eq!(r.usage, Some(Usage { input: 1, ..Default::default() }));
+        assert_eq!((r.source.as_str(), r.version()), ("prune", "abcd1234"));
+        assert_eq!((r.input_hash.as_deref(), r.facts.as_ref()), (None, None));
+        assert_eq!(r.arm, Arm::Variant { item_id: "i".into() });
+    }
+
+    #[test]
+    fn migrate_reads_v3_lines_with_and_without_truncated() {
         let inputs = Inputs { prompt: "1".into(), fixture: "2".into(), context: "3".into(), settings: "4".into() };
-        let mut r3 = r.clone();
-        r3.v = VERSION;
-        r3.input_hash = Some(inputs.hash());
-        r3.inputs = Some(inputs.clone());
-        r3.facts = Some(RunFacts { api_calls: 2, ..Default::default() });
-        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r3).unwrap()).unwrap();
-        assert_eq!(back, r3);
-        assert_eq!(back.version(), inputs.hash());
+        let early = format!(
+            r#"{{"v":3,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{{"kind":"without_context"}},"steering_hash":"abcd1234","model":null,"session_log":null,"passed":false,"assertions":[],"skill_invoked":null,"skills_invoked":[],"usage":{{"input":2,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}},"input_hash":"{}","inputs":{},"facts":{{"calls":{{"total":1,"denied":0,"errored":0}},"api_calls":2,"denials":[]}},"truncated":false}}"#,
+            inputs.hash(),
+            serde_json::to_string(&inputs).unwrap()
+        );
+        let r = line(&early).unwrap();
+        assert_eq!((r.version(), r.inputs.as_ref()), (inputs.hash().as_str(), Some(&inputs)));
+        assert_eq!((r.tokens, r.raw_tokens()), (None, Some(2)));
+        assert_eq!(r.facts.as_ref().map(|f| f.api_calls), Some(2));
+        // What this build writes reads back the same, without `truncated` or `tokens`.
+        let written = serde_json::to_string(&r).unwrap();
+        assert!(!written.contains("truncated") && !written.contains("\"tokens\""), "{written}");
+        assert_eq!(line(&written).unwrap(), r);
         let other = Inputs { context: "9".into(), settings: "8".into(), ..inputs.clone() };
         assert_eq!(other.changed(&inputs), ["context", "settings"]);
         assert_ne!(other.hash(), inputs.hash());
+    }
+
+    #[test]
+    fn migrate_skips_lines_that_are_not_records() {
+        assert!(line("[1]").is_none());
+        assert!(line(r#"{"v":3}"#).is_none());
+        // A record without `steering_hash` was never written; it is not read either.
+        assert!(line(r#"{"v":1,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[]}"#).is_none());
     }
 
     #[test]
@@ -877,25 +955,11 @@ mod tests {
 
     fn rec(arm: Arm, passed: bool) -> RunRecord {
         RunRecord {
-            v: VERSION,
             ts: 1,
-            source: "run".into(),
-            test_path: "tests/x/t.aptitude.yaml".into(),
-            test_name: "t".into(),
-            arm,
-            steering_hash: "0000abcd".into(),
-            model: Some("sonnet".into()),
-            session_log: None,
             passed,
             assertions: vec![AssertionResult { id: "a".into(), passed }],
             skill_invoked: Some(passed),
-            skills_invoked: vec![],
-            tokens: Some(10),
-            usage: None,
-            input_hash: None,
-            inputs: None,
-            facts: None,
-            truncated: false,
+            ..RunRecord::new("run", "tests/x/t.aptitude.yaml".into(), "t".into(), arm, "0000abcd".into(), Some("sonnet".into()))
         }
     }
 
@@ -923,22 +987,6 @@ mod tests {
             u.describe(Some("claude-sonnet-5-5")),
             "4,112 weighted at claude-sonnet-5-5 (input 12, cache read 20,000 ×0.05, cache write 400 5m + 1,000 1h, output 120)"
         );
-    }
-
-    #[test]
-    fn v1_lines_read_without_usage() {
-        let line = r#"{"v":1,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"x","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5}"#;
-        let r: RunRecord = serde_json::from_str(line).unwrap();
-        assert_eq!((r.tokens, r.usage, r.raw_tokens()), (Some(5), None, Some(5)));
-        let mut r2 = r.clone();
-        r2.usage = Some(Usage { input: 1, ..Default::default() });
-        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r2).unwrap()).unwrap();
-        assert_eq!(back, r2);
-        // Current writers leave `tokens` out; the raw count comes from the usage.
-        r2.tokens = None;
-        let line = serde_json::to_string(&r2).unwrap();
-        assert!(!line.contains("\"tokens\""), "{line}");
-        assert_eq!(serde_json::from_str::<RunRecord>(&line).unwrap().raw_tokens(), Some(1));
     }
 
     #[test]

@@ -1104,7 +1104,6 @@ mod tests {
             input_hash: None,
             inputs: None,
             facts: None,
-            truncated: false,
         }
     }
 

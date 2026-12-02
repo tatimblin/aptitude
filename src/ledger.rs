@@ -8,7 +8,12 @@
 //! Code keeps it (~5 weeks).
 //!
 //! The format is versioned (`v`). Readers skip lines they cannot parse. v2 added `usage`;
-//! v1 lines read with `usage: None`.
+//! v1 lines read with `usage: None`. v3 added `input_hash` / `inputs` (what the agent saw,
+//! split into prompt, fixture, context and settings; assertions and the test name are not
+//! part of it), `facts` (tool calls by outcome, API calls, denials by command shape, the
+//! Claude Code version and model id) and `truncated`. Older lines read with these empty;
+//! [`RunFacts::from_session`] derives the facts from a session log that still exists, and
+//! readers do that lazily: the ledger file is never rewritten.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Ledger format version written by this build.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// File name under `<repo>/.aptitude/`.
 pub const FILE: &str = "runs.jsonl";
@@ -90,6 +95,254 @@ pub struct RunRecord {
     /// Token usage by kind, from the session log (v2; `None` in v1 lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Hash (8 hex) of what the agent saw: [`Inputs::hash`] (v3). Ledger reuse keys on it;
+    /// older lines have only `steering_hash`, which also covers the assertions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hash: Option<String>,
+    /// The parts of `input_hash` (v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Inputs>,
+    /// Facts from the session log (v3; derive them for older lines with
+    /// [`RunFacts::from_session`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<RunFacts>,
+    /// The run was stopped early (reserved; always false so far).
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl RunRecord {
+    /// The steering version of the run: `input_hash` when recorded (v3), else the older
+    /// `steering_hash`.
+    pub fn version(&self) -> &str {
+        self.input_hash.as_deref().unwrap_or(&self.steering_hash)
+    }
+
+    /// Weighted tokens, with the cache-read weight of the run's model id when known.
+    pub fn weighted(&self) -> Option<u64> {
+        let model = self.facts.as_ref().and_then(|f| f.model_id.as_deref());
+        self.usage.as_ref().map(|u| u.weighted_for(model))
+    }
+}
+
+/// The parts of what a test's agent run sees, each an 8-hex hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inputs {
+    /// The test's `prompt:` as written (before `template:` rendering).
+    pub prompt: String,
+    /// The fixture tree, minus the paths `context:` puts there.
+    pub fixture: String,
+    /// The `context:` sources.
+    pub context: String,
+    /// Agent, resolved run settings (model, permissions, tools, args), `git:`, `mcp:`,
+    /// `template:`.
+    pub settings: String,
+}
+
+impl Inputs {
+    /// Hash of the four parts: the run's `input_hash`.
+    pub fn hash(&self) -> String {
+        content_hash(&[&self.prompt, &self.fixture, &self.context, &self.settings], &[])
+    }
+
+    /// Names of the parts that differ from `prev`: context, fixture, prompt, settings.
+    pub fn changed(&self, prev: &Inputs) -> Vec<&'static str> {
+        [
+            ("context", &self.context, &prev.context),
+            ("fixture", &self.fixture, &prev.fixture),
+            ("prompt", &self.prompt, &prev.prompt),
+            ("settings", &self.settings, &prev.settings),
+        ]
+        .into_iter()
+        .filter(|(_, a, b)| a != b)
+        .map(|(n, _, _)| n)
+        .collect()
+    }
+}
+
+/// Tool calls of one run by outcome (main session and subagents).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Calls {
+    pub total: u32,
+    pub denied: u32,
+    pub errored: u32,
+}
+
+/// One denied call, without its arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DenialFact {
+    pub tool: String,
+    /// [`call_shape`]: script + subcommand or first command word (Bash), file name
+    /// otherwise. Never the full command.
+    pub shape: String,
+    /// `permissionDecision.reasonCode`, when the log has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Facts about one run from its session log.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFacts {
+    pub calls: Calls,
+    /// API calls: distinct assistant message ids.
+    pub api_calls: u32,
+    pub denials: Vec<DenialFact>,
+    /// The log's `version` field (Claude Code's version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_version: Option<String>,
+    /// The first assistant `message.model` (the ledger's `model` may be an alias).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+impl RunFacts {
+    /// Facts of `calls` (parsed with outcomes) and the session JSONL `texts` (main log first,
+    /// then subagent logs).
+    pub fn from_parts(calls: &[crate::parser::ToolCall], texts: &[String]) -> RunFacts {
+        use crate::parser::ToolOutcome;
+        let mut f = RunFacts::default();
+        let mut ids = std::collections::HashSet::new();
+        let mut codes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for line in texts.iter().flat_map(|t| t.lines()) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if f.claude_version.is_none() {
+                f.claude_version = v.get("version").and_then(|x| x.as_str()).map(str::to_string);
+            }
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("assistant") => {
+                    let msg = &v["message"];
+                    if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
+                        ids.insert(id.to_string());
+                    }
+                    if f.model_id.is_none() {
+                        f.model_id =
+                            msg.get("model").and_then(|m| m.as_str()).filter(|m| !m.starts_with('<')).map(str::to_string);
+                    }
+                }
+                Some("user") => {
+                    let Some(code) = v.pointer("/permissionDecision/reasonCode").and_then(|c| c.as_str()) else {
+                        continue;
+                    };
+                    for b in v.pointer("/message/content").and_then(|c| c.as_array()).into_iter().flatten() {
+                        if let Some(id) = b.get("tool_use_id").and_then(|i| i.as_str()) {
+                            codes.insert(id.to_string(), code.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        f.api_calls = ids.len() as u32;
+        for c in calls {
+            f.calls.total += 1;
+            match c.outcome {
+                Some(ToolOutcome::Denied) => {
+                    f.calls.denied += 1;
+                    f.denials.push(DenialFact {
+                        tool: c.name.clone(),
+                        shape: call_shape(c),
+                        reason_code: c.id.as_ref().and_then(|i| codes.get(i)).cloned(),
+                    });
+                }
+                Some(ToolOutcome::Error) => f.calls.errored += 1,
+                _ => {}
+            }
+        }
+        f
+    }
+
+    /// Facts of a Claude Code session log (subagent logs included); `None` when it cannot be
+    /// read or parsed.
+    pub fn from_session(log: &Path) -> Option<RunFacts> {
+        let texts = session_texts(log)?;
+        let calls = crate::agents::AgentHarness::new()
+            .parse_session_file(Some(crate::agents::AgentType::Claude), log)
+            .ok()?;
+        Some(RunFacts::from_parts(&calls, &texts))
+    }
+}
+
+/// The text of a session log, then of each `<session>/subagents/*.jsonl` (sorted); `None`
+/// when the log cannot be read.
+pub fn session_texts(log: &Path) -> Option<Vec<String>> {
+    let mut out = vec![std::fs::read_to_string(log).ok()?];
+    if let Ok(rd) = std::fs::read_dir(log.with_extension("").join("subagents")) {
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .collect();
+        files.sort();
+        out.extend(files.iter().filter_map(|f| std::fs::read_to_string(f).ok()));
+    }
+    Some(out)
+}
+
+/// The shape of a call, for grouping denials: [`command_shape`] for Bash, the file name of
+/// the target path otherwise (empty when it has none).
+pub fn call_shape(call: &crate::parser::ToolCall) -> String {
+    if call.name == "Bash" {
+        return call.params.get("command").and_then(|c| c.as_str()).map(command_shape).unwrap_or_default();
+    }
+    let t = call.target();
+    t.rsplit('/').next().unwrap_or(t).chars().take(60).collect()
+}
+
+const SCRIPT_EXTS: [&str; 8] = [".py", ".sh", ".js", ".mjs", ".ts", ".rb", ".pl", ".bash"];
+
+/// The shape of a shell command, never its arguments: the first script it runs (by file
+/// name) plus its subcommand when the next word is one (`local_routine.py add`), else the
+/// first command word (`grep`). `, variable set` is appended when a statement assigns a
+/// shell variable.
+pub fn command_shape(cmd: &str) -> String {
+    fn unquote(t: &str) -> String {
+        t.chars().filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '`')).collect()
+    }
+    fn is_assign(t: &str) -> bool {
+        let Some((name, _)) = t.split_once('=') else { return false };
+        name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    fn base(w: &str) -> String {
+        w.rsplit('/').next().unwrap_or(w).to_string()
+    }
+    let statements: Vec<Vec<String>> = cmd
+        .split(['\n', ';', '|', '&'])
+        .map(|seg| seg.split_whitespace().map(unquote).filter(|w| !w.is_empty()).collect::<Vec<_>>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let assigns = statements.iter().any(|w| {
+        let first = if w[0] == "export" { w.get(1).map(String::as_str).unwrap_or("") } else { w[0].as_str() };
+        is_assign(first)
+    });
+    let script = statements.iter().find_map(|words| {
+        words.iter().enumerate().find_map(|(i, w)| {
+            let b = base(w);
+            if is_assign(w) || !SCRIPT_EXTS.iter().any(|e| b.ends_with(e)) {
+                return None;
+            }
+            let sub = words.get(i + 1).filter(|n| {
+                n.starts_with(|c: char| c.is_ascii_lowercase())
+                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+            Some(match sub {
+                Some(s) => format!("{b} {s}"),
+                None => b,
+            })
+        })
+    });
+    let mut shape = script.unwrap_or_else(|| {
+        statements
+            .iter()
+            .flatten()
+            .find(|w| !is_assign(w) && w.as_str() != "export")
+            .map(|w| base(w))
+            .unwrap_or_default()
+    });
+    if assigns {
+        shape.push_str(", variable set");
+    }
+    shape
 }
 
 /// Token usage of one run, by kind, summed over API calls (deduplicated by message id),
@@ -118,9 +371,19 @@ impl Usage {
         [self.input, self.cache_read, self.cache_write_5m, self.cache_write_1h, self.output]
     }
 
-    /// Weighted tokens: each kind times its [`Usage::WEIGHTS`] entry, rounded.
+    /// Weighted tokens with [`Usage::WEIGHTS`] (a model whose cache-read price is not
+    /// known); [`Usage::weighted_for`] uses the model's.
     pub fn weighted(&self) -> u64 {
-        self.parts().iter().zip(Self::WEIGHTS).map(|(n, w)| *n as f64 * w).sum::<f64>().round() as u64
+        self.weighted_for(None)
+    }
+
+    /// Weighted tokens for `model_id` (input-token equivalents for that model): each kind
+    /// times its [`Usage::WEIGHTS`] entry, with the cache-read weight from
+    /// [`cache_read_weight`], rounded.
+    pub fn weighted_for(&self, model_id: Option<&str>) -> u64 {
+        let mut w = Self::WEIGHTS;
+        w[1] = cache_read_weight(model_id).0;
+        self.parts().iter().zip(w).map(|(n, w)| *n as f64 * w).sum::<f64>().round() as u64
     }
 
     /// Raw sum of every kind (the v1 `tokens` value).
@@ -202,6 +465,32 @@ impl Usage {
         }
         Some(out)
     }
+}
+
+/// Cache-read price relative to uncached input, by model id (matched by substring, first
+/// match wins). Anthropic pricing, checked 2026-12-01. Cache writes (1.25x 5m, 2x 1h) and
+/// output (5x) are the same for all of these. Haiku 5.5 is not listed: its cache-read price
+/// was not known, so it gets the default 0.1.
+pub const CACHE_READ_WEIGHTS: &[(&str, f64)] = &[
+    ("fable-5-1", 0.025),
+    ("fable-5-2", 0.025),
+    ("mythos-5-1", 0.025),
+    ("mythos-5-2", 0.025),
+    ("sonnet-5-5", 0.05),
+    ("opus-5-5", 0.05),
+    ("sonnet-5", 0.1),
+    ("opus-5", 0.1),
+    ("sonnet-4", 0.1),
+    ("opus-4", 0.1),
+    ("haiku-4-5", 0.1),
+];
+
+/// The cache-read weight of `model_id` and whether it is listed in [`CACHE_READ_WEIGHTS`];
+/// unknown models (and `None`) get 0.1.
+pub fn cache_read_weight(model_id: Option<&str>) -> (f64, bool) {
+    model_id
+        .and_then(|m| CACHE_READ_WEIGHTS.iter().find(|(p, _)| m.contains(p)))
+        .map_or((Usage::WEIGHTS[1], false), |(_, w)| (*w, true))
 }
 
 /// Group digits: 1234567 -> "1,234,567".
@@ -315,9 +604,117 @@ pub fn content_hash(labels: &[&str], paths: &[&Path]) -> String {
     format!("{h:08x}")
 }
 
+/// Synthetic Claude Code session logs for tests.
+#[cfg(test)]
+pub(crate) mod test_log {
+    use serde_json::json;
+    use std::path::Path;
+
+    /// Write a session log at `path` with `cwd`, one assistant message (own id, usage
+    /// 100 input + 1000 cache read + 10 output) per call, each answered by a result:
+    /// `outcome` is `ok`, `error` or `denied:<reasonCode>`. Calls are `(tool, input)`.
+    pub fn write(path: &Path, cwd: &str, calls: &[(&str, serde_json::Value, &str)]) {
+        let mut lines = vec![json!({"type":"user","version":"2.1.334","cwd":cwd,"message":{"role":"user","content":"the prompt"}})];
+        for (i, (tool, input, outcome)) in calls.iter().enumerate() {
+            let id = format!("toolu_{i}");
+            lines.push(json!({"type":"assistant","version":"2.1.334","cwd":cwd,"timestamp":format!("2026-12-01T00:00:{i:02}Z"),
+                "message":{"id":format!("msg_{i}"),"model":"claude-sonnet-5-5","role":"assistant",
+                    "content":[{"type":"tool_use","id":id,"name":tool,"input":input}],
+                    "usage":{"input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":10}}}));
+            let result = json!([{"type":"tool_result","tool_use_id":id,"is_error":*outcome != "ok","content":"r"}]);
+            lines.push(match outcome.strip_prefix("denied:") {
+                Some(code) => json!({"type":"user","cwd":cwd,"permissionDecision":{"decision":"reject","reasonCode":code},
+                    "toolDenialKind":"user-rejected","message":{"role":"user","content":result}}),
+                None => json!({"type":"user","cwd":cwd,"message":{"role":"user","content":result}}),
+            });
+        }
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        std::fs::write(path, text.join("\n") + "\n").unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_shapes_never_keep_arguments() {
+        assert_eq!(command_shape("python3 /tmp/w/.claude/skills/x/scripts/local_routine.py add --at \"2027-03-01 09:00\" 'Renegotiate'"), "local_routine.py add");
+        assert_eq!(
+            command_shape("SKILL_DIR=/a/b/local-routine; python3 \"$SKILL_DIR\"/scripts/local_routine.py status"),
+            "local_routine.py status, variable set"
+        );
+        assert_eq!(command_shape("grep -A5 '\"SessionStart\"' ~/.claude/settings.json"), "grep");
+        assert_eq!(command_shape("claude plugin details local-routine 2>&1 | head -20"), "claude");
+        assert_eq!(command_shape("bash scripts/run.sh --flag"), "run.sh");
+        assert_eq!(command_shape("export X=1 && ls -la"), "ls, variable set");
+        assert_eq!(command_shape(""), "");
+    }
+
+    #[test]
+    fn cache_read_weight_by_model() {
+        assert_eq!(cache_read_weight(Some("claude-sonnet-5-5")), (0.05, true));
+        assert_eq!(cache_read_weight(Some("claude-opus-5-5-20261101")), (0.05, true));
+        assert_eq!(cache_read_weight(Some("claude-fable-5-2")), (0.025, true));
+        assert_eq!(cache_read_weight(Some("claude-sonnet-5")), (0.1, true));
+        assert_eq!(cache_read_weight(Some("claude-haiku-4-5")), (0.1, true));
+        assert_eq!(cache_read_weight(Some("claude-haiku-5-5")), (0.1, false));
+        assert_eq!(cache_read_weight(None), (0.1, false));
+        let u = Usage { input: 100, cache_read: 10_000, output: 10, ..Default::default() };
+        assert_eq!(u.weighted(), 100 + 1000 + 50);
+        assert_eq!(u.weighted_for(Some("claude-sonnet-5-5")), 100 + 500 + 50);
+    }
+
+    #[test]
+    fn facts_from_a_session_log() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("s.jsonl");
+        test_log::write(
+            &log,
+            "/w",
+            &[
+                ("Bash", serde_json::json!({"command": "SKILL_DIR=/w/s; python3 $SKILL_DIR/scripts/r.py status"}), "denied:bashMiss:assigned-variable"),
+                ("Bash", serde_json::json!({"command": "false"}), "error"),
+                ("Read", serde_json::json!({"file_path": "/w/notes/a.md"}), "ok"),
+            ],
+        );
+        let f = RunFacts::from_session(&log).unwrap();
+        assert_eq!(f.calls, Calls { total: 3, denied: 1, errored: 1 });
+        assert_eq!(f.api_calls, 3);
+        assert_eq!(
+            f.denials,
+            [DenialFact {
+                tool: "Bash".into(),
+                shape: "r.py status, variable set".into(),
+                reason_code: Some("bashMiss:assigned-variable".into())
+            }]
+        );
+        assert_eq!((f.claude_version.as_deref(), f.model_id.as_deref()), (Some("2.1.334"), Some("claude-sonnet-5-5")));
+        assert!(RunFacts::from_session(&d.path().join("gone.jsonl")).is_none());
+    }
+
+    #[test]
+    fn v2_lines_read_without_v3_fields_and_v3_round_trips() {
+        let line = r#"{"v":2,"ts":1,"source":"run","test_path":"t","test_name":"t","arm":{"kind":"as_is"},"steering_hash":"abcd1234","model":null,"session_log":null,"passed":true,"assertions":[],"skill_invoked":null,"skills_invoked":[],"tokens":5,"usage":{"input":1,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0,"output":0}}"#;
+        let r: RunRecord = serde_json::from_str(line).unwrap();
+        assert_eq!((r.input_hash.as_deref(), r.facts.as_ref(), r.truncated), (None, None, false));
+        assert_eq!(r.version(), "abcd1234");
+        let inputs = Inputs { prompt: "1".into(), fixture: "2".into(), context: "3".into(), settings: "4".into() };
+        let mut r3 = r.clone();
+        r3.v = VERSION;
+        r3.input_hash = Some(inputs.hash());
+        r3.inputs = Some(inputs.clone());
+        r3.facts = Some(RunFacts { api_calls: 2, ..Default::default() });
+        let back: RunRecord = serde_json::from_str(&serde_json::to_string(&r3).unwrap()).unwrap();
+        assert_eq!(back, r3);
+        assert_eq!(back.version(), inputs.hash());
+        let other = Inputs { context: "9".into(), settings: "8".into(), ..inputs.clone() };
+        assert_eq!(other.changed(&inputs), ["context", "settings"]);
+        assert_ne!(other.hash(), inputs.hash());
+    }
 
     #[test]
     fn ledger_errors_become_warnings() {
@@ -372,6 +769,10 @@ mod tests {
             skills_invoked: vec![],
             tokens: Some(10),
             usage: None,
+            input_hash: None,
+            inputs: None,
+            facts: None,
+            truncated: false,
         }
     }
 

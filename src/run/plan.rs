@@ -17,11 +17,11 @@ use serde::Serialize;
 use crate::config::{Config, RunSettings};
 use crate::ledger::{Arm, RunRecord};
 
-/// The tokens one ledger run counts toward an estimate (`None`: the run has no count).
-/// Weighted tokens of one ledger run. Runs recorded before ledger v2 have only a raw sum,
-/// which is not comparable (cache reads counted at full weight): they are not used.
+/// Weighted tokens of one ledger run (cache reads at its model's weight, see
+/// [`RunRecord::weighted`]). Runs recorded before ledger v2 have only a raw sum, which is
+/// not comparable (cache reads counted at full weight): they are not used.
 pub fn ledger_estimate(record: &RunRecord) -> Option<u64> {
-    record.usage.as_ref().map(|u| u.weighted())
+    record.weighted()
 }
 
 /// Tokens per run and what that number is based on.
@@ -105,6 +105,9 @@ pub struct PlanRow {
     pub confirm_max: u64,
     /// Ledger runs reused instead of run.
     pub reused: u64,
+    /// Of `reused`, those with stored results only (session log gone); the others are
+    /// re-evaluated on their session logs.
+    pub reused_stored: u64,
     pub tokens_per_run: u64,
     /// `runs × tokens_per_run`.
     pub est_tokens: u64,
@@ -123,6 +126,7 @@ impl PlanRow {
             runs,
             confirm_max: 0,
             reused: 0,
+            reused_stored: 0,
             tokens_per_run: est.per_run,
             est_tokens: runs * est.per_run,
             basis: est.basis,
@@ -208,7 +212,12 @@ impl RunPlan {
         }
         let width = self.rows.iter().map(|r| r.path.display().to_string().len()).max().unwrap_or(0);
         for r in &self.rows {
-            let reused = if r.reused > 0 { format!(", {} reused", r.reused) } else { String::new() };
+            let reused = if r.reused > 0 {
+                let basis = crate::run::variant::reuse_basis(r.reused as u32, r.reused_stored as u32);
+                format!(", {} reusable ({basis})", r.reused)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 s,
                 "  {:<width$}  {}{reused}  ~{} tokens ({}/run: {})",
@@ -271,7 +280,7 @@ pub fn test_row(
     let (name, steering) = match &loaded {
         Some((t, opts)) => {
             let settings = crate::run::variant::resolved_settings(config, opts, cli);
-            (t.name.clone(), Some(crate::run::variant::Steering::new(test, opts, settings)))
+            (t.name.clone(), Some(crate::run::variant::Steering::new(t, test, opts, settings)))
         }
         None => (rel.display().to_string(), None),
     };
@@ -281,7 +290,7 @@ pub fn test_row(
     let same = records
         .iter()
         .filter(|r| r.test_path == rel && r.arm == arm && (model.is_none() || r.model == model));
-    let same_steering = |r: &RunRecord| steering.as_ref().is_some_and(|s| s.hash(r.model.as_deref()) == r.steering_hash);
+    let same_steering = |r: &RunRecord| steering.as_ref().is_some_and(|s| s.same_version(r));
     let est = estimate_noting_old(same, steering.is_some().then_some(&same_steering as &dyn Fn(&RunRecord) -> bool), config.run.default_tokens_per_run.test);
     let detail = if runs == 1 { "1 run".to_string() } else { format!("{runs} runs") };
     PlanRow::new(RowKind::Test, rel, name, u64::from(runs), est, detail)
@@ -327,6 +336,7 @@ pub fn without_rows(records: &[RunRecord], config: &Config, p: &crate::run::vari
             let detail = format!("up to {} new run(s) over 3 arms", t.planned_runs);
             let mut row = PlanRow::new(RowKind::Without, t.test.clone(), t.name.clone(), u64::from(t.planned_runs), est, detail);
             row.reused = reused;
+            row.reused_stored = u64::from(t.reused_stored);
             row
         })
         .collect()
@@ -353,6 +363,10 @@ mod tests {
             skills_invoked: vec![],
             tokens,
             usage: tokens.map(|t| crate::ledger::Usage { input: t, ..Default::default() }),
+            input_hash: None,
+            inputs: None,
+            facts: None,
+            truncated: false,
         }
     }
 
@@ -400,6 +414,27 @@ mod tests {
         assert!(p.render_text().contains("over the cap: 11 new runs exceed the cap of 10"));
         let p = RunPlan::new(rows, Limits { max_runs: 60, max_tokens: Some(400_000) });
         assert!(p.over() && p.over_cap[0].contains("run.max_tokens"));
+    }
+
+    #[test]
+    fn reused_rows_say_how_results_are_got() {
+        let est = Estimate { per_run: 1000, basis: "no history".into() };
+        let mut row = PlanRow::new(RowKind::Without, "t.aptitude.yaml".into(), "t".into(), 1, est, "up to 1 new run(s) over 3 arms".into());
+        row.reused = 5;
+        let text = RunPlan::new(vec![row.clone()], Limits { max_runs: 60, max_tokens: None }).render_text();
+        assert!(text.contains(", 5 reusable (re-evaluated on logs)"), "{text}");
+        row.reused_stored = 2;
+        let text = RunPlan::new(vec![row], Limits { max_runs: 60, max_tokens: None }).render_text();
+        assert!(text.contains(", 5 reusable (re-evaluated on logs, 2 stored (logs gone))"), "{text}");
+    }
+
+    #[test]
+    fn model_aware_estimates() {
+        let mut r = rec("t", "h", None, None);
+        r.usage = Some(crate::ledger::Usage { cache_read: 10_000, ..Default::default() });
+        assert_eq!(ledger_estimate(&r), Some(1000));
+        r.facts = Some(crate::ledger::RunFacts { model_id: Some("claude-sonnet-5-5".into()), ..Default::default() });
+        assert_eq!(ledger_estimate(&r), Some(500));
     }
 
     #[test]

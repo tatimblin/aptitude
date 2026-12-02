@@ -35,7 +35,7 @@ use crate::execute::{execute_test_with_options, RunOptions};
 use crate::experiment::{coverage, edit};
 use crate::ledger::{self, Arm};
 use crate::report::TestReport;
-use crate::stats::{fisher_p, measured_label, n_phrase, Label, StatsConfig, Tally};
+use crate::stats::{fisher_p, measured_label, n_phrase, Label, LogEval, StatsConfig, Tally};
 use crate::steering::{fnv1a32, Item, Load, SourceKind, SteeringModel, TestRef};
 use crate::workspace::Transform;
 use crate::yaml::{Assertion, ContextEntry, Test, TestOptions};
@@ -203,17 +203,30 @@ fn context_skills(opts: &TestOptions) -> Vec<String> {
 }
 
 /// What a test's runs see, for matching ledger records: the resolved settings, the resolved
-/// model (`None` = nothing set anywhere) and the hashed steering content.
+/// model (`None` = nothing set anywhere), the hashed steering content (the older
+/// `steering_hash`, which covers the whole test file) and the [`ledger::Inputs`] parts that
+/// do not depend on the model.
 #[derive(Debug, Clone)]
 pub struct Steering {
     settings: AgentOptions,
     content: Vec<u8>,
+    /// `prompt`, `fixture`, `context` of [`ledger::Inputs`].
+    parts: [String; 3],
+    /// Agent, `git:`, `template:` (hashed into `settings` with the resolved settings).
+    extra: String,
 }
 
 impl Steering {
-    /// The steering of `test_path` run with `settings`.
-    pub fn new(test_path: &Path, test_opts: &TestOptions, settings: AgentOptions) -> Self {
-        Steering { content: steering_content(test_path, test_opts), settings }
+    /// The steering of `test` (at `test_path`) run with `settings`.
+    pub fn new(test: &Test, test_path: &Path, test_opts: &TestOptions, settings: AgentOptions) -> Self {
+        let (fixture, context) = input_parts(test_path, test_opts);
+        let extra = format!("agent:{:?} git:{:?} template:{:?}", test.agent, test_opts.git, test_opts.template);
+        Steering {
+            content: steering_content(test_path, test_opts),
+            settings,
+            parts: [ledger::content_hash(&["prompt", &test.prompt], &[]), fixture, context],
+            extra,
+        }
     }
 
     /// The resolved model.
@@ -221,23 +234,55 @@ impl Steering {
         self.settings.model.as_deref()
     }
 
-    /// 8 hex chars of [`steering_hash`] for a run with `model`.
-    pub fn hash(&self, model: Option<&str>) -> String {
+    fn settings_for(&self, model: Option<&str>) -> AgentOptions {
         let mut s = self.settings.clone();
         s.model = model.map(str::to_string);
-        format!("{:08x}", hash_with(&s, &self.content))
+        s
+    }
+
+    /// 8 hex chars of [`steering_hash`] for a run with `model`.
+    pub fn hash(&self, model: Option<&str>) -> String {
+        format!("{:08x}", hash_with(&self.settings_for(model), &self.content))
+    }
+
+    /// What a run with `model` sees, in parts.
+    pub fn inputs(&self, model: Option<&str>) -> ledger::Inputs {
+        let settings = format!("settings:{:?} {}", self.settings_for(model), self.extra);
+        ledger::Inputs {
+            prompt: self.parts[0].clone(),
+            fixture: self.parts[1].clone(),
+            context: self.parts[2].clone(),
+            settings: ledger::content_hash(&[&settings], &[]),
+        }
+    }
+
+    /// Whether `r` ran this steering version (`input_hash` for v3 records, `steering_hash`
+    /// for older ones), whatever its model.
+    pub fn same_version(&self, r: &ledger::RunRecord) -> bool {
+        match &r.input_hash {
+            Some(i) => *i == self.inputs(r.model.as_deref()).hash(),
+            None => r.steering_hash == self.hash(r.model.as_deref()),
+        }
     }
 
     /// Whether ledger record `r` is a run of this steering: same model and hash when a model
-    /// is resolved; any model, with the hash that model gives, when none is.
-    fn matches(&self, r: &ledger::RunRecord, memo: &mut HashMap<Option<String>, String>) -> bool {
+    /// is resolved; any model, with the hash that model gives, when none is. A v3 record
+    /// matches on `input_hash` (what the agent saw), provided its session log is still
+    /// there to evaluate the current assertions on, or its stored results are for the
+    /// current test file (same `steering_hash`). Older records match on `steering_hash`.
+    fn matches(&self, r: &ledger::RunRecord, memo: &mut HashMap<Option<String>, (String, String)>) -> bool {
         if let Some(m) = self.model() {
             if r.model.as_deref() != Some(m) {
                 return false;
             }
         }
-        let h = memo.entry(r.model.clone()).or_insert_with(|| self.hash(r.model.as_deref()));
-        &r.steering_hash == h
+        let (h, input) = memo
+            .entry(r.model.clone())
+            .or_insert_with(|| (self.hash(r.model.as_deref()), self.inputs(r.model.as_deref()).hash()));
+        match &r.input_hash {
+            Some(i) => i == input && (&r.steering_hash == h || r.session_log.as_deref().is_some_and(Path::is_file)),
+            None => &r.steering_hash == h,
+        }
     }
 }
 
@@ -247,6 +292,9 @@ pub struct Reused {
     pub record: RunRecord,
     pub source: String,
     pub model: Option<String>,
+    /// The results are the stored ones (no test to evaluate, or the session log is gone);
+    /// otherwise the current assertions were evaluated on the session log.
+    pub stored: bool,
 }
 
 /// The ledger runs available for reuse. `persist: false` (config `ledger: false`) keeps
@@ -263,18 +311,31 @@ impl Store {
         Store { root: root.to_path_buf(), persist, records: if persist { ledger::read(root) } else { Vec::new() } }
     }
 
-    /// The most recent `n` runs of `arm` of `test_path` with `steering`.
-    pub fn runs(&self, test_path: &Path, arm: &Arm, steering: &Steering, n: usize) -> Vec<Reused> {
+    /// The most recent `n` runs of `arm` of `test_path` with `steering`. With `eval`, a run
+    /// whose session log still exists gets the results of the test's current assertions
+    /// evaluated on that log; otherwise its stored results.
+    pub fn runs(&self, test_path: &Path, arm: &Arm, steering: &Steering, n: usize, eval: Option<&LogEval>) -> Vec<Reused> {
         let mut memo = HashMap::new();
-        let mut all: Vec<Reused> = self
+        let matching: Vec<&ledger::RunRecord> = self
             .records
             .iter()
             .filter(|r| r.test_path == test_path && &r.arm == arm)
             .filter(|r| steering.matches(r, &mut memo))
-            .map(|r| Reused { record: RunRecord::from_ledger(r), source: r.source.clone(), model: r.model.clone() })
             .collect();
-        let skip = all.len().saturating_sub(n);
-        all.split_off(skip)
+        let skip = matching.len().saturating_sub(n);
+        matching[skip..]
+            .iter()
+            .map(|r| {
+                let mut record = RunRecord::from_ledger(r);
+                let fresh = eval.zip(r.session_log.as_deref()).and_then(|(e, log)| e.on_log(log, &r.assertions));
+                let stored = fresh.is_none();
+                if let Some(a) = fresh {
+                    record.passed = a.iter().all(|a| a.passed);
+                    record.assertions = a;
+                }
+                Reused { record, source: r.source.clone(), model: r.model.clone(), stored }
+            })
+            .collect()
     }
 
     /// Record one run (appended to the ledger when persistent).
@@ -339,6 +400,73 @@ fn steering_content(test_path: &Path, test_opts: &TestOptions) -> Vec<u8> {
         }
     }
     buf
+}
+
+/// What a run of `test` with `settings` sees, in parts (the ledger's `inputs`).
+pub fn inputs(test: &Test, test_path: &Path, test_opts: &TestOptions, settings: &AgentOptions) -> ledger::Inputs {
+    Steering::new(test, test_path, test_opts, settings.clone()).inputs(settings.model.as_deref())
+}
+
+/// The `fixture` and `context` parts of [`ledger::Inputs`]: the fixture tree without the
+/// paths `context:` puts there (and without the test file), and the `context:` sources
+/// (`from:` sources, fixture paths, `without:` replacements).
+fn input_parts(test_path: &Path, test_opts: &TestOptions) -> (String, String) {
+    let test_dir = test_path.parent().unwrap_or(Path::new("/"));
+    let fixture = test_opts.fixture.as_ref().map(|f| test_dir.join(f));
+    let mut context: Vec<u8> = Vec::new();
+    let mut add = |label: &str, p: &Path| {
+        context.extend_from_slice(label.as_bytes());
+        context.push(0);
+        hash_path_into(p, &mut context);
+    };
+    let mut placed: Vec<PathBuf> = Vec::new();
+    for entry in &test_opts.context {
+        match entry {
+            ContextEntry::From { path, from } => {
+                add(&format!("from:{}", path.display()), &test_dir.join(from));
+                placed.push(path.clone());
+            }
+            ContextEntry::Path(p) => {
+                if let Some(fx) = &fixture {
+                    add(&format!("path:{}", p.display()), &fx.join(p));
+                }
+                placed.push(p.clone());
+            }
+            ContextEntry::Replace { path, without } => {
+                if let Some(fx) = &fixture {
+                    add(&format!("path:{}", path.display()), &fx.join(path));
+                }
+                add("without", &test_dir.join(without));
+                placed.push(path.clone());
+            }
+        }
+    }
+    let mut fx_buf: Vec<u8> = Vec::new();
+    if let Some(fx) = &fixture {
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(fx)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .filter(|f| f.as_path() != test_path)
+            .filter(|f| {
+                let rel = f.strip_prefix(fx).unwrap_or(f);
+                !placed.iter().any(|p| rel.starts_with(p))
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            fx_buf.extend_from_slice(f.strip_prefix(fx).unwrap_or(&f).to_string_lossy().as_bytes());
+            fx_buf.push(0);
+            fx_buf.extend_from_slice(&std::fs::read(&f).unwrap_or_default());
+            fx_buf.push(0);
+        }
+    } else {
+        fx_buf.extend_from_slice(b"<no fixture>");
+    }
+    (format!("{:08x}", fnv1a32(&fx_buf)), format!("{:08x}", fnv1a32(&context)))
 }
 
 fn hash_path_into(p: &Path, buf: &mut Vec<u8>) {
@@ -882,12 +1010,17 @@ pub struct RunStats {
     pub reused_by_model: BTreeMap<String, u32>,
     /// Session tokens of the new runs (only those whose log was readable).
     pub tokens_used: u64,
+    /// Of `reused_runs`, those whose stored results were used (session log gone); the
+    /// others had the current assertions evaluated on their session logs.
+    #[serde(default)]
+    pub reused_stored: u32,
 }
 
 impl RunStats {
     fn reuse<'a>(&mut self, runs: impl IntoIterator<Item = &'a Reused>) {
         for r in runs {
             self.reused_runs += 1;
+            self.reused_stored += r.stored as u32;
             *self.reused_by_source.entry(r.source.clone()).or_default() += 1;
             *self.reused_by_model.entry(r.model.clone().unwrap_or_else(|| "default".into())).or_default() += 1;
         }
@@ -1022,13 +1155,15 @@ struct TestSetup {
     terms: AssertionTerms,
     /// The repo root (for [`mark_proxies`]).
     root: PathBuf,
+    /// The current assertions, evaluated on reused runs' session logs.
+    eval: Option<LogEval>,
 }
 
 impl TestSetup {
     /// `Some(N)` when every one of the N as-is runs of this steering that recorded it shows
     /// no installed skill invoked (N > 0).
     fn never_invoked(&self, store: &Store) -> Option<usize> {
-        let runs = store.runs(&self.tref.test_path, &Arm::AsIs, &self.steering, usize::MAX);
+        let runs = store.runs(&self.tref.test_path, &Arm::AsIs, &self.steering, usize::MAX, None);
         let known: Vec<bool> = runs.iter().filter_map(|r| r.record.skill_invoked).collect();
         (!known.is_empty() && known.iter().all(|i| !i)).then_some(known.len())
     }
@@ -1040,7 +1175,7 @@ impl TestSetup {
 
     /// Reusable runs of each arm (at most `n`).
     fn reusable(&self, store: &Store, n: usize) -> [Vec<Reused>; 3] {
-        let arm = |k: RunKind| store.runs(&self.tref.test_path, &k.arm(&self.item_id), &self.steering, n);
+        let arm = |k: RunKind| store.runs(&self.tref.test_path, &k.arm(&self.item_id), &self.steering, n, self.eval.as_ref());
         [arm(RunKind::AsIs), arm(RunKind::WithoutContext), arm(RunKind::WithoutItem)]
     }
 
@@ -1194,8 +1329,9 @@ fn setup_test(
     };
     let variant_transforms = edit::removal_transforms(model, root, &item.id, &ws_rel)?;
     let settings = resolved_settings(&opts.config, &test_opts, &opts.cli);
-    let steering = Steering::new(&test_path, &test_opts, settings);
+    let steering = Steering::new(&test, &test_path, &test_opts, settings);
     let terms = AssertionTerms::new(&test, item_terms);
+    let eval = LogEval::load(&test_path);
     Ok(Ok(TestSetup {
         tref: t.clone(),
         test,
@@ -1206,6 +1342,7 @@ fn setup_test(
         item_id: item.id.clone(),
         terms,
         root: root.to_path_buf(),
+        eval,
     }))
 }
 
@@ -1259,11 +1396,12 @@ fn ensure_runs(
     let n = n as usize;
     let t = &setup.tref;
     let arm = kind.arm(&setup.item_id);
-    let have = store.runs(&t.test_path, &arm, &setup.steering, n);
+    let have = store.runs(&t.test_path, &arm, &setup.steering, n, setup.eval.as_ref());
     stats.reuse(&have);
     let skills = context_skills(&setup.test_opts);
     let model = setup.steering.model().map(str::to_string);
     let hash = setup.steering.hash(model.as_deref());
+    let inputs = setup.steering.inputs(model.as_deref());
     let mut done = have.len();
     while done < n {
         let batch = (n - done).min(PARALLEL_RUNS);
@@ -1298,6 +1436,10 @@ fn ensure_runs(
                         skills_invoked: invoked,
                         tokens: rec.tokens,
                         usage: report.usage,
+                        input_hash: Some(inputs.hash()),
+                        inputs: Some(inputs.clone()),
+                        facts: report.session_log_path.as_deref().and_then(ledger::RunFacts::from_session),
+                        truncated: false,
                     })?;
                     done += 1;
                 }
@@ -1310,7 +1452,7 @@ fn ensure_runs(
             return Err(e.context(format!("{}: {} run failed", t.test_path.display(), kind.describe())));
         }
     }
-    Ok(store.runs(&t.test_path, &arm, &setup.steering, n).into_iter().map(|r| r.record).collect())
+    Ok(store.runs(&t.test_path, &arm, &setup.steering, n, setup.eval.as_ref()).into_iter().map(|r| r.record).collect())
 }
 
 fn now() -> i64 {
@@ -1383,7 +1525,23 @@ fn render_reuse(stats: &RunStats) -> String {
     }
     let per: Vec<String> = stats.reused_by_source.iter().map(|(k, v)| format!("{v} from {k}")).collect();
     let models: Vec<String> = stats.reused_by_model.iter().map(|(k, v)| format!("{k} {v}")).collect();
-    format!("{} reused from the ledger ({}; models: {})", stats.reused_runs, per.join(", "), models.join(", "))
+    format!(
+        "{} reused from the ledger ({}; models: {}; {})",
+        stats.reused_runs,
+        per.join(", "),
+        models.join(", "),
+        reuse_basis(stats.reused_runs, stats.reused_stored)
+    )
+}
+
+/// `re-evaluated on logs`, `2 stored (logs gone)`, or both: how reused runs got their
+/// results.
+pub fn reuse_basis(reused: u32, stored: u32) -> String {
+    match (reused - stored.min(reused), stored) {
+        (_, 0) => "re-evaluated on logs".into(),
+        (0, s) => format!("{s} stored (logs gone)"),
+        (_, s) => format!("re-evaluated on logs, {s} stored (logs gone)"),
+    }
 }
 
 fn loc_of(t: &Target) -> String {
@@ -1667,6 +1825,10 @@ pub struct PlannedTest {
     pub assertions: Vec<AssertionRow>,
     /// Most new runs this test needs (fewer if no assertion turns out to discriminate).
     pub planned_runs: u32,
+    /// Of the reusable runs, those with stored results only (session log gone); the others
+    /// are re-evaluated on their logs.
+    #[serde(default)]
+    pub reused_stored: u32,
 }
 
 /// What `run --without <item> --list-tests` prints: tests, cached runs and planned runs.
@@ -1715,6 +1877,7 @@ pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &VariantOpt
             without_item: Tally::default(),
             assertions: Vec::new(),
             planned_runs: 0,
+            reused_stored: 0,
         };
         let setup = match setup_test(model, &root, item, t, &item_terms, opts) {
             Ok(Ok(s)) => s,
@@ -1733,6 +1896,7 @@ pub fn plan(model: &SteeringModel, root: &Path, item_id: &str, opts: &VariantOpt
         let whole = |v: &Vec<Reused>| tally_runs(&v.iter().map(|r| r.record.clone()).collect::<Vec<_>>());
         (p.as_is, p.without_context, p.without_item) = (whole(&have[0]), whole(&have[1]), whole(&have[2]));
         p.assertions = setup.prior_rows(&have, &opts.stats);
+        p.reused_stored = have.iter().flatten().filter(|r| r.stored).count() as u32;
         if opts.selection == Selection::Covering {
             p.not_selected = setup.skip_reason(&store).or_else(|| not_selected(&p.assertions));
         }
@@ -2131,7 +2295,7 @@ mod tests {
         assert_eq!(stub.calls(), 0);
         assert_eq!(r2.verdict, r.verdict);
         assert_eq!(r2.stats.reused_by_source, BTreeMap::from([("run".to_string(), 6)]));
-        assert!(render_text(&r2).contains("runs: 0 new, 6 reused from the ledger (6 from run; models: haiku 6)"));
+        assert!(render_text(&r2).contains("runs: 0 new, 6 reused from the ledger (6 from run; models: haiku 6; 6 stored (logs gone))"));
 
         // --runs 3: the 2 cached runs per arm count; one run per arm tops them up.
         let stub = Stub::new(true, false);
@@ -2328,7 +2492,7 @@ mod tests {
         assert_eq!((p.planned_runs, p.reused.reused_runs), (5, 4));
         let text = render_plan_text(&p);
         assert!(text.contains("plan only: nothing was run"), "{text}");
-        assert!(text.contains("planned: up to 5 new runs (3 per arm), 4 reused from the ledger (4 from run; models: haiku 4)"), "{text}");
+        assert!(text.contains("planned: up to 5 new runs (3 per arm), 4 reused from the ledger (4 from run; models: haiku 4; 4 stored (logs gone))"), "{text}");
 
         // No covering test: the add-a-test hint.
         let empty = tempfile::tempdir().unwrap();
@@ -2343,7 +2507,7 @@ mod tests {
         let dir = repo(None);
         let r = dir.path();
         let test_path = r.join("tests/a/t.aptitude.yaml");
-        let (_, topts) = crate::yaml::load_test_with_options(&test_path).unwrap();
+        let (test, topts) = crate::yaml::load_test_with_options(&test_path).unwrap();
         let cfg = Config::default();
         let none = RunSettings::default();
         let h = |cfg: &Config| steering_hash(&test_path, &topts, &resolved_settings(cfg, &topts, &none));
@@ -2362,7 +2526,7 @@ mod tests {
         // The model resolves into the settings too, and Steering::hash matches it.
         let with_haiku = resolved_settings(&cfg, &topts, &haiku());
         assert_ne!(steering_hash(&test_path, &topts, &with_haiku), h1);
-        let s = Steering::new(&test_path, &topts, resolved_settings(&cfg, &topts, &none));
+        let s = Steering::new(&test, &test_path, &topts, resolved_settings(&cfg, &topts, &none));
         assert_eq!(s.hash(None), format!("{h1:08x}"));
         assert_eq!(s.hash(Some("haiku")), format!("{:08x}", steering_hash(&test_path, &topts, &with_haiku)));
 
@@ -2375,6 +2539,107 @@ mod tests {
             write(&r.join("shared/data.txt"), "two");
             assert_ne!(h2, h(&cfg));
         }
+    }
+
+    /// `input_hash` covers what the agent sees (prompt, fixture, context, settings), not
+    /// the assertions or the test name; each part changes on its own.
+    #[test]
+    fn input_hash_is_what_the_agent_sees() {
+        let dir = repo(None);
+        let r = dir.path();
+        let test_path = r.join("tests/a/t.aptitude.yaml");
+        let inputs = || {
+            let (test, topts) = crate::yaml::load_test_with_options(&test_path).unwrap();
+            let settings = resolved_settings(&Config::default(), &topts, &RunSettings::default());
+            (inputs(&test, &test_path, &topts, &settings), steering_hash(&test_path, &topts, &settings))
+        };
+        let (i0, s0) = inputs();
+        write(&test_path, &TEST_A.replace("name: A", "name: B").replace("assertions: []", "assertions: [{tool: Read}]"));
+        let (i1, s1) = inputs();
+        assert_eq!(i1, i0, "assertions and name are not inputs");
+        assert_ne!(s1, s0, "the older steering_hash covers the whole test file");
+        write(&test_path, &TEST_A.replace("prompt: p", "prompt: q"));
+        assert_eq!(inputs().0.changed(&i0), ["prompt"]);
+        write(&test_path, TEST_A);
+        write(&r.join("tests/a/fixture/package.json"), "{\"a\":1}");
+        assert_eq!(inputs().0.changed(&i0), ["fixture"]);
+        write(&r.join("CLAUDE.md"), "# other\n");
+        assert_eq!(inputs().0.changed(&i0), ["context", "fixture"]);
+        write(&test_path, &TEST_A.replace("assertions", "model: haiku\nassertions"));
+        assert!(inputs().0.changed(&i0).contains(&"settings"));
+    }
+
+    /// Reuse keys on `input_hash`; reused runs get the current assertions evaluated on
+    /// their session logs, or their stored results when the log is gone (then only while
+    /// the test file is unchanged).
+    #[test]
+    fn reuse_reevaluates_current_assertions_on_logs() {
+        let dir = repo(None);
+        let r = dir.path();
+        let test_path = r.join("tests/a/t.aptitude.yaml");
+        let with = |a: &str| TEST_A.replace("assertions: []", &format!("assertions:\n{a}"));
+        write(&test_path, &with("  - {id: lists, tool: Bash, params: {command: '^ls'}}\n"));
+        let log = r.join("logs/s1.jsonl");
+        ledger::test_log::write(&log, "/w", &[("Bash", serde_json::json!({"command": "ls -la"}), "ok")]);
+        let setup = || {
+            let (test, topts) = crate::yaml::load_test_with_options(&test_path).unwrap();
+            let settings = resolved_settings(&Config::default(), &topts, &RunSettings::default());
+            Steering::new(&test, &test_path, &topts, settings)
+        };
+        let s = setup();
+        let rel = PathBuf::from("tests/a/t.aptitude.yaml");
+        let mut rec = ledger::RunRecord {
+            v: ledger::VERSION,
+            ts: 1,
+            source: "run".into(),
+            test_path: rel.clone(),
+            test_name: "A".into(),
+            arm: Arm::AsIs,
+            steering_hash: s.hash(None),
+            model: None,
+            session_log: Some(log.clone()),
+            passed: false,
+            assertions: vec![AssertionResult { id: "lists".into(), passed: false }],
+            skill_invoked: None,
+            skills_invoked: vec![],
+            tokens: None,
+            usage: None,
+            input_hash: Some(s.inputs(None).hash()),
+            inputs: Some(s.inputs(None)),
+            facts: None,
+            truncated: false,
+        };
+        let mut store = Store::open(r, true);
+        store.add(rec.clone()).unwrap();
+        let eval = LogEval::load(&test_path);
+        let got = store.runs(&rel, &Arm::AsIs, &s, 5, eval.as_ref());
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].stored && got[0].record.passed, "re-evaluated on the log: {got:?}");
+
+        // A new assertion: the input hash is unchanged, the run is reused and judged by it.
+        write(&test_path, &with("  - {id: lists, tool: Bash, params: {command: '^ls'}}\n  - {id: reads, tool: Read}\n"));
+        let s2 = setup();
+        let eval = LogEval::load(&test_path);
+        let got = store.runs(&rel, &Arm::AsIs, &s2, 5, eval.as_ref());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].record.assertions.iter().map(|a| (a.id.as_str(), a.passed)).collect::<Vec<_>>(), [("lists", true), ("reads", false)]);
+
+        // The log gone: stored results, and only for the test file they were recorded with.
+        std::fs::remove_file(&log).unwrap();
+        assert!(store.runs(&rel, &Arm::AsIs, &s2, 5, eval.as_ref()).is_empty());
+        write(&test_path, &with("  - {id: lists, tool: Bash, params: {command: '^ls'}}\n"));
+        let got = store.runs(&rel, &Arm::AsIs, &setup(), 5, LogEval::load(&test_path).as_ref());
+        assert!(got[0].stored && !got[0].record.passed);
+        let mut stats = RunStats::default();
+        stats.reuse(&got);
+        assert_eq!(reuse_basis(stats.reused_runs, stats.reused_stored), "1 stored (logs gone)");
+        assert_eq!(reuse_basis(3, 1), "re-evaluated on logs, 1 stored (logs gone)");
+
+        // A legacy record (no input_hash) still matches on steering_hash.
+        rec.input_hash = None;
+        rec.inputs = None;
+        let legacy = Store { root: r.to_path_buf(), persist: false, records: vec![rec] };
+        assert_eq!(legacy.runs(&rel, &Arm::AsIs, &setup(), 5, None).len(), 1);
     }
 
     #[test]

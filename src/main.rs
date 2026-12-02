@@ -299,10 +299,16 @@ mod run_cmd {
         #[arg(long, value_name = "N", help_heading = "Steering variants")]
         pub runs: Option<u32>,
 
-        /// Print assertion discrimination (as-is vs --without-context) from the run ledger;
-        /// run nothing
+        /// Print the as-is runs per steering version (pass, calls, denials, API calls, tokens;
+        /// current assertions evaluated on stored logs) and assertion discrimination (as-is
+        /// vs --without-context) from the run ledger; run nothing
         #[arg(long, help_heading = "Steering variants")]
         pub stats: bool,
+
+        /// With --stats: one table per test (default), or per group of tests sharing a
+        /// context hash, their runs pooled
+        #[arg(long, value_enum, value_name = "test|context", requires = "stats", help_heading = "Steering variants")]
+        pub by: Option<aptitude::stats::By>,
 
         /// Agent to use (overrides the test file)
         #[arg(short, long, help_heading = "Agent options")]
@@ -857,7 +863,8 @@ mod run_cmd {
         aptitude::cli::lint::project_root(dir)
     }
 
-    /// `aptitude run --stats`: discrimination for the tests at `path`, from the ledger.
+    /// `aptitude run --stats`: versions and discrimination for the tests at `path`, from the
+    /// ledger.
     fn print_stats(args: &RunArgs, path: &Path) -> Result<i32> {
         let project = project_root_of(path);
         let tests: Vec<PathBuf> = if path.is_file() {
@@ -870,7 +877,8 @@ mod run_cmd {
         let rel: Vec<PathBuf> = tests.iter().map(|t| aptitude::evidence::rel_to(&project, t)).collect();
         let cfg_file = args.config.clone().or_else(|| aptitude::config::find_config_file(&project));
         let cfg = aptitude::stats::StatsConfig::load(cfg_file.as_deref())?;
-        let stats = aptitude::stats::compute(&project, &aptitude::ledger::read(&project), Some(&rel), &cfg);
+        let by = args.by.unwrap_or_default();
+        let stats = aptitude::stats::report(&project, &aptitude::ledger::read(&project), Some(&rel), &cfg, by);
         if args.json {
             print_json(&stats)?;
         } else {

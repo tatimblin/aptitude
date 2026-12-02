@@ -257,6 +257,10 @@ impl<'a> LedgerCtx<'a> {
             skills_invoked: ev.skills_invoked.clone(),
             tokens: Some(ev.tokens),
             usage: Some(run.usage),
+            input_hash: None,
+            inputs: None,
+            facts: run.session_log.as_deref().and_then(crate::ledger::RunFacts::from_session),
+            truncated: false,
         };
         if let Some(w) = crate::ledger::append_record(&self.target.root, &record) {
             eprintln!("warning: {w}");
@@ -1076,6 +1080,10 @@ mod tests {
             skills_invoked: vec![],
             tokens: Some(1),
             usage: None,
+            input_hash: None,
+            inputs: None,
+            facts: None,
+            truncated: false,
         }
     }
 

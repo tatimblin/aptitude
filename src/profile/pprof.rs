@@ -1422,6 +1422,10 @@ mod tests {
             skills_invoked: vec![],
             tokens: None,
             usage: None,
+            input_hash: None,
+            inputs: None,
+            facts: None,
+            truncated: false,
         }
     }
 

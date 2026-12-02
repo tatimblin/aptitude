@@ -10,12 +10,15 @@
 //! `stats.min_runs` runs, and the gap is more than one run or its two-sided Fisher exact p
 //! ([`fisher_p`]) is at most `stats.max_p`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{Arm, RunRecord};
+use crate::ledger::{Arm, AssertionResult, RunFacts, RunRecord, Usage};
+use crate::parser::ToolCall;
+use crate::yaml::{Assertion, Test};
 
 /// Below this many runs per arm a measurement is marked "low n".
 pub const LOW_N: u32 = 5;
@@ -281,25 +284,13 @@ pub struct AssertionStats {
     pub labels: Vec<Label>,
 }
 
-/// As-is runs of earlier steering (same test and model), summarized apart from the labels.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Earlier {
-    /// Whole-test passes over every earlier as-is run.
-    pub as_is: Tally,
-    /// Distinct earlier steering hashes.
-    pub versions: u32,
-    /// The most recent earlier steering hash.
-    pub latest_hash: String,
-    /// When its last run finished (Unix seconds).
-    pub latest_ts: i64,
-}
-
 /// One test's stats.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TestStats {
     /// Repo-relative test path.
     pub test: PathBuf,
     pub name: String,
+    /// The latest steering version ([`RunRecord::version`]).
     pub steering_hash: String,
     pub model: Option<String>,
     /// Runs on the current steering, per arm.
@@ -313,46 +304,205 @@ pub struct TestStats {
     pub flaky: bool,
     /// As-is runs in which an installed skill was invoked (only runs that record it).
     pub skill_invoked: Tally,
-    /// As-is runs of earlier steering, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub earlier: Option<Earlier>,
     pub assertions: Vec<AssertionStats>,
+}
+
+/// How `run --stats` groups runs into versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    /// One table per test, a row per steering version of the test.
+    #[default]
+    Test,
+    /// One table per group of tests sharing a context hash, a row per context version
+    /// (runs of every test in the group pooled).
+    Context,
+}
+
+/// Everything `run --stats` prints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsReport {
+    /// As-is runs per version.
+    pub versions: Vec<VersionTable>,
+    /// Assertion discrimination on the latest steering.
+    pub tests: Vec<TestStats>,
+}
+
+/// As-is runs of one test (or of tests sharing a context), one row per version, oldest
+/// first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionTable {
+    /// The tests whose runs are in the table (repo-relative).
+    pub tests: Vec<PathBuf>,
+    pub by: By,
+    pub model: Option<String>,
+    pub rows: Vec<VersionRow>,
+    /// Denials in the latest version's runs.
+    pub denied_now: Vec<DenialSummary>,
+    /// Denials of earlier versions that the latest version's runs no longer have.
+    pub gone: Vec<DenialSummary>,
+    /// Model ids of the runs with their cache-read weight (`wtok`).
+    pub cache_read_weights: Vec<(String, f64)>,
+}
+
+/// One version's as-is runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionRow {
+    /// `input_hash` (v3), else `steering_hash`; with `by: context`, the context hash. A `~`
+    /// prefix marks a context hash taken from the skill text loaded in the session log
+    /// (records before v3, which have no context hash).
+    pub version: String,
+    /// What changed from the previous row: `context`, `fixture`, `prompt`, `settings`;
+    /// `test file` for records before v3 whose loaded skill text did not change (their
+    /// hash covers the whole test file, assertions included).
+    pub changed: Vec<String>,
+    pub runs: u32,
+    /// Whole-test passes: the current assertions evaluated on each session log, or the
+    /// stored results when the log is gone (`stored`).
+    pub pass: Tally,
+    /// Runs whose pass is the stored result.
+    pub stored: u32,
+    /// Means per run over the runs with facts (`None`: no run has them).
+    pub calls: Option<f64>,
+    pub denied: Option<f64>,
+    pub errored: Option<f64>,
+    pub api_calls: Option<f64>,
+    /// Mean weighted tokens per run (cache reads at the model's weight).
+    pub wtok: Option<f64>,
+    /// `wtok` relative to the previous row with tokens (−0.25 = 25% fewer).
+    pub wtok_change: Option<f64>,
+}
+
+/// One kind of denial (tool, shape, reason code) over a set of runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DenialSummary {
+    pub tool: String,
+    pub shape: String,
+    pub reason_code: Option<String>,
+    /// Denials of this kind.
+    pub count: u32,
+    /// Runs with at least one.
+    pub runs: u32,
+    /// Runs considered.
+    pub of: u32,
+    /// An assertion with `outcome: denied` or `any` (and `called: true`) targets the
+    /// denied call, so the test expects it.
+    pub asserted: bool,
+    /// `gone`: the last version that had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+}
+
+/// One ledger record as the stats see it: results re-evaluated on the session log when it
+/// is there, facts derived from the log for records before v3.
+struct View<'a> {
+    r: &'a RunRecord,
+    assertions: Vec<AssertionResult>,
+    passed: bool,
+    stored: bool,
+    facts: Option<RunFacts>,
+    /// Parallel to `facts.denials`.
+    asserted: Vec<bool>,
+    wtok: Option<u64>,
+    /// `inputs.context` (v3) or `~<hash of the skill text loaded in the log>`.
+    context: Option<String>,
+}
+
+fn views<'a>(root: &Path, records: &'a [RunRecord], keep: impl Fn(&RunRecord) -> bool) -> Vec<View<'a>> {
+    let mut evals: HashMap<PathBuf, Option<LogEval>> = HashMap::new();
+    let mut out = Vec::new();
+    for r in records.iter().filter(|r| keep(r)) {
+        let eval = evals.entry(r.test_path.clone()).or_insert_with(|| LogEval::load(&root.join(&r.test_path)));
+        let read = r.session_log.as_deref().and_then(LogRead::open);
+        let (assertions, stored) = match (eval.as_ref(), read.as_ref()) {
+            (Some(e), Some(l)) => (e.on_read(l, &r.assertions), false),
+            _ => (r.assertions.clone(), true),
+        };
+        let passed = if stored { r.passed } else { assertions.iter().all(|a| a.passed) };
+        let (facts, asserted) = match &read {
+            Some(l) => {
+                let f = RunFacts::from_parts(&l.calls, &l.texts);
+                let asserted = l
+                    .calls
+                    .iter()
+                    .filter(|c| c.is_denied())
+                    .map(|c| eval.as_ref().is_some_and(|e| e.asserts_denial(c, l.workdir.as_deref())))
+                    .collect();
+                (Some(f), asserted)
+            }
+            None => {
+                let n = r.facts.as_ref().map_or(0, |f| f.denials.len());
+                (r.facts.clone(), vec![false; n])
+            }
+        };
+        let usage = r.usage.or_else(|| {
+            read.as_ref().map(|l| {
+                let mut u = Usage::default();
+                for t in &l.texts {
+                    u.add(&Usage::from_log(t));
+                }
+                u
+            })
+        });
+        let model_id = facts.as_ref().and_then(|f| f.model_id.as_deref());
+        let wtok = usage.map(|u| u.weighted_for(model_id));
+        let context = r
+            .inputs
+            .as_ref()
+            .map(|i| i.context.clone())
+            .or_else(|| read.as_ref().and_then(|l| l.seen_context()).map(|h| format!("~{h}")));
+        out.push(View { r, assertions, passed, stored, facts, asserted, wtok, context });
+    }
+    out
 }
 
 /// Stats for every test in the ledger (or only `tests`, repo-relative), in path order.
 pub fn compute(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cfg: &StatsConfig) -> Vec<TestStats> {
-    let relevant = |r: &RunRecord| matches!(r.arm, Arm::AsIs | Arm::WithoutContext);
-    let mut paths: Vec<&PathBuf> = records.iter().filter(|r| relevant(r)).map(|r| &r.test_path).collect();
+    report(root, records, tests, cfg, By::Test).tests
+}
+
+/// The version tables (grouped `by`) and the discrimination stats.
+pub fn report(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cfg: &StatsConfig, by: By) -> StatsReport {
+    let relevant =
+        |r: &RunRecord| matches!(r.arm, Arm::AsIs | Arm::WithoutContext) && tests.is_none_or(|t| t.contains(&r.test_path));
+    let all = views(root, records, relevant);
+    let mut paths: Vec<&PathBuf> = all.iter().map(|v| &v.r.test_path).collect();
     paths.sort();
     paths.dedup();
     let mut out = Vec::new();
+    let mut tables = Vec::new();
     for path in paths {
-        if tests.is_some_and(|t| !t.contains(path)) {
-            continue;
+        let of_test: Vec<&View> = all.iter().filter(|v| &v.r.test_path == path).collect();
+        let Some(latest) = of_test.last().map(|v| v.r) else { continue };
+        if by == By::Test {
+            let as_is: Vec<&View> =
+                of_test.iter().copied().filter(|v| v.r.arm == Arm::AsIs && v.r.model == latest.model).collect();
+            if !as_is.is_empty() {
+                tables.push(version_table(vec![path.clone()], By::Test, latest.model.clone(), &as_is, |v| {
+                    Some(v.r.version().to_string())
+                }));
+            }
         }
-        let of_test: Vec<&RunRecord> = records.iter().filter(|r| relevant(r) && &r.test_path == path).collect();
-        let Some(latest) = of_test.last() else { continue };
-        let group: Vec<&RunRecord> = of_test
+        let group: Vec<&View> = of_test
             .iter()
             .copied()
-            .filter(|r| r.steering_hash == latest.steering_hash && r.model == latest.model)
+            .filter(|v| v.r.version() == latest.version() && v.r.model == latest.model)
             .collect();
-        let as_is: Vec<&RunRecord> = group.iter().copied().filter(|r| r.arm == Arm::AsIs).collect();
-        let without_n = group.iter().filter(|r| r.arm == Arm::WithoutContext).count() as u32;
+        let as_is: Vec<&View> = group.iter().copied().filter(|v| v.r.arm == Arm::AsIs).collect();
+        let without_n = group.iter().filter(|v| v.r.arm == Arm::WithoutContext).count() as u32;
         let mut recent = Tally::default();
-        for r in as_is.iter().rev().take(cfg.last.max(1)) {
-            recent.add(r.passed);
+        for v in as_is.iter().rev().take(cfg.last.max(1)) {
+            recent.add(v.passed);
         }
         let mut invoked = Tally::default();
-        for r in &as_is {
-            if let Some(i) = r.skill_invoked {
+        for v in &as_is {
+            if let Some(i) = v.r.skill_invoked {
                 invoked.add(i);
             }
         }
-        let earlier = earlier_of(&of_test, latest);
-        let mut ids: Vec<String> = latest.assertions.iter().map(|a| a.id.clone()).collect();
-        for r in &group {
-            for a in &r.assertions {
+        let mut ids: Vec<String> = group.last().map(|v| v.assertions.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
+        for v in &group {
+            for a in &v.assertions {
                 if !ids.contains(&a.id) {
                     ids.push(a.id.clone());
                 }
@@ -363,9 +513,9 @@ pub fn compute(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cf
             .iter()
             .map(|id| {
                 let mut t = (Tally::default(), Tally::default());
-                for r in &group {
-                    if let Some(a) = r.assertions.iter().find(|a| &a.id == id) {
-                        match r.arm {
+                for v in &group {
+                    if let Some(a) = v.assertions.iter().find(|a| &a.id == id) {
+                        match v.r.arm {
                             Arm::AsIs => t.0.add(a.passed),
                             _ => t.1.add(a.passed),
                         }
@@ -383,48 +533,332 @@ pub fn compute(root: &Path, records: &[RunRecord], tests: Option<&[PathBuf]>, cf
         out.push(TestStats {
             test: path.clone(),
             name: latest.test_name.clone(),
-            steering_hash: latest.steering_hash.clone(),
+            steering_hash: latest.version().to_string(),
             model: latest.model.clone(),
             as_is_runs: as_is.len() as u32,
             without_context_runs: without_n,
             as_is_recent: recent,
             flaky: rate.is_some_and(|r| r > 0.0 && r < 1.0),
             skill_invoked: invoked,
-            earlier,
             assertions,
         });
+    }
+    if by == By::Context {
+        tables = context_tables(&all);
+    }
+    StatsReport { versions: tables, tests: out }
+}
+
+/// Tables of as-is runs pooled by context hash: per model, tests are grouped when their runs
+/// share a context hash (directly or through another test).
+fn context_tables(all: &[View]) -> Vec<VersionTable> {
+    let as_is: Vec<&View> = all.iter().filter(|v| v.r.arm == Arm::AsIs).collect();
+    let mut models: Vec<Option<String>> = as_is.iter().map(|v| v.r.model.clone()).collect();
+    models.sort();
+    models.dedup();
+    let mut out = Vec::new();
+    for model in models {
+        let runs: Vec<&View> = as_is.iter().copied().filter(|v| v.r.model == model).collect();
+        // Groups of tests linked by a shared context hash.
+        let mut groups: Vec<(Vec<PathBuf>, Vec<String>)> = Vec::new();
+        for v in &runs {
+            let t = &v.r.test_path;
+            let linked: Vec<usize> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, (ts, cs))| ts.contains(t) || v.context.as_ref().is_some_and(|c| cs.contains(c)))
+                .map(|(i, _)| i)
+                .collect();
+            let mut merged: (Vec<PathBuf>, Vec<String>) = (vec![t.clone()], v.context.iter().cloned().collect());
+            for i in linked.into_iter().rev() {
+                let (ts, cs) = groups.remove(i);
+                merged.0.extend(ts);
+                merged.1.extend(cs);
+            }
+            merged.0.sort();
+            merged.0.dedup();
+            merged.1.dedup();
+            groups.push(merged);
+        }
+        groups.sort();
+        for (tests, _) in groups {
+            let members: Vec<&View> = runs.iter().copied().filter(|v| tests.contains(&v.r.test_path)).collect();
+            out.push(version_table(tests, By::Context, model.clone(), &members, |v| v.context.clone()));
+        }
     }
     out
 }
 
-/// As-is runs of `of_test` with the latest record's model but another steering hash.
-fn earlier_of(of_test: &[&RunRecord], latest: &RunRecord) -> Option<Earlier> {
-    let runs: Vec<&RunRecord> = of_test
-        .iter()
-        .copied()
-        .filter(|r| r.arm == Arm::AsIs && r.model == latest.model && r.steering_hash != latest.steering_hash)
-        .collect();
-    let last = runs.iter().max_by_key(|r| r.ts)?;
-    let mut tally = Tally::default();
-    let mut hashes: Vec<&str> = Vec::new();
-    for r in &runs {
-        tally.add(r.passed);
-        if !hashes.contains(&r.steering_hash.as_str()) {
-            hashes.push(&r.steering_hash);
+/// The version table of `runs` (oldest first), rows keyed by `key` in order of first
+/// appearance (runs without a key form a `-` row).
+fn version_table(
+    tests: Vec<PathBuf>,
+    by: By,
+    model: Option<String>,
+    runs: &[&View],
+    key: impl Fn(&View) -> Option<String>,
+) -> VersionTable {
+    let mut order: Vec<String> = Vec::new();
+    let mut members: HashMap<String, Vec<&View>> = HashMap::new();
+    for v in runs {
+        let k = key(v).unwrap_or_else(|| "-".into());
+        if !members.contains_key(&k) {
+            order.push(k.clone());
+        }
+        members.entry(k).or_default().push(v);
+    }
+    let mut rows: Vec<VersionRow> = Vec::new();
+    let mut prev: Option<&[&View]> = None;
+    for k in &order {
+        let vs = &members[k];
+        let mean = |f: &dyn Fn(&RunFacts) -> u32| {
+            let xs: Vec<f64> = vs.iter().filter_map(|v| v.facts.as_ref()).map(|x| f(x) as f64).collect();
+            (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64)
+        };
+        let w: Vec<f64> = vs.iter().filter_map(|v| v.wtok).map(|x| x as f64).collect();
+        let wtok = (!w.is_empty()).then(|| w.iter().sum::<f64>() / w.len() as f64);
+        let wtok_change = match (wtok, rows.iter().rev().find_map(|r| r.wtok)) {
+            (Some(a), Some(b)) if b > 0.0 => Some(a / b - 1.0),
+            _ => None,
+        };
+        let changed = match (by, prev) {
+            (_, None) => Vec::new(),
+            (By::Context, Some(_)) => vec!["context".to_string()],
+            (By::Test, Some(p)) => changed_parts(p[0], vs[0]),
+        };
+        let mut pass = Tally::default();
+        for v in vs {
+            pass.add(v.passed);
+        }
+        rows.push(VersionRow {
+            version: k.clone(),
+            changed,
+            runs: vs.len() as u32,
+            pass,
+            stored: vs.iter().filter(|v| v.stored).count() as u32,
+            calls: mean(&|f| f.calls.total),
+            denied: mean(&|f| f.calls.denied),
+            errored: mean(&|f| f.calls.errored),
+            api_calls: mean(&|f| f.api_calls),
+            wtok,
+            wtok_change,
+        });
+        prev = Some(vs);
+    }
+    let latest = order.last().map(|k| members[k].as_slice()).unwrap_or(&[]);
+    let denied_now = denial_summaries(latest, None);
+    let mut gone: Vec<DenialSummary> = Vec::new();
+    for k in order.iter().rev().skip(1) {
+        for d in denial_summaries(&members[k], Some(k)) {
+            let same = |g: &DenialSummary| g.tool == d.tool && g.shape == d.shape && g.reason_code == d.reason_code;
+            if denied_now.iter().any(same) {
+                continue;
+            }
+            match gone.iter_mut().find(|g| same(g)) {
+                Some(g) => {
+                    g.count += d.count;
+                    g.runs += d.runs;
+                    g.of += d.of;
+                    g.asserted |= d.asserted;
+                }
+                None => gone.push(d),
+            }
         }
     }
-    Some(Earlier { as_is: tally, versions: hashes.len() as u32, latest_hash: last.steering_hash.clone(), latest_ts: last.ts })
+    gone.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.shape.cmp(&b.shape)));
+    let mut cache_read_weights: Vec<(String, f64)> = runs
+        .iter()
+        .filter_map(|v| v.facts.as_ref()?.model_id.clone())
+        .map(|m| {
+            let w = crate::ledger::cache_read_weight(Some(&m)).0;
+            (m, w)
+        })
+        .collect();
+    cache_read_weights.sort_by(|a, b| a.0.cmp(&b.0));
+    cache_read_weights.dedup_by(|a, b| a.0 == b.0);
+    VersionTable { tests, by, model, rows, denied_now, gone, cache_read_weights }
 }
 
-/// `3d ago`, `5h ago`, `12m ago`, `just now`.
-pub fn ago(ts: i64, now: i64) -> String {
-    let s = (now - ts).max(0);
-    match s {
-        s if s >= 86_400 => format!("{}d ago", s / 86_400),
-        s if s >= 3_600 => format!("{}h ago", s / 3_600),
-        s if s >= 60 => format!("{}m ago", s / 60),
-        _ => "just now".into(),
+/// What changed between two versions of one test, from their first runs.
+fn changed_parts(prev: &View, cur: &View) -> Vec<String> {
+    if let (Some(a), Some(b)) = (&cur.r.inputs, &prev.r.inputs) {
+        let c = a.changed(b);
+        return c.into_iter().map(str::to_string).collect();
     }
+    if cur.r.inputs.is_some() != prev.r.inputs.is_some() {
+        return vec!["ledger v3".into()];
+    }
+    match (&prev.context, &cur.context) {
+        (Some(a), Some(b)) if a != b => vec!["context".into()],
+        _ => vec!["test file".into()],
+    }
+}
+
+/// Denials over `runs`, grouped by tool, shape and reason code, most frequent first.
+fn denial_summaries(runs: &[&View], version: Option<&String>) -> Vec<DenialSummary> {
+    let of = runs.iter().filter(|v| v.facts.is_some()).count() as u32;
+    let mut out: Vec<DenialSummary> = Vec::new();
+    for v in runs {
+        let Some(f) = &v.facts else { continue };
+        let mut seen: Vec<usize> = Vec::new();
+        for (i, d) in f.denials.iter().enumerate() {
+            let idx = match out
+                .iter()
+                .position(|s| s.tool == d.tool && s.shape == d.shape && s.reason_code == d.reason_code)
+            {
+                Some(i) => i,
+                None => {
+                    out.push(DenialSummary {
+                        tool: d.tool.clone(),
+                        shape: d.shape.clone(),
+                        reason_code: d.reason_code.clone(),
+                        count: 0,
+                        runs: 0,
+                        of,
+                        asserted: false,
+                        last_seen: version.cloned(),
+                    });
+                    out.len() - 1
+                }
+            };
+            out[idx].count += 1;
+            out[idx].asserted |= v.asserted.get(i).copied().unwrap_or(false);
+            if !seen.contains(&idx) {
+                seen.push(idx);
+                out[idx].runs += 1;
+            }
+        }
+    }
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.shape.cmp(&b.shape)));
+    out
+}
+
+/// A session log read for the stats: parsed calls (with outcomes and subagents), the
+/// workdir (`cwd`) and the JSONL texts (main log, then subagent logs).
+pub struct LogRead {
+    pub calls: Vec<ToolCall>,
+    pub workdir: Option<PathBuf>,
+    pub texts: Vec<String>,
+}
+
+impl LogRead {
+    /// Read and parse a Claude Code session log; `None` when it is gone or unreadable.
+    pub fn open(log: &Path) -> Option<LogRead> {
+        let texts = crate::ledger::session_texts(log)?;
+        let calls = crate::agents::AgentHarness::new()
+            .parse_session_file(Some(crate::agents::AgentType::Claude), log)
+            .ok()?;
+        let workdir = texts[0].lines().find_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            v.get("cwd")?.as_str().map(PathBuf::from)
+        });
+        Some(LogRead { calls, workdir, texts })
+    }
+
+    /// Hash of the skill text the session loaded (the `Base directory for this skill:`
+    /// messages, minus that first line, which names the temp workspace); `None` when no
+    /// skill was loaded.
+    pub fn seen_context(&self) -> Option<String> {
+        const MARK: &str = "Base directory for this skill:";
+        let mut loaded: Vec<String> = Vec::new();
+        for line in self.texts[0].lines().filter(|l| l.contains(MARK)) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let content = &v["message"]["content"];
+            let texts: Vec<&str> = match content {
+                serde_json::Value::String(s) => vec![s.as_str()],
+                serde_json::Value::Array(a) => a.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect(),
+                _ => Vec::new(),
+            };
+            for t in texts.into_iter().filter(|t| t.starts_with(MARK)) {
+                // Claude Code appends the invocation's `ARGUMENTS:`; they are the agent's.
+                let body = t.split_once('\n').map_or("", |(_, rest)| rest);
+                let body = body.rfind("\nARGUMENTS: ").map_or(body, |i| &body[..i]);
+                loaded.push(body.trim_end().to_string());
+            }
+        }
+        if loaded.is_empty() {
+            return None;
+        }
+        let refs: Vec<&str> = loaded.iter().map(String::as_str).collect();
+        Some(crate::ledger::content_hash(&refs, &[]))
+    }
+}
+
+/// A test's current assertions, for evaluating them on stored session logs.
+///
+/// Only assertions a session log decides are evaluated: tool and `file_read` /
+/// `file_not_read` assertions. `stdout` needs the run's output and `file_changed` /
+/// `file_unchanged` / `file_contains` the workspace, which are gone: those keep the run's
+/// stored result.
+pub struct LogEval {
+    test: Test,
+    /// `id:`s of the assertions that keep their stored result.
+    stored_ids: Vec<String>,
+    /// Some such assertion has no `id:` (its stored result is matched by elimination).
+    stored_unnamed: bool,
+}
+
+impl LogEval {
+    /// Load the test at `path`; `None` when it does not load.
+    pub fn load(path: &Path) -> Option<LogEval> {
+        let mut test = crate::yaml::load_test(path).ok()?;
+        let decided = |a: &Assertion| {
+            a.stdout.is_none() && a.file_changed.is_none() && a.file_unchanged.is_none() && a.file_contains.is_none()
+        };
+        let mut stored_ids = Vec::new();
+        let mut stored_unnamed = false;
+        for a in test.assertions.iter().filter(|a| !decided(a)) {
+            match &a.id {
+                Some(id) => stored_ids.push(id.clone()),
+                None => stored_unnamed = true,
+            }
+        }
+        test.assertions.retain(decided);
+        Some(LogEval { test, stored_ids, stored_unnamed })
+    }
+
+    /// The current assertions' results on `log`; `None` when the log cannot be read.
+    pub fn on_log(&self, log: &Path, stored: &[AssertionResult]) -> Option<Vec<AssertionResult>> {
+        Some(self.on_read(&LogRead::open(log)?, stored))
+    }
+
+    /// The results on a read log: evaluated ones, then the stored results of assertions the
+    /// log cannot decide.
+    pub fn on_read(&self, log: &LogRead, stored: &[AssertionResult]) -> Vec<AssertionResult> {
+        let results = crate::yaml::run_yaml_test_for_agent(&self.test, &log.calls, &None, None, log.workdir.as_deref(), None, None);
+        let mut out: Vec<AssertionResult> = results
+            .into_iter()
+            .map(|e| AssertionResult { id: e.id, passed: matches!(e.result, crate::yaml::TestResult::Pass) })
+            .collect();
+        for s in stored {
+            let keep = self.stored_ids.contains(&s.id) || (self.stored_unnamed && !out.iter().any(|o| o.id == s.id));
+            if keep && !out.iter().any(|o| o.id == s.id) {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether a `called: true` assertion with `outcome: denied` or `any` targets the
+    /// denied `call` (same tool, matching params).
+    pub fn asserts_denial(&self, call: &ToolCall, workdir: Option<&Path>) -> bool {
+        use crate::fluent::OutcomeFilter;
+        self.test.assertions.iter().any(|a| {
+            a.called
+                && a.outcome
+                    .as_ref()
+                    .is_some_and(|o| o.as_vec().iter().any(|f| matches!(f, OutcomeFilter::Denied | OutcomeFilter::Any)))
+                && a.tool.as_ref().is_some_and(|t| t.as_vec().iter().any(|n| n.eq_ignore_ascii_case(&call.name)))
+                && a.params.as_ref().is_none_or(|p| crate::fluent::params_match_in(p, &call.params, workdir))
+        })
+    }
+}
+
+/// Evaluate the current assertions of the test at `test_path` on a stored session log
+/// (`stored`: the run's recorded results, kept for assertions a log cannot decide). `None`
+/// when the test does not load or the log is gone.
+pub fn reevaluate(test_path: &Path, log: &Path, stored: &[AssertionResult]) -> Option<Vec<AssertionResult>> {
+    LogEval::load(test_path)?.on_log(log, stored)
 }
 
 /// Ids (from `ids`, the ledger's ids in assertion order) of the test's positive assertions
@@ -489,19 +923,109 @@ pub fn invocation_proxies(root: &Path, test: &Path, ids: &[String]) -> Vec<Strin
     out
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+/// The version tables, then the discrimination table.
+pub fn render_text(report: &StatsReport, cfg: &StatsConfig) -> String {
+    let mut s = String::new();
+    for t in &report.versions {
+        s.push_str(&render_versions(t));
+        s.push('\n');
+    }
+    s.push_str(&render_discrimination(&report.tests, cfg));
+    s
+}
+
+fn f1(x: Option<f64>) -> String {
+    x.map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".into())
+}
+
+fn denial_label(d: &DenialSummary) -> String {
+    let shape = if d.shape.is_empty() { String::new() } else { format!(" {}", d.shape) };
+    let code = d.reason_code.as_ref().map(|c| format!("  [{c}]")).unwrap_or_default();
+    format!("{}{shape}{code}", d.tool)
+}
+
+/// One version table.
+pub fn render_versions(t: &VersionTable) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let model = t.model.as_deref().unwrap_or("default");
+    match t.by {
+        By::Test => {
+            let _ = writeln!(s, "{} ({model})", t.tests.first().map(|p| p.display().to_string()).unwrap_or_default());
+        }
+        By::Context => {
+            let names: Vec<String> = t.tests.iter().map(|p| p.display().to_string()).collect();
+            let _ = writeln!(s, "context shared by {} ({model})", names.join(", "));
+        }
+    }
+    let vw = t.rows.iter().map(|r| r.version.len()).max().unwrap_or(0).max(8);
+    let cw = t.rows.iter().map(|r| r.changed.join(",").len()).max().unwrap_or(0).max(7);
+    let _ = writeln!(
+        s,
+        "  {:<vw$}  {:<cw$}  {:>4}  {:>5}  {:>5}  {:>6}  {:>7}  {:>4}  wtok/run",
+        "version", "changed", "runs", "pass", "calls", "denied", "errored", "API"
+    );
+    let mut any_stored = false;
+    for r in &t.rows {
+        let changed = if r.changed.is_empty() { "-".to_string() } else { r.changed.join(",") };
+        let mut pass = r.pass.to_string();
+        if r.stored > 0 {
+            pass.push('*');
+            any_stored = true;
+        }
+        let wtok = match (r.wtok, r.wtok_change) {
+            (Some(w), Some(c)) => format!("{}  ({:+.0}%)", crate::run::plan::fmt_tokens(w.round() as u64), c * 100.0),
+            (Some(w), None) => crate::run::plan::fmt_tokens(w.round() as u64),
+            (None, _) => "-".into(),
+        };
+        let _ = writeln!(
+            s,
+            "  {:<vw$}  {:<cw$}  {:>4}  {:>5}  {:>5}  {:>6}  {:>7}  {:>4}  {}",
+            r.version,
+            changed,
+            r.runs,
+            pass,
+            f1(r.calls),
+            f1(r.denied),
+            f1(r.errored),
+            f1(r.api_calls),
+            wtok
+        );
+    }
+    let latest = t.rows.last().map(|r| r.version.as_str()).unwrap_or("");
+    for (i, d) in t.denied_now.iter().enumerate() {
+        let head = if i == 0 { "denied now:" } else { "" };
+        let asserted = if d.asserted { "  (asserted)" } else { "" };
+        let _ = writeln!(s, "  {head:<12} {}/{} runs  {}{asserted}", d.runs, d.of, denial_label(d));
+    }
+    for (i, d) in t.gone.iter().enumerate() {
+        let head = if i == 0 { "gone:" } else { "" };
+        let asserted = if d.asserted { "  (asserted)" } else { "" };
+        let last = d.last_seen.as_deref().map(|v| format!("  (last in {v})")).unwrap_or_default();
+        let _ = writeln!(s, "  {head:<12} {}x {}{asserted}{last}", d.count, denial_label(d));
+    }
+    if t.denied_now.is_empty() && !t.rows.is_empty() {
+        let _ = writeln!(s, "  {:<12} none in {latest}", "denied now:");
+    }
+    let mut notes = Vec::new();
+    if any_stored {
+        notes.push("* stored results (session log gone); other runs: current assertions evaluated on the log".to_string());
+    }
+    if t.rows.iter().any(|r| r.version.starts_with('~')) {
+        notes.push("~ hash of the skill text loaded in the session log (records before ledger v3)".to_string());
+    }
+    if !t.cache_read_weights.is_empty() {
+        let w: Vec<String> = t.cache_read_weights.iter().map(|(m, w)| format!("{m} ×{w}")).collect();
+        notes.push(format!("wtok: input-token equivalents, cache reads at {}", w.join(", ")));
+    }
+    for n in notes {
+        let _ = writeln!(s, "  {n}");
+    }
+    s
 }
 
 /// The discrimination table.
-pub fn render_text(stats: &[TestStats], cfg: &StatsConfig) -> String {
-    render_text_at(stats, cfg, now())
-}
-
-fn render_text_at(stats: &[TestStats], cfg: &StatsConfig, now: i64) -> String {
+pub fn render_discrimination(stats: &[TestStats], cfg: &StatsConfig) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     if stats.is_empty() {
@@ -525,16 +1049,6 @@ fn render_text_at(stats: &[TestStats], cfg: &StatsConfig, now: i64) -> String {
         let mut line = format!("    as-is {} on current steering", t.as_is_recent);
         if t.as_is_runs as usize > t.as_is_recent.runs as usize {
             line.push_str(&format!(" (last {})", t.as_is_recent.runs));
-        }
-        if let Some(e) = &t.earlier {
-            line.push_str(&format!(
-                "; earlier: {} over {} version{} (latest {}, {})",
-                e.as_is,
-                e.versions,
-                if e.versions == 1 { "" } else { "s" },
-                e.latest_hash,
-                ago(e.latest_ts, now)
-            ));
         }
         if t.flaky {
             line.push_str("  FLAKY");
@@ -585,6 +1099,10 @@ mod tests {
             skills_invoked: vec![],
             tokens: None,
             usage: None,
+            input_hash: None,
+            inputs: None,
+            facts: None,
+            truncated: false,
         }
     }
 
@@ -699,7 +1217,7 @@ mod tests {
         assert_eq!((a.as_is, a.without_context), (Tally { passed: 1, runs: 2 }, Tally { passed: 0, runs: 2 }));
         assert_eq!(a.labels, [Label::Discriminates]);
         assert_eq!(s.assertions[1].labels, [Label::Guard]);
-        let text = render_text(&only, &lax());
+        let text = render_discrimination(&only, &lax());
         assert!(text.contains("FLAKY") && text.contains("discriminates") && text.contains("1/2"), "{text}");
         assert!(text.contains("n=2/arm, low n") && text.contains("1.00"), "{text}");
         // The legend lists only the labels that appear.
@@ -712,35 +1230,125 @@ mod tests {
         assert_eq!(strict[0].assertions[0].labels, [Label::InsufficientData]);
     }
 
-    #[test]
-    fn earlier_steering_is_summarized_not_merged() {
-        let x = "tests/x.aptitude.yaml";
-        let at = |ts: i64, mut r: RunRecord| {
-            r.ts = ts;
-            r
+    fn rec3(test: &str, context: &str, results: &[(&str, bool)], log: Option<PathBuf>) -> RunRecord {
+        let inputs = crate::ledger::Inputs {
+            prompt: "p".into(),
+            fixture: "f".into(),
+            context: context.into(),
+            settings: "s".into(),
         };
-        let day = 86_400;
+        let mut r = rec(test, Arm::AsIs, "old", results);
+        r.v = crate::ledger::VERSION;
+        r.input_hash = Some(inputs.hash());
+        r.inputs = Some(inputs);
+        r.session_log = log;
+        r
+    }
+
+    #[test]
+    fn versions_without_logs_use_stored_results() {
+        let x = "tests/x.aptitude.yaml";
         let records = vec![
-            at(0, rec(x, Arm::AsIs, "v1", &[("a", true)])),
-            at(day, rec(x, Arm::AsIs, "v2", &[("a", true)])),
-            at(2 * day, rec(x, Arm::AsIs, "v2", &[("a", true)])),
-            at(2 * day, rec(x, Arm::WithoutContext, "v2", &[("a", false)])),
-            at(5 * day, rec(x, Arm::AsIs, "v3", &[("a", true)])),
+            rec(x, Arm::AsIs, "v1", &[("a", true)]),
+            rec(x, Arm::AsIs, "v2", &[("a", false)]),
+            rec(x, Arm::AsIs, "v2", &[("a", true)]),
+            rec(x, Arm::WithoutContext, "v2", &[("a", false)]),
+            rec(x, Arm::AsIs, "v3", &[("a", true)]),
         ];
         let d = tempfile::tempdir().unwrap();
-        let s = compute(d.path(), &records, None, &lax());
-        let s0 = &s[0];
-        assert_eq!(s0.steering_hash, "v3");
-        assert_eq!(s0.as_is_recent, t(1, 1));
-        assert_eq!(s0.assertions[0].labels, [Label::InsufficientData]);
-        assert_eq!(
-            s0.earlier,
-            Some(Earlier { as_is: t(3, 3), versions: 2, latest_hash: "v2".into(), latest_ts: 2 * day })
+        let r = report(d.path(), &records, None, &lax(), By::Test);
+        assert_eq!(r.tests[0].steering_hash, "v3");
+        assert_eq!(r.tests[0].as_is_recent, t(1, 1));
+        let v = &r.versions[0];
+        let rows: Vec<(&str, u32, Tally, u32)> = v.rows.iter().map(|r| (r.version.as_str(), r.runs, r.pass, r.stored)).collect();
+        assert_eq!(rows, [("v1", 1, t(1, 1), 1), ("v2", 2, t(1, 2), 2), ("v3", 1, t(1, 1), 1)]);
+        assert_eq!(v.rows[1].changed, ["test file"]);
+        assert_eq!((v.rows[0].calls, v.rows[0].wtok), (None, None));
+        let text = render_text(&r, &lax());
+        assert!(text.contains("tests/x.aptitude.yaml (sonnet)") && text.contains("1/2*"), "{text}");
+        assert!(text.contains("* stored results (session log gone)"), "{text}");
+        assert!(text.contains("as-is 1/1 on current steering;") && !text.contains("earlier"), "{text}");
+    }
+
+    /// The closed loop: a denial found, the context fixed, before/after from the ledger
+    /// alone. Pass is the current assertions evaluated on each log (the earlier run was
+    /// recorded before `no-status-denied` existed).
+    #[test]
+    fn versions_reevaluate_logs_and_track_denials() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let x = "tests/x.aptitude.yaml";
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join(x),
+            "name: x\nprompt: p\nassertions:\n  - {id: registers, tool: Bash, params: {command: 'r\\.py add'}, outcome: any}\n  - {id: no-status-denied, tool: Bash, called: false, params: {command: status}, outcome: denied}\n",
+        )
+        .unwrap();
+        let log1 = root.join("logs/1.jsonl");
+        crate::ledger::test_log::write(
+            &log1,
+            "/w",
+            &[
+                ("Bash", serde_json::json!({"command": "SKILL_DIR=/w/s; python3 $SKILL_DIR/r.py status"}), "denied:bashMiss:assigned-variable"),
+                ("Bash", serde_json::json!({"command": "python3 /w/s/r.py add --at '2027-03-01 09:00' lease"}), "denied:bashMiss:no-rule-match"),
+            ],
         );
-        let text = render_text_at(&s, &lax(), 5 * day);
-        assert!(text.contains("as-is 1/1 on current steering; earlier: 3/3 over 2 versions (latest v2, 3d ago)"), "{text}");
-        assert_eq!(ago(0, 59), "just now");
-        assert_eq!(ago(0, 7_200), "2h ago");
+        let log2 = root.join("logs/2.jsonl");
+        crate::ledger::test_log::write(
+            &log2,
+            "/w",
+            &[
+                ("Bash", serde_json::json!({"command": "python3 /w/s/r.py status"}), "ok"),
+                ("Bash", serde_json::json!({"command": "python3 /w/s/r.py add --at x lease"}), "denied:bashMiss:no-rule-match"),
+            ],
+        );
+        let records = vec![rec3(x, "c1", &[("registers", true)], Some(log1)), rec3(x, "c2", &[("registers", true)], Some(log2))];
+        let r = report(root, &records, None, &lax(), By::Test);
+        let v = &r.versions[0];
+        assert_eq!(v.rows.len(), 2);
+        assert_eq!((v.rows[0].pass, v.rows[0].stored), (t(0, 1), 0), "re-evaluated: the status call was denied");
+        assert_eq!((v.rows[1].pass, v.rows[1].changed.clone()), (t(1, 1), vec!["context".to_string()]));
+        assert_eq!((v.rows[0].calls, v.rows[0].denied, v.rows[1].denied, v.rows[1].api_calls), (Some(2.0), Some(2.0), Some(1.0), Some(2.0)));
+        // Usage backfilled from the log, cache reads at Sonnet 5.5's 0.05: 2 × (100 + 50 + 50).
+        assert_eq!(v.rows[1].wtok, Some(400.0));
+        assert_eq!(v.cache_read_weights, [("claude-sonnet-5-5".to_string(), 0.05)]);
+        let now = &v.denied_now[0];
+        assert_eq!((now.shape.as_str(), now.runs, now.of, now.asserted), ("r.py add", 1, 1, true));
+        let gone = &v.gone[0];
+        assert_eq!((gone.shape.as_str(), gone.count, gone.asserted), ("r.py status, variable set", 1, false));
+        assert_eq!(gone.last_seen.as_deref(), Some(v.rows[0].version.as_str()));
+        let text = render_versions(v);
+        assert!(text.contains("denied now:  1/1 runs  Bash r.py add  [bashMiss:no-rule-match]  (asserted)"), "{text}");
+        assert!(text.contains("gone:        1x Bash r.py status, variable set  [bashMiss:assigned-variable]  (last in"), "{text}");
+        assert!(!text.contains("lease") && !text.contains("2027"), "no arguments: {text}");
+        // The discrimination section sees the re-evaluated results too.
+        assert_eq!(r.tests[0].assertions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["registers", "no-status-denied"]);
+    }
+
+    #[test]
+    fn by_context_pools_tests_sharing_a_context_hash() {
+        let (x, y, z) = ("tests/x.aptitude.yaml", "tests/y.aptitude.yaml", "tests/z.aptitude.yaml");
+        let records = vec![
+            rec3(x, "c1", &[("a", false)], None),
+            rec3(y, "c1", &[("a", false)], None),
+            rec3(z, "c9", &[("a", true)], None),
+            rec3(x, "c2", &[("a", true)], None),
+            rec3(y, "c2", &[("a", true)], None),
+            rec3(y, "c2", &[("a", false)], None),
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let r = report(d.path(), &records, None, &lax(), By::Context);
+        assert_eq!(r.versions.len(), 2);
+        let pooled = &r.versions[0];
+        assert_eq!(pooled.tests, [PathBuf::from(x), PathBuf::from(y)]);
+        let rows: Vec<(&str, u32, Tally)> = pooled.rows.iter().map(|r| (r.version.as_str(), r.runs, r.pass)).collect();
+        assert_eq!(rows, [("c1", 2, t(0, 2)), ("c2", 3, t(2, 3))]);
+        assert_eq!(pooled.rows[1].changed, ["context"]);
+        assert_eq!(r.versions[1].tests, [PathBuf::from(z)]);
+        let text = render_text(&r, &lax());
+        assert!(text.contains("context shared by tests/x.aptitude.yaml, tests/y.aptitude.yaml (sonnet)"), "{text}");
+        // Per test (the default), each test has its own table.
+        assert_eq!(report(d.path(), &records, None, &lax(), By::Test).versions.len(), 3);
     }
 
     #[test]

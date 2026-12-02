@@ -180,10 +180,12 @@ pub fn execute_test_with_options(
     // What the ledger and the evidence need from the resolved options.
     let allowed_tools = options.allowed_tools.clone();
     let model = options.model.clone();
-    let steering = opts
-        .ledger
-        .as_ref()
-        .map(|_| format!("{:08x}", crate::run::variant::steering_hash(&test_path_abs, test_opts, &options)));
+    let steering = opts.ledger.as_ref().map(|_| {
+        (
+            format!("{:08x}", crate::run::variant::steering_hash(&test_path_abs, test_opts, &options)),
+            crate::run::variant::inputs(test, &test_path_abs, test_opts, &options),
+        )
+    });
 
     let harness = AgentHarness::new();
     // `run.cache_ttl` (default 5m): repeat runs land within minutes, so the cheaper 5m
@@ -236,7 +238,14 @@ pub fn execute_test_with_options(
     });
     let assertions = assertion_reports(results);
 
-    if let (Some(target), Some(steering_hash)) = (&opts.ledger, steering) {
+    if let (Some(target), Some((steering_hash, inputs))) = (&opts.ledger, steering) {
+        let mut facts = match &run.session_log_path {
+            Some(log) => crate::ledger::session_texts(log).map(|t| crate::ledger::RunFacts::from_parts(&run.tool_calls, &t)),
+            None => None,
+        };
+        if let Some(f) = facts.as_mut().filter(|f| f.claude_version.is_none() && agent_type == AgentType::Claude) {
+            f.claude_version = claude_version();
+        }
         let record = crate::ledger::RunRecord {
             v: crate::ledger::VERSION,
             ts: crate::evidence::now_secs(),
@@ -256,6 +265,10 @@ pub fn execute_test_with_options(
             skills_invoked: evidence.skills_invoked.clone(),
             tokens: evidence.tokens,
             usage,
+            input_hash: Some(inputs.hash()),
+            inputs: Some(inputs),
+            facts,
+            truncated: false,
         };
         if let Some(w) = crate::ledger::append_record(&target.root, &record) {
             warnings.push(w);
@@ -366,6 +379,14 @@ pub fn assertion_reports(results: Vec<EvaluatedAssertion>) -> Vec<AssertionRepor
             }
         })
         .collect()
+}
+
+/// `claude --version` (`2.1.334 (Claude Code)` → `2.1.334`), for a session log without a
+/// `version` field.
+fn claude_version() -> Option<String> {
+    let out = std::process::Command::new("claude").arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().filter(|v| out.status.success() && !v.is_empty()).map(str::to_string)
 }
 
 /// What one agent run produced.

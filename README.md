@@ -178,7 +178,7 @@ aptitude run [PATH]...                                 # tests and trigger files
 aptitude run --without-context                         # the same tests with their steering removed
 aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item change the results?
 aptitude run --changed[=<ref>]                         # only what covers steering changed since <ref>
-aptitude run --stats                                   # assertion discrimination from the run ledger
+aptitude run --stats [--by context]                    # per steering version: pass, calls, denials, tokens
 aptitude run ... --list-tests                          # the plan: runs, reused runs, est. tokens
 aptitude profile [path]                                # sources, load mode, cost; usage from logs
 aptitude profile --pprof profile.pb.gz                 # flame graph: skill › file › heading › item
@@ -240,12 +240,18 @@ by origin, test and arm (`-tagfocus=arm=as_is`). See [docs/profile.md](docs/prof
   data to `--runs`, and says how many it reused and from which models. The model is resolved
   as for any run (CLI, then test, then `defaults:`); when none is set, runs of any model are
   reused. `ledger: false` in `.aptitude.yaml` turns recording and reuse off.
-- **`--stats`** prints, per assertion, the as-is vs without-context pass rates with a label
-  (*discriminates*, *guard*, *fails in both*, *no gap*, *insufficient data*; a legend under
-  the table explains the ones shown), the runs per arm (`n=3/arm`, *low n* below 5) and the
-  Fisher exact p. By default a gap needs `stats.min_runs` (3) runs per arm and more than a
-  single flipped run, or p ≤ `stats.max_p` (0.2). Results on earlier versions of the steering
-  are shown beside the current ones, never merged into the label.
+- **`--stats`** prints, per test, one row per steering version (what changed: context,
+  fixture, prompt or settings) with as-is pass, tool calls, denied and errored calls, API
+  calls and weighted tokens per run, then the denials still there ("denied now", marked
+  *asserted* when the test expects them) and the ones gone. Pass is the current assertions
+  evaluated on each run's session log (stored results, marked `*`, once the log is gone).
+  `--by context` pools tests that share a context hash: the before/after table of a fix,
+  from the ledger alone. Then, per assertion, the as-is vs without-context pass rates with a
+  label (*discriminates*, *guard*, *fails in both*, *no gap*, *insufficient data*; a legend
+  under the table explains the ones shown), the runs per arm (`n=3/arm`, *low n* below 5) and
+  the Fisher exact p. By default a gap needs `stats.min_runs` (3) runs per arm and more than
+  a single flipped run, or p ≤ `stats.max_p` (0.2). Only the latest version counts toward a
+  label.
 - **`--changed[=<ref>]`** runs the tests whose coverage includes a steering file changed
   since `<ref>` (default: the merge-base with `origin/HEAD`, `main` or `master`; committed,
   staged, unstaged and untracked changes count), tests whose own file changed, and the

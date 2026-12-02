@@ -684,7 +684,8 @@ aptitude agents
 | `--without-context` | Remove or replace the test's `context:` before running. Needs a fixture. |
 | `--keep-workdir` | Keep the temp workdir after the run. |
 | `--json` | Print the report as JSON, and nothing else: one test's report (with a `plan` key), or `{plan, tests, triggers?}` for several. |
-| `--stats` | Don't run: print assertion discrimination for these tests from the run ledger (with `--json`, as JSON). |
+| `--stats` | Don't run: print the as-is runs per steering version and assertion discrimination for these tests from the run ledger (with `--json`, as JSON: `{versions, tests}`). |
+| `--by test\|context` | With `--stats`: a table per test (default), or per group of tests sharing a context hash, their runs pooled. |
 | `--permission-mode <mode>` | Agent permission mode. |
 | `--allowed-tools <t>` | Allowed tools (comma-separated or repeatable). |
 | `--disallowed-tools <t>` | Disallowed tools (comma-separated or repeatable). |
@@ -718,10 +719,59 @@ model, session log, per-assertion results, whether an installed skill was invoke
 tokens. A ledger write never fails a run; it becomes a warning. `ledger: false` in
 `.aptitude.yaml` turns recording (and `--without`'s reuse) off.
 
-`aptitude run --stats <path>` reads it, and `aptitude run --without <item>` uses the same
-labels. For each test, over the runs
-of its latest steering hash and model, each assertion's pass rate as-is vs without
+Ledger v3 adds, per run:
+
+| Field | Note |
+|---|---|
+| `input_hash` | The steering version: a hash of what the agent saw. Not the assertions, not the test name. |
+| `inputs` | Its parts, 8 hex each: `prompt` (as written), `fixture` (the tree minus the `context:` paths), `context` (the `context:` sources), `settings` (agent, resolved model / permissions / tools / args, `git:`, `mcp:`, `template:`). |
+| `facts` | `calls {total, denied, errored}`, `api_calls` (distinct assistant message ids), `denials [{tool, shape, reason_code}]`, `claude_version` (the log's `version`, else `claude --version`), `model_id` (the log's `message.model`). A denial's `shape` is the script and subcommand (`local_routine.py add`) or the first command word (`grep`), plus `, variable set` when the command assigns a shell variable; never the arguments. |
+| `truncated` | Reserved (always `false`). |
+
+`steering_hash` is still written (it covers the whole test file, assertions included);
+older lines are read as they are. For them, `--stats` derives the facts and the token
+usage from the session log while it exists (the ledger file is never rewritten), and their
+version is the `steering_hash`.
+
+Reuse (`--without`, the plan's "reusable") keys on `input_hash`, so editing assertions
+keeps earlier runs: a reused run whose session log exists has the **current** assertions
+evaluated on that log (as `analyze` does). Assertions a log cannot decide (`stdout`,
+`file_changed`, `file_unchanged`, `file_contains`) keep the run's stored result. A run whose
+log is gone keeps its stored results, and is reused only while the test file is unchanged;
+the plan says how many: "5 reusable (re-evaluated on logs, 2 stored (logs gone))".
+
+Weighted tokens are input-token equivalents for the run's model: input 1, cache write 1.25
+(5m) / 2 (1h), output 5, and cache reads at the model's price (`CACHE_READ_WEIGHTS` in
+`src/ledger.rs`, Anthropic pricing checked 2026-12-01: Sonnet / Opus 5.5 0.05, Fable /
+Mythos 5.1–5.2 0.025, older models 0.1; an unknown model id 0.1).
+
+`aptitude run --stats <path>` prints the as-is runs of each test per version, oldest first:
+
+```
+tests/local-routine/one-shot.aptitude.yaml (sonnet)
+  version   changed  runs   pass  calls  denied  errored   API  wtok/run
+  6a4b11e2  context     2    0/2    5.0     3.0      0.0   5.0  34k
+  1b7bfbae  context     3    1/3    3.7     1.7      0.0   4.7  19k  (-44%)
+  fce5094f  context     3    3/3    3.0     1.0      0.0   4.0  14k  (-29%)
+  denied now:  3/3 runs  Bash local_routine.py add  [bashMiss:no-rule-match]  (asserted)
+  gone:        2x Bash local_routine.py status, variable set  [bashMiss:assigned-variable]  (last in 1b7bfbae)
+```
+
+`changed` compares the `inputs` parts with the previous row (`test file` for older lines,
+whose hash covers the whole file, when the skill text they loaded did not change). `pass`
+is the current assertions on each log (`*`: stored results). `denied now` lists the
+latest version's denials by tool, shape and reason code; *asserted* means a `called: true`
+assertion with `outcome: denied` or `any` targets the call, so the test expects it. `gone`
+lists earlier denials the latest version no longer has. `--by context` puts tests whose
+runs share a context hash in one table, a row per context version, their runs pooled (for
+older lines the context is a hash of the skill text loaded in the session log, shown with
+a `~`).
+
+Then the discrimination table. For each test, over the runs
+of its latest steering version and model, each assertion's pass rate as-is vs without
 context gets a label (names for measurements, not verdicts):
+
+`aptitude run --without <item>` uses the same labels:
 
 | Label | Meaning |
 |---|---|
@@ -739,9 +789,8 @@ prints a legend of the labels that appear, every measurement shows `n=<runs>/arm
 `low n` below 5) and the Fisher p, and `--json` gives each label as `{name, why}`.
 
 Each test also shows its as-is pass rate over the last `stats.last` (default 10) runs on the
-current steering, marked `FLAKY` when it is strictly between 0 and 1. As-is runs of earlier
-steering are summarized on the same line ("earlier: 3/3 over 2 versions (latest <hash>, 3d
-ago)") and never count toward a label.
+current steering, marked `FLAKY` when it is strictly between 0 and 1. Runs of earlier
+versions are in the version table and never count toward a label.
 
 ```yaml
 stats: { min_gap: 0.5, min_runs: 3, max_p: 0.2, last: 10 }

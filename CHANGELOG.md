@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+### Fixed
+- A skill invoked as a slash command (`/name` or `/plugin:name`, including `claude -p "/plugin:name ..."`) now counts as an invocation. Claude Code logs no `Skill` call for it, so `profile` reported such skills as never invoked and `--installed` skipped the session; its skill-file reads were not counted either. It is now read as a `Skill` call (id `slash:<uuid>`), which assertions on `tool: Skill` also see.
+
 ## 0.7.0
 
 An internal rebuild: each concept that aptitude implemented several times now has one home. There is one session-log decoder, one shell lexer, one markdown line index, one matcher for "which steering line", one run-record type, one config reader and one token counter. Output is the same as 0.6, except for the changes listed below. Run ledgers written by 0.5 and 0.6 still read.

@@ -250,3 +250,28 @@ fn settled_metas_skip_polling() {
     assert_eq!(files.len(), 3);
     assert!(start.elapsed() < SUBAGENT_POLL, "all metas are finished");
 }
+
+#[test]
+fn a_slash_command_skill_is_a_skill_call_with_its_injected_body() {
+    let prompt = |uuid: &str, text: &str| line(json!({"type":"user","uuid":uuid,"timestamp":"t1","message":{"role":"user","content":text}}));
+    let meta = |uuid: &str, parent: &str, text: &str| {
+        line(json!({"type":"user","isMeta":true,"uuid":uuid,"parentUuid":parent,"timestamp":"t2","message":{"role":"user","content":[{"type":"text","text":text}]}}))
+    };
+    let slash = "<command-message>p:review</command-message>\n<command-name>/p:review</command-name>\n<command-args>base:HEAD^</command-args>";
+    let body = "Base directory for this skill: /cache/p/1.0/skills/review\n\n# Review\n\nRead references/scope.md.";
+    let log = format!(
+        "{}{}{}{}",
+        prompt("u1", slash),
+        meta("u2", "u1", body),
+        // A meta skill body whose parent is not a slash-command prompt is not an invocation.
+        prompt("u3", "plain prompt"),
+        meta("u4", "u3", body),
+    );
+    let t = decode_claude(&log, Some(&[]));
+    assert_eq!(t.main_skill_calls(), ["p:review"]);
+    let c = call(&t, "slash:u2");
+    assert_eq!(c.input["args"], "base:HEAD^");
+    assert_eq!(c.outcome.as_ref().map(|o| o.status), Some(crate::parser::ToolOutcome::Success));
+    assert!(t.events.iter().any(|e| matches!(e, Event::Injected { source, .. } if source == "slash:u2")));
+    assert_eq!(t.events.iter().filter(|e| matches!(e, Event::Prompt { .. })).count(), 2);
+}

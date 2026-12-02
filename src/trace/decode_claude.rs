@@ -18,6 +18,9 @@
 //!   `attachment.type == "max_turns_reached"`;
 //! - an injected skill body: the `isMeta` user line whose `sourceToolUseID` is the Skill
 //!   tool_use id (`"Base directory for this skill: <dir>\n\n<body>"`);
+//! - a slash-command skill (`/name`, `/plugin:name`): no tool_use. A prompt line with
+//!   `<command-name>`, then its child `isMeta` line with the body. Read as a `Skill` call
+//!   `slash:<meta uuid>` (input `{skill, args}`, outcome success) plus its injected body;
 //! - prompts (main log): user lines that are neither tool results nor meta;
 //! - compaction (main log): a `system` line with `subtype == "compact_boundary"`, or (older
 //!   logs) an `isCompactSummary` user line.
@@ -208,6 +211,8 @@ struct Decoder {
     /// Read calls of markdown files: id → absolute file_path.
     reads: HashMap<String, String>,
     read_texts: HashMap<String, (u32, u64)>,
+    /// The last slash-command prompt line: (uuid, command name without `/`, args).
+    slash: Option<(String, String, String)>,
 }
 
 impl Decoder {
@@ -413,6 +418,42 @@ impl Decoder {
                 return;
             }
         }
+        // A skill invoked as a slash command (`/name args` or `/plugin:name args`): no Skill
+        // tool_use; the prompt line carries `<command-name>`, and the next `isMeta` line (its
+        // child, no `sourceToolUseID`) the body. Recorded as a Skill call `slash:<uuid>`.
+        if main && o.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            let t = o.pointer("/message/content").map(text_of).unwrap_or_default();
+            let parent = o.get("parentUuid").and_then(Value::as_str);
+            if t.starts_with(SKILL_BASE) {
+                if let Some((_, name, args)) = self.slash.take().filter(|(u, _, _)| Some(u.as_str()) == parent) {
+                    let id = format!("slash:{}", o.get("uuid").and_then(Value::as_str).unwrap_or_default());
+                    let body = injected_body(&t);
+                    self.trace.texts.entry(text_hash(body)).or_insert_with(|| body.to_string());
+                    self.trace.events.push(Event::Call(Call {
+                        id: id.clone(),
+                        ts: ts.to_string(),
+                        tool: "Skill".to_string(),
+                        input: serde_json::json!({ "skill": name, "args": args }),
+                        actor: None,
+                        file: 0,
+                        sidechain: false,
+                        repeat: false,
+                        outcome: None,
+                        grep_hits: Vec::new(),
+                        read_text: None,
+                    }));
+                    self.outcomes.insert(
+                        id.clone(),
+                        Outcome { status: ToolOutcome::Success, decided_by: None, reason_code: None, text: String::new() },
+                    );
+                    self.trace.events.push(Event::Injected { source: id, text: t, main });
+                    return;
+                }
+            }
+        }
+        if main && is_prompt(o) {
+            self.slash = slash_command(o);
+        }
         if main && is_prompt(o) && !ts.is_empty() {
             self.trace.events.push(Event::Prompt { ts: ts.to_string() });
         }
@@ -526,6 +567,21 @@ fn text_of(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// A slash-command prompt line (`<command-name>/name</command-name>`, optional
+/// `<command-args>`): `(uuid, name without the leading /, args)`.
+fn slash_command(o: &Value) -> Option<(String, String, String)> {
+    let text = o.pointer("/message/content").map(text_of)?;
+    let tag = |t: &str| {
+        let open = format!("<{t}>");
+        let start = text.find(&open)? + open.len();
+        let end = start + text[start..].find(&format!("</{t}>"))?;
+        Some(text[start..end].trim().to_string())
+    };
+    let name = tag("command-name")?.trim_start_matches('/').to_string();
+    let uuid = o.get("uuid").and_then(Value::as_str)?.to_string();
+    (!name.is_empty()).then(|| (uuid, name, tag("command-args").unwrap_or_default()))
 }
 
 /// Is this user line a genuine prompt (not a tool result, not meta)?

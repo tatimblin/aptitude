@@ -5,8 +5,8 @@
 //! - [`shell_blocks`]: the commands in a markdown file's fenced shell blocks (fences per
 //!   [`LineIndex`]; comments, heredoc bodies and `console` output skipped, `\` continuations
 //!   joined).
-//! - [`simple_commands`]: a command split at `;`, `&&`, `||`, `|`, `&` and newlines, outside
-//!   quotes and parentheses.
+//! - [`simple_commands`]: a command's top-level commands ([`Script::items`]: split at `;`,
+//!   `&&`, `||`, `|`, `&` and newlines outside quotes, subshells and groups).
 //! - [`always_asks`] / [`block_asks`]: the constructs Claude Code asks approval for whatever
 //!   the allow rules say ([`AskKind`]; the reason strings are Claude Code's own, verified in
 //!   `tests/fixtures/claude-2.1.332/FACTS.md` §8 against [`CLAUDE_VERSION`]).
@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::command::{assigned_name, basename, expands, Script, Simple};
 use crate::parser::ToolCall;
 use crate::steering::markdown::{LineIndex, SHELL_LANGS};
 
@@ -77,7 +78,8 @@ fn block_commands(lang: &str, group: &[(usize, &str)]) -> Vec<BlockCommand> {
                 continue;
             }
         }
-        let code = strip_comment(t);
+        let line_script = Script::parse(t);
+        let code = line_script.without_comment();
         let (code, cont) = match code.strip_suffix('\\') {
             Some(c) => (c.trim_end(), true),
             None => (code, false),
@@ -94,7 +96,7 @@ fn block_commands(lang: &str, group: &[(usize, &str)]) -> Vec<BlockCommand> {
             pending = Some(cmd);
             continue;
         }
-        heredoc = heredoc_delimiter(&cmd.text);
+        heredoc = Script::parse(&cmd.text).heredoc_delimiter().map(str::to_string);
         if !cmd.text.trim().is_empty() {
             out.push(cmd);
         }
@@ -105,162 +107,27 @@ fn block_commands(lang: &str, group: &[(usize, &str)]) -> Vec<BlockCommand> {
     out
 }
 
-/// `text` without a trailing `# comment` (a `#` outside quotes, at a word start).
-fn strip_comment(text: &str) -> &str {
-    let mut q = Quotes::default();
-    let mut prev = ' ';
-    for (i, c) in text.char_indices() {
-        if !q.inside() && c == '#' && prev.is_whitespace() {
-            return text[..i].trim_end();
-        }
-        q.step(c);
-        prev = c;
-    }
-    text
-}
-
-/// The delimiter of a heredoc the command opens (`<<EOF`, `<<-'EOF'`, `<< "EOF"`).
-fn heredoc_delimiter(cmd: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"(?:^|[^<])<<-?\s*(?:'(\w+)'|"(\w+)"|\\?(\w+))"#).unwrap());
-    let c = re.captures(cmd)?;
-    c.get(1).or(c.get(2)).or(c.get(3)).map(|m| m.as_str().to_string())
-}
-
-/// Quote state while scanning a command left to right.
-#[derive(Debug, Default, Clone, Copy)]
-struct Quotes {
-    single: bool,
-    double: bool,
-    escape: bool,
-}
-
-impl Quotes {
-    fn inside(&self) -> bool {
-        self.single || self.double || self.escape
-    }
-    /// Advance over `c`.
-    fn step(&mut self, c: char) {
-        if self.escape {
-            self.escape = false;
-        } else if self.single {
-            self.single = c != '\'';
-        } else if c == '\\' {
-            self.escape = true;
-        } else if c == '\'' && !self.double {
-            self.single = true;
-        } else if c == '"' {
-            self.double = !self.double;
-        }
-    }
-}
-
-/// The simple commands of `cmd`: split at `;`, `&&`, `||`, `|`, `|&`, `&` and newlines
-/// outside quotes, parentheses and backticks. Redirections (`>&2`, `&>`) are not splits.
+/// The top-level commands of `cmd` ([`Script::items`]): split at `;`, `&&`, `||`, `|`,
+/// `|&`, `&` and newlines outside quotes, subshells, groups and substitutions.
+/// Redirections (`>&2`, `&>`) are not splits; heredoc bodies and comments are not commands.
 pub fn simple_commands(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut q = Quotes::default();
-    let (mut depth, mut backtick) = (0usize, false);
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if q.inside() {
-            q.step(c);
-            cur.push(c);
-            i += 1;
-            continue;
-        }
-        let top = depth == 0 && !backtick;
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            '`' => backtick = !backtick,
-            _ => {}
-        }
-        let prev = if i > 0 { chars[i - 1] } else { ' ' };
-        let next = chars.get(i + 1).copied().unwrap_or(' ');
-        let split = top
-            && match c {
-                ';' | '\n' => true,
-                '|' => true,
-                '&' => !matches!(prev, '>' | '<') && next != '>',
-                _ => false,
-            };
-        if split {
-            if (c == '|' && matches!(next, '|' | '&')) || (c == '&' && next == '&') {
-                i += 1;
-            }
-            push_trimmed(&mut out, &cur);
-            cur.clear();
-        } else {
-            q.step(c);
-            cur.push(c);
-        }
-        i += 1;
-    }
-    push_trimmed(&mut out, &cur);
-    out
+    Script::parse(cmd).item_texts().into_iter().map(str::to_string).collect()
 }
 
-fn push_trimmed(out: &mut Vec<String>, s: &str) {
-    let t = s.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
-}
-
-/// The words of a simple command, split at whitespace outside quotes (quotes kept).
-pub fn words(simple: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut q = Quotes::default();
-    for c in simple.chars() {
-        if !q.inside() && c.is_whitespace() {
-            push_trimmed(&mut out, &cur);
-            cur.clear();
-            continue;
-        }
-        q.step(c);
-        cur.push(c);
-    }
-    push_trimmed(&mut out, &cur);
-    out
-}
-
-/// The variable a word assigns (`NAME=...`, `NAME+=...`).
-fn assigned_name(word: &str) -> Option<&str> {
-    let eq = word.find('=')?;
-    let name = word[..eq].strip_suffix('+').unwrap_or(&word[..eq]);
-    let mut cs = name.chars();
-    let ok = cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    ok.then_some(name)
-}
-
-/// The program a simple command runs: its first word after `NAME=value` prefixes, without
-/// a directory (`/bin/rm` gives `rm`).
-pub fn program(simple: &str) -> Option<String> {
-    let w = words(simple);
-    let first = w.iter().find(|w| assigned_name(w).is_none())?;
-    Some(first.rsplit('/').next().unwrap_or(first).to_string())
-}
-
-/// `(variable, index of the assigning word)` for each assignment in a simple command:
-/// `NAME=value` prefixes, and the operands of `export` / `local` / `declare` / `typeset` /
-/// `readonly`.
-fn assignments(w: &[String]) -> Vec<(String, usize)> {
+/// `(variable, index of the assigning word)` for each assignment in a simple command
+/// (`words`: its words as written): `NAME=value` prefixes, and the operands of `export` /
+/// `local` / `declare` / `typeset` / `readonly`.
+fn assignments(w: &[&str]) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     let mut k = 0;
     while k < w.len() {
-        match assigned_name(&w[k]) {
+        match assigned_name(w[k]) {
             Some(n) => out.push((n.to_string(), k)),
             None => break,
         }
         k += 1;
     }
-    if w.get(k).is_some_and(|p| matches!(p.as_str(), "export" | "local" | "declare" | "typeset" | "readonly")) {
+    if w.get(k).is_some_and(|p| matches!(*p, "export" | "local" | "declare" | "typeset" | "readonly")) {
         for (j, word) in w.iter().enumerate().skip(k + 1) {
             if let Some(n) = assigned_name(word) {
                 out.push((n.to_string(), j));
@@ -270,66 +137,23 @@ fn assignments(w: &[String]) -> Vec<(String, usize)> {
     out
 }
 
-/// Whether `text` expands `$name` or `${name...}` (outside single quotes).
-pub fn uses_var(text: &str, name: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let mut q = Quotes::default();
-    for i in 0..chars.len() {
-        let c = chars[i];
-        if c == '$' && !q.single && !q.escape {
-            let start = if chars.get(i + 1) == Some(&'{') { i + 2 } else { i + 1 };
-            let word: String =
-                chars[start.min(chars.len())..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
-            if word == name {
-                return true;
-            }
-        }
-        q.step(c);
-    }
-    false
-}
-
 /// Uses a shell variable, assignment prefix or command substitution.
 pub fn uses_shell_vars(cmd: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\$\{?[A-Za-z_]|\$\(|`|(^|[\s;&])[A-Z_][A-Z0-9_]*=").unwrap()).is_match(cmd)
 }
 
-/// The output redirect targets of a simple command (`> f`, `>> f`, `2> f`, `&> f`); fd
-/// duplications (`2>&1`) and process substitutions are not targets.
-fn redirect_targets(simple: &str) -> Vec<String> {
-    let chars: Vec<char> = simple.chars().collect();
-    let mut out = Vec::new();
-    let mut q = Quotes::default();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if q.inside() || c != '>' || (i > 0 && chars[i - 1] == '<') {
-            q.step(c);
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        if matches!(chars.get(j), Some('>') | Some('|')) {
-            j += 1;
-        }
-        if matches!(chars.get(j), Some('&') | Some('(')) {
-            i = j + 1;
-            continue;
-        }
-        while chars.get(j).is_some_and(|c| c.is_whitespace()) {
-            j += 1;
-        }
-        let rest: String = chars[j..].iter().collect();
-        if let Some(target) = words(&rest).into_iter().next() {
-            let target = target.trim_end_matches([';', ')']).to_string();
-            if !target.is_empty() {
-                out.push(target);
-            }
-        }
-        i = j;
-    }
-    out
+/// The output redirect targets of a simple command, as written (`> f`, `>> f`, `2> f`,
+/// `&> f`); fd duplications (`2>&1`) and process substitutions are not targets.
+fn redirect_targets<'a>(script: &'a Script, simple: &Simple) -> Vec<&'a str> {
+    simple
+        .redirects
+        .iter()
+        .filter(|r| r.is_output())
+        .filter_map(|r| r.target.as_ref())
+        .map(|t| script.text(&t.span))
+        .filter(|t| !t.starts_with(['<', '>']))
+        .collect()
 }
 
 /// A construct Claude Code asks approval for whatever the allow rules say (FACTS.md §8).
@@ -399,8 +223,7 @@ pub fn always_asks(cmd: &str) -> Vec<Ask> {
 pub fn block_asks(block: &[BlockCommand]) -> Vec<(usize, Ask)> {
     static PROCSUB: OnceLock<Regex> = OnceLock::new();
     let procsub = PROCSUB.get_or_init(|| Regex::new(r">>\s*>\s*\(|>\s*>\s*\(|<\s*\(").unwrap());
-    let parsed: Vec<Vec<Vec<String>>> =
-        block.iter().map(|c| simple_commands(&c.text).iter().map(|s| words(s)).collect()).collect();
+    let parsed: Vec<Script> = block.iter().map(|c| Script::parse(&c.text)).collect();
     let mut out: Vec<(usize, Ask)> = Vec::new();
     let mut push = |line: usize, kind: AskKind, subject: String, used_on: Vec<usize>| {
         if !out.iter().any(|(l, a)| *l == line && a.kind == kind && a.subject == subject) {
@@ -408,14 +231,18 @@ pub fn block_asks(block: &[BlockCommand]) -> Vec<(usize, Ask)> {
         }
     };
     for (ci, cmd) in block.iter().enumerate() {
-        let simples = &parsed[ci];
+        let script = &parsed[ci];
+        // The commands it runs; those inside a substitution are part of their word.
+        let simples: Vec<&Simple> = script.parts.iter().filter(|p| !p.in_sub()).collect();
         // assigned-variable
-        for (si, w) in simples.iter().enumerate() {
-            for (name, k) in assignments(w) {
-                let same = w[k + 1..].iter().any(|x| uses_var(x, &name))
-                    || simples[si + 1..].iter().flatten().any(|x| uses_var(x, &name));
+        for (si, s) in simples.iter().enumerate() {
+            let w: Vec<&crate::command::Word> = s.all_words().collect();
+            let raw: Vec<&str> = w.iter().map(|x| script.text(&x.span)).collect();
+            for (name, k) in assignments(&raw) {
+                let same = expands(&script.src()[w[k].span.end..s.span.end], &name)
+                    || simples[si + 1..].iter().any(|x| expands(&x.text, &name));
                 let later: Vec<usize> =
-                    block[ci + 1..].iter().filter(|c| uses_var(&c.text, &name)).map(|c| c.line).collect();
+                    block[ci + 1..].iter().filter(|c| expands(&c.text, &name)).map(|c| c.line).collect();
                 if same {
                     push(cmd.line, AskKind::AssignedVariable, name, Vec::new());
                 } else if !later.is_empty() {
@@ -423,22 +250,19 @@ pub fn block_asks(block: &[BlockCommand]) -> Vec<(usize, Ask)> {
                 }
             }
         }
-        let progs: Vec<String> = simples
-            .iter()
-            .filter_map(|w| w.iter().find(|x| assigned_name(x).is_none()))
-            .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
-            .collect();
-        let cds = progs.iter().filter(|p| *p == "cd").count();
+        let progs: Vec<&str> =
+            simples.iter().filter_map(|s| s.words.first()).map(|w| basename(script.text(&w.span))).collect();
+        let cds = progs.iter().filter(|p| **p == "cd").count();
         if cds >= 2 {
             push(cmd.line, AskKind::MultiCd, format!("{cds}"), Vec::new());
         }
         if cds >= 1 && simples.len() >= 2 {
-            for p in progs.iter().filter(|p| WRITE_COMMANDS.contains(&p.as_str())) {
-                push(cmd.line, AskKind::CdCompoundWrite, p.clone(), Vec::new());
+            for p in progs.iter().filter(|p| WRITE_COMMANDS.contains(p)) {
+                push(cmd.line, AskKind::CdCompoundWrite, p.to_string(), Vec::new());
             }
-            for s in simple_commands(&cmd.text) {
-                for t in redirect_targets(&s).into_iter().filter(|t| t != "/dev/null") {
-                    push(cmd.line, AskKind::CdCompoundRedirect, t, Vec::new());
+            for s in &simples {
+                for t in redirect_targets(script, s).into_iter().filter(|t| *t != "/dev/null") {
+                    push(cmd.line, AskKind::CdCompoundRedirect, t.to_string(), Vec::new());
                 }
             }
         }
@@ -536,8 +360,6 @@ mod tests {
             simple_commands("a 'x;y' && b \"p|q\" | c; d & e 2>&1 &> f || g $(h; i) `j;k`"),
             ["a 'x;y'", "b \"p|q\"", "c", "d", "e 2>&1 &> f", "g $(h; i) `j;k`"]
         );
-        assert_eq!(words("python3 \"$D\"/x.py 'a b'"), ["python3", "\"$D\"/x.py", "'a b'"]);
-        assert_eq!(program("FOO=1 /bin/rm -f x").as_deref(), Some("rm"));
     }
 
     #[test]

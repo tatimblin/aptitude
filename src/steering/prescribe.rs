@@ -2,9 +2,9 @@
 //! ([`crate::evidence`], a denied call in one run) and `profile` ([`crate::profile`], every
 //! call of every session).
 //!
-//! - [`parts`]: a command as the simple commands it runs (heredoc bodies dropped; `;`, `&&`,
-//!   `||`, `|`, `&`, newlines split outside quotes per [`super::shell::simple_commands`];
-//!   subshells, `{ ...; }` groups, `$(...)` and backticks opened up).
+//! - [`parts`]: a command as the simple commands it runs ([`Script::parts`]: heredoc bodies
+//!   dropped; `;`, `&&`, `||`, `|`, `&`, newlines split outside quotes; subshells,
+//!   `{ ...; }` groups, `$(...)` and backticks opened up).
 //! - [`prescribe`]: each part against the lines of some docs. A part that mentions a known
 //!   script matches the lines mentioning it (shell command lines first, then inline code
 //!   spans, then the rest), scored by [`prescription_score`] then fewer flags the line has
@@ -21,8 +21,9 @@
 
 use std::collections::HashSet;
 
-use super::markdown::{heredoc_delim, LineIndex};
+use super::markdown::LineIndex;
 use super::shell::{self, Ask, AskKind};
+use crate::command::{basename, Script, Simple};
 
 /// Shell builtins that never identify a prescribing line.
 const TRIVIAL: &[&str] = &["cd", "echo", "printf", "export", "set", "true", "false", "sleep", "test", "[", "exit", "source", "."];
@@ -33,135 +34,11 @@ pub type DocRef<'a> = &'a LineIndex;
 /// An owned [`DocRef`], built from markdown text ([`LineIndex::markdown`]).
 pub type Doc = LineIndex;
 
-/// `text` without heredoc bodies: the opening line stays, the body and its delimiter go.
-pub fn strip_heredocs(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut delim: Option<String> = None;
-    for line in text.lines() {
-        if let Some(d) = &delim {
-            if line.trim() == d {
-                delim = None;
-            }
-            continue;
-        }
-        out.push(line);
-        delim = heredoc_delim(line);
-    }
-    out.join("\n")
-}
-
-/// The simple commands of shell `text`, split on unquoted newlines, `;`, `|`, `&` (and,
-/// with `parens`, `(` and `)`). A `\` line continuation joins lines. Coarse (a `2>&1`
-/// splits): for spotting reads, not for prescription (see [`parts`]).
-pub fn split_commands(text: &str, parens: bool) -> Vec<String> {
-    let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut esc = false;
-    for c in text.chars() {
-        if esc {
-            esc = false;
-            cur.push(c);
-            continue;
-        }
-        match (quote, c) {
-            (Some('"'), '\\') => esc = true,
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\\') => esc = true,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '\n' | ';' | '|' | '&') => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            (None, '(' | ')') if parens => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    out.push(cur);
-    out.retain(|s| !s.trim().is_empty());
-    out
-}
-
-/// The parts of a command: its simple commands in order, heredoc bodies dropped, `\`
-/// continuations joined, subshells and `{ ...; }` groups opened, and the commands inside
-/// `$(...)` and backticks after the part holding them.
+/// The parts of a command: its simple commands in order ([`Script::parts`]: heredoc bodies
+/// dropped, `\` continuations joined, subshells and `{ ...; }` groups opened, and the
+/// commands inside `$(...)` and backticks after the part holding them).
 pub fn parts(cmd: &str) -> Vec<String> {
-    let text = strip_heredocs(cmd).replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut out = Vec::new();
-    flatten(&text, &mut out, 0);
-    out
-}
-
-fn flatten(text: &str, out: &mut Vec<String>, depth: usize) {
-    for s in shell::simple_commands(text) {
-        let t = s.trim();
-        if depth < 8 {
-            if let Some(inner) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
-                flatten(inner, out, depth + 1);
-                continue;
-            }
-            if let Some(inner) = t.strip_prefix("{ ").and_then(|x| x.strip_suffix('}')) {
-                flatten(inner, out, depth + 1);
-                continue;
-            }
-        }
-        out.push(t.to_string());
-        if depth < 8 {
-            for sub in substitutions(t) {
-                flatten(&sub, out, depth + 1);
-            }
-        }
-    }
-}
-
-/// The bodies of the top-level `$(...)` and backtick substitutions of `text` (outside
-/// single quotes; `$((...))` arithmetic too, harmlessly).
-fn substitutions(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let (mut single, mut i) = (false, 0);
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && !single {
-            i += 2;
-            continue;
-        }
-        if c == '\'' {
-            single = !single;
-        } else if !single && c == '$' && chars.get(i + 1) == Some(&'(') {
-            let mut depth = 0;
-            let mut j = i + 1;
-            while j < chars.len() {
-                match chars[j] {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            out.push(chars[i + 2..j.min(chars.len())].iter().collect());
-            i = j + 1;
-            continue;
-        } else if !single && c == '`' {
-            let end = chars[i + 1..].iter().position(|&x| x == '`').map_or(chars.len(), |p| i + 1 + p);
-            out.push(chars[i + 1..end].iter().collect());
-            i = end + 1;
-            continue;
-        }
-        i += 1;
-    }
-    out
+    Script::parse(cmd).parts.into_iter().map(|p| p.text).collect()
 }
 
 /// Whether `text` mentions `script` (`scripts/x.py`) as a whole path segment.
@@ -265,16 +142,14 @@ fn code_tier(doc: &DocRef, l: usize, needle: &str) -> u8 {
 }
 
 /// `(command word, subcommand, --flags)` of one simple command.
-fn parse_simple(simple: &str) -> Option<(String, Option<String>, Vec<String>)> {
+fn parse_simple(simple: &Simple) -> Option<(String, Option<String>, Vec<String>)> {
     let words: Vec<&str> = simple
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .all_words()
+        .map(|w| w.text.as_str())
         .skip_while(|w| *w == "$" || (w.contains('=') && !w.starts_with('-')) || *w == "sudo" || *w == "env")
-        // A trailing `# comment` is not part of the command.
-        .take_while(|w| !w.starts_with('#'))
         .collect();
     let first = words.first()?;
-    let word = first.rsplit('/').next().unwrap_or(first).to_string();
+    let word = basename(first).to_string();
     if word.is_empty() || TRIVIAL.contains(&word.as_str()) || !word.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return None;
     }
@@ -294,7 +169,7 @@ fn parse_simple(simple: &str) -> Option<(String, Option<String>, Vec<String>)> {
 /// `(command word, subcommand, --flags)` of each simple command in doc text (heredoc
 /// bodies are data, never commands).
 fn doc_commands(text: &str) -> Vec<(String, Option<String>, Vec<String>)> {
-    parts(text).iter().filter_map(|s| parse_simple(s)).collect()
+    Script::parse(text).parts.iter().filter_map(parse_simple).collect()
 }
 
 /// Where one part landed: `(doc index, 1-based line)`.
@@ -474,7 +349,8 @@ impl Prescription {
 /// as a script command, any other as a plain command.
 pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription {
     let mut out = Prescription::default();
-    for part in parts(cmd) {
+    for simple in Script::parse(cmd).parts {
+        let part = simple.text.clone();
         let names: Vec<String> = scripts.iter().filter(|n| mentions_script(&part, n)).cloned().collect();
         let (found, basis, others) = if !names.is_empty() {
             let (found, others) = script_match(docs, &part, &names);
@@ -490,7 +366,7 @@ pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription
             };
             (found, basis, others)
         } else {
-            match parse_simple(&part) {
+            match parse_simple(&simple) {
                 Some(simple) => {
                     let (found, others) = plain_match(docs, &simple);
                     let basis = if matches!(found, Found::Line(..)) { vec!["command".to_string()] } else { Vec::new() };

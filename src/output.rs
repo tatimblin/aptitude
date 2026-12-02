@@ -331,11 +331,13 @@ impl OutputFormatter {
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
 
+        // Without hyperlinks (piped, or a terminal that lacks them) the id alone can't be
+        // opened, so print the path itself.
         let display = if self.config.hyperlinks_enabled {
             let uri = path_to_file_uri(path);
             format!("\x1b]8;;{uri}\x1b\\{stem}\x1b]8;;\x1b\\")
         } else {
-            stem.to_string()
+            return path.display().to_string();
         };
 
         if verbose {
@@ -557,7 +559,7 @@ mod tests {
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/home/user/.claude/projects/test/fdbb606e-98de-49f3-896c-0aa1b4e57af1.jsonl");
         let result = formatter.format_session_path(path, false);
-        assert_eq!(result, "fdbb606e-98de-49f3-896c-0aa1b4e57af1");
+        assert_eq!(result, path.display().to_string(), "without hyperlinks the path itself");
     }
 
     #[test]
@@ -566,7 +568,7 @@ mod tests {
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/tmp/my-session.jsonl");
         let result = formatter.format_session_path(path, false);
-        assert_eq!(result, "my-session");
+        assert_eq!(result, "/tmp/my-session.jsonl");
     }
 
     #[test]
@@ -588,7 +590,7 @@ mod tests {
         let path = Path::new("/tmp/abc-123.jsonl");
         let result = formatter.format_session_path(path, false);
         assert!(!result.contains("\x1b"));
-        assert_eq!(result, "abc-123");
+        assert_eq!(result, "/tmp/abc-123.jsonl");
     }
 
     #[test]
@@ -603,8 +605,6 @@ mod tests {
         let formatter = OutputFormatter::new(config);
         let path = Path::new("/home/user/.claude/projects/test/abc-123.jsonl");
         let result = formatter.format_session_path(path, true);
-        assert!(result.contains("abc-123"));
-        assert!(result.contains("/home/user/.claude/projects/test/abc-123.jsonl"));
-        assert!(result.contains('\n'));
+        assert_eq!(result, "/home/user/.claude/projects/test/abc-123.jsonl", "the path once, not twice");
     }
 }

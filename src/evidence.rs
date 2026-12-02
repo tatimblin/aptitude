@@ -206,6 +206,10 @@ pub struct Prescribed {
     /// as `other:SKILL.md:12`): the same call, named once with its primary `line`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
+    /// Other lines that run the same subcommand but match the call less well, best first
+    /// (`SKILL.md:103`): what `line` was chosen over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
 }
 
 /// A denied tool call.
@@ -221,6 +225,9 @@ pub struct Denial {
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prescribed: Option<Prescribed>,
+    /// When no single line prescribes the call: the lines that match it equally well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tied: Vec<String>,
 }
 
 /// A read of a path outside the workspace. Denied calls are not reads (the isolation
@@ -324,10 +331,20 @@ fn tool_results(log: &str) -> HashMap<String, (String, Option<String>)> {
                     .join("\n"),
                 _ => String::new(),
             };
-            out.insert(id.to_string(), (text, code.clone()));
+            let code = crate::reasons::code(code.as_deref(), &text);
+            out.insert(id.to_string(), (text, code));
         }
     }
     out
+}
+
+/// `a, b, c` or `a, b, c and 2 more`.
+fn list_some(items: &[String], n: usize) -> String {
+    let head = items[..items.len().min(n)].join(", ");
+    match items.len().saturating_sub(n) {
+        0 => head,
+        k => format!("{head} and {k} more"),
+    }
 }
 
 fn str_param<'a>(call: &'a ToolCall, key: &str) -> Option<&'a str> {
@@ -518,13 +535,22 @@ impl SkillDocs {
     /// The prescribing line of denied Bash command `cmd` (`reason`: the denial text and
     /// code) among the `active` docs, per [`prescribe::prescribe`]; None when no part lands
     /// on a line.
-    fn prescribed(&self, active: &[usize], cmd: &str, reason: &str) -> Option<Prescribed> {
+    fn prescribed(&self, active: &[usize], cmd: &str, reason: &str) -> (Option<Prescribed>, Vec<String>) {
         let views: Vec<prescribe::DocRef> = active.iter().map(|&i| self.docs[i].doc.view()).collect();
         let p = prescribe::prescribe(&views, cmd, &self.scripts);
         let lines: Vec<(usize, u32)> = p.lines().into_iter().map(|(d, l)| (active[d], l)).collect();
-        let &(d0, l0) = lines.first()?;
+        let Some(&(d0, l0)) = lines.first() else {
+            let tied: Vec<(usize, u32)> = p.tied_lines().into_iter().map(|(d, l)| (active[d], l)).collect();
+            // One skill: bare file names; several: every name carries its skill.
+            let skill = match tied.first() {
+                Some(&(d0, _)) if tied.iter().all(|&(d, _)| self.docs[d].skill == self.docs[d0].skill) => self.docs[d0].skill.clone(),
+                _ => String::new(),
+            };
+            return (None, tied.into_iter().map(|(d, l)| self.name(d, l, &skill)).collect());
+        };
         let e0 = &self.docs[d0];
         let also = lines[1..].iter().map(|&(d, l)| self.name(d, l, &e0.skill)).collect();
+        let others = p.primary_others().into_iter().map(|(d, l)| self.name(active[d], l, &e0.skill)).collect();
         // The lint finding that predicted it: only for a construct the call exhibits.
         let ex = prescribe::exhibited(cmd, reason);
         let mut needs_approval = None;
@@ -548,7 +574,7 @@ impl SkillDocs {
         }
         let text = e0.doc.lines[l0 as usize - 1].trim().to_string();
         let current = self.current(d0, l0);
-        Some(Prescribed {
+        let prescribed = Some(Prescribed {
             skill: e0.skill.clone(),
             file: e0.rel.clone(),
             line: current.unwrap_or(l0) as usize,
@@ -559,7 +585,9 @@ impl SkillDocs {
             needs_approval,
             needs_approval_at,
             also,
-        })
+            others,
+        });
+        (prescribed, Vec::new())
     }
 }
 
@@ -685,10 +713,10 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                     .cloned()
                     .unwrap_or_default();
                 let target = target_of(call);
-                let prescribed = cmd.and_then(|cmd| {
-                    docs.prescribed(&active, cmd, &format!("{reason}\n{}", reason_code.as_deref().unwrap_or("")))
-                });
-                ev.denials.push(Denial { tool: call.name.clone(), target, reason, reason_code, prescribed });
+                let (prescribed, tied) = cmd
+                    .map(|cmd| docs.prescribed(&active, cmd, &format!("{reason}\n{}", reason_code.as_deref().unwrap_or(""))))
+                    .unwrap_or_default();
+                ev.denials.push(Denial { tool: call.name.clone(), target, reason, reason_code, prescribed, tied });
             }
             _ => docs.activate(&mut active, call),
         }
@@ -788,6 +816,12 @@ impl Evidence {
             }
             if let Some(p) = d.prescribed.as_ref().filter(|p| !p.basis.is_empty()) {
                 line.push_str(&format!("; matched by {}", p.basis.join(" + ")));
+            }
+            if let Some(p) = d.prescribed.as_ref().filter(|p| !p.others.is_empty()) {
+                line.push_str(&format!(" (over {})", list_some(&p.others, 3)));
+            }
+            if !d.tied.is_empty() {
+                line.push_str(&format!(" — no single line: {} match equally", list_some(&d.tied, 4)));
             }
             if !d.reason.is_empty() {
                 line.push_str(&format!(" [{}]", short(&d.reason, 90)));
@@ -1037,8 +1071,12 @@ mod tests {
         // A subcommand no doc line shares: no prescribing line.
         assert_eq!(prescribed("python3 scripts/x.py audit"), None);
         // No subcommand: SKILL.md:4 and hooks.md:2 tie (same shape, no extra flag): no line,
-        // never the first one (profile counts the same call as a tie).
+        // never the first one (profile counts the same call as a tie); the note names both.
         assert_eq!(prescribed("python3 scripts/x.py --help"), None);
+        let calls = [read("SKILL.md"), read("references/hooks.md"), call("Bash", json!({"command": "python3 scripts/x.py --help"}), Some(ToolOutcome::Denied), "t")];
+        let ev = analyze(EvidenceInput { calls: &calls, skills: &skills, ..Default::default() });
+        assert_eq!(ev.denials[0].tied, ["SKILL.md:4", "references/hooks.md:2"]);
+        assert!(ev.notes(false)[1].contains("no single line: SKILL.md:4, references/hooks.md:2 match equally"), "{:?}", ev.notes(false));
 
         let calls = [read("SKILL.md"), call("Bash", json!({"command": "python3 scripts/x.py add --at 1"}), Some(ToolOutcome::Denied), "t")];
         let notes = analyze(EvidenceInput { calls: &calls, skills: &skills, ..Default::default() }).notes(false);

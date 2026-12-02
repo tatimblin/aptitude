@@ -409,6 +409,14 @@ pub enum Found {
     Line(usize, u32),
 }
 
+/// The other candidate lines of a part, best first, without the line it landed on.
+fn runners_up(cands: &[(u32, usize, u32)], found: &Found) -> Vec<(usize, u32)> {
+    let Found::Line(d0, l0) = *found else { return Vec::new() };
+    let mut rest: Vec<&(u32, usize, u32)> = cands.iter().filter(|c| (c.1, c.2) != (d0, l0)).collect();
+    rest.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    rest.into_iter().map(|c| (c.1, c.2)).collect()
+}
+
 /// The unique best of `(score, doc, line)` candidates.
 pub fn unique_best(mut cands: Vec<(u32, usize, u32)>) -> Found {
     cands.sort();
@@ -421,9 +429,11 @@ pub fn unique_best(mut cands: Vec<(u32, usize, u32)>) -> Found {
     }
 }
 
-/// One part that runs a known script, against the lines mentioning it.
-fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> Found {
+/// One part that runs a known script, against the lines mentioning it; with the other lines
+/// that run the same subcommand (or, for a part without one, mention the script).
+fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> (Found, Vec<(usize, u32)>) {
     let mut cands: Vec<(u32, usize, u32)> = Vec::new();
+    let mut same_sub: Vec<(usize, u32)> = Vec::new();
     for name in names {
         let mut found: Vec<(usize, usize)> = Vec::new();
         for (d, doc) in docs.iter().enumerate() {
@@ -443,7 +453,11 @@ fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> Found {
             }
         }
         let ours = flags_after(part, name);
+        let sub = subcommand_after(part, name);
         for (d, l) in found {
+            if sub.is_none() || subcommand_after(logical(d, l), name) == sub {
+                same_sub.push((d, l as u32 + 1));
+            }
             // Tiebreak: fewer flags the line has and the command does not.
             let extra = flags_after(logical(d, l), name).difference(&ours).count().min(99) as u32;
             let score = prescription_score(part, name, logical(d, l)).0 * 100 + (99 - extra);
@@ -454,12 +468,14 @@ fn script_match(docs: &[DocRef], part: &str, names: &[String]) -> Found {
             }
         }
     }
-    unique_best(cands)
+    let found = unique_best(cands.clone());
+    let others = runners_up(&cands, &found).into_iter().filter(|x| same_sub.contains(x)).collect();
+    (found, others)
 }
 
 /// One plain part against shell command lines and inline code spans: same command word and
-/// subcommand, scored by shared flags.
-fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Vec<String>)) -> Found {
+/// subcommand, scored by shared flags; with the other lines that matched.
+fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Vec<String>)) -> (Found, Vec<(usize, u32)>) {
     let mut cands: Vec<(u32, usize, u32)> = Vec::new();
     for (d, doc) in docs.iter().enumerate() {
         for (l, text) in doc.lines.iter().enumerate() {
@@ -484,7 +500,9 @@ fn plain_match(docs: &[DocRef], (word, sub, flags): &(String, Option<String>, Ve
             }
         }
     }
-    unique_best(cands)
+    let found = unique_best(cands.clone());
+    let others = runners_up(&cands, &found);
+    (found, others)
 }
 
 /// One part's match, with the basis of a script match.
@@ -496,6 +514,9 @@ pub struct PartMatch {
     /// For a part that runs a known script and landed: what the match rests on (see
     /// [`prescription_score`]); for a plain command, `command`.
     pub basis: Vec<String>,
+    /// For a part that landed: the other lines it matched less well (same subcommand), best
+    /// first. Shown so a reader can see what the line was chosen over.
+    pub others: Vec<(usize, u32)>,
 }
 
 /// Every part of a command against `docs`.
@@ -524,6 +545,25 @@ impl Prescription {
         self.lines().is_empty() && self.parts.iter().any(|p| matches!(p.found, Found::Tie(_)))
     }
 
+    /// The lines the first tied part tied between, when no part landed.
+    pub fn tied_lines(&self) -> Vec<(usize, u32)> {
+        if !self.lines().is_empty() {
+            return Vec::new();
+        }
+        self.parts
+            .iter()
+            .find_map(|p| match &p.found {
+                Found::Tie(v) => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The other lines the primary part matched less well ([`PartMatch::others`]).
+    pub fn primary_others(&self) -> Vec<(usize, u32)> {
+        self.parts.iter().find(|p| matches!(p.found, Found::Line(..))).map(|p| p.others.clone()).unwrap_or_default()
+    }
+
     /// The basis of the part that landed on the primary line.
     pub fn primary_basis(&self) -> Vec<String> {
         self.parts.iter().find(|p| matches!(p.found, Found::Line(..))).map(|p| p.basis.clone()).unwrap_or_default()
@@ -537,8 +577,8 @@ pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription
     let mut out = Prescription::default();
     for part in parts(cmd) {
         let names: Vec<String> = scripts.iter().filter(|n| mentions_script(&part, n)).cloned().collect();
-        let (found, basis) = if !names.is_empty() {
-            let found = script_match(docs, &part, &names);
+        let (found, basis, others) = if !names.is_empty() {
+            let (found, others) = script_match(docs, &part, &names);
             let basis = match &found {
                 Found::Line(d, l) => names
                     .iter()
@@ -549,18 +589,18 @@ pub fn prescribe(docs: &[DocRef], cmd: &str, scripts: &[String]) -> Prescription
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            (found, basis)
+            (found, basis, others)
         } else {
             match parse_simple(&part) {
                 Some(simple) => {
-                    let found = plain_match(docs, &simple);
+                    let (found, others) = plain_match(docs, &simple);
                     let basis = if matches!(found, Found::Line(..)) { vec!["command".to_string()] } else { Vec::new() };
-                    (found, basis)
+                    (found, basis, others)
                 }
                 None => continue,
             }
         };
-        out.parts.push(PartMatch { part, found, basis });
+        out.parts.push(PartMatch { part, found, basis, others });
     }
     out
 }
@@ -670,5 +710,18 @@ mod tests {
         let p = prescribe(&[d.view()], "python3 scripts/r.py add --name z", &["scripts/r.py".to_string()]);
         assert!(p.lines().is_empty());
         assert!(p.tied());
+        assert_eq!(p.tied_lines(), [(0, 2), (0, 3)], "the tie names its lines");
+    }
+
+    #[test]
+    fn a_landed_part_names_the_lines_it_was_chosen_over() {
+        let d = doc(SKILL);
+        let docs = [d.view()];
+        let scripts = vec!["scripts/r.py".to_string()];
+        // `--at` + `--prompt`: :22 wins over the `--cron` example at :17, both `add`.
+        let p = prescribe(&docs, "python3 /w/s/scripts/r.py add --at 1 --prompt x", &scripts);
+        assert_eq!(lines_of(&p), [22]);
+        assert_eq!(p.primary_others(), [(0, 17)]);
+        assert!(p.tied_lines().is_empty());
     }
 }

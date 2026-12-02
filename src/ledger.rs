@@ -237,7 +237,14 @@ impl RunFacts {
                     };
                     for b in v.pointer("/message/content").and_then(|c| c.as_array()).into_iter().flatten() {
                         if let Some(id) = b.get("tool_use_id").and_then(|i| i.as_str()) {
-                            codes.insert(id.to_string(), code.to_string());
+                            let text = match b.get("content") {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(c) => c.to_string(),
+                                None => String::new(),
+                            };
+                            if let Some(code) = crate::reasons::code(Some(code), &text) {
+                                codes.insert(id.to_string(), code);
+                            }
                         }
                     }
                 }

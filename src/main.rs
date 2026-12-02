@@ -39,7 +39,7 @@ enum Commands {
         /// Path to test YAML file
         test: PathBuf,
 
-        /// Path to session JSONL file
+        /// Session JSONL file, or a session id (looked up under ~/.claude/projects)
         session: PathBuf,
 
         /// Agent that produced this session (for tool name normalization)
@@ -1045,6 +1045,28 @@ mod run_cmd {
         }
     }
 
+    /// A session log path as given, or for a bare session id (no `/`, no `.jsonl`) the
+    /// `<id>.jsonl` under `~/.claude/projects/*/`.
+    fn resolve_session(arg: &Path) -> Result<PathBuf> {
+        let s = arg.to_string_lossy();
+        if arg.exists() || s.contains('/') || s.ends_with(".jsonl") {
+            return Ok(arg.to_path_buf());
+        }
+        let projects = aptitude::profile::session::default_projects_dir()?;
+        let name = format!("{s}.jsonl");
+        let found: Vec<PathBuf> = std::fs::read_dir(&projects)
+            .with_context(|| format!("reading {}", projects.display()))?
+            .flatten()
+            .map(|e| e.path().join(&name))
+            .filter(|p| p.is_file())
+            .collect();
+        match found.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => anyhow::bail!("no session log {name} under {}", projects.display()),
+            many => anyhow::bail!("session id {s} is in {} projects; pass the path", many.len()),
+        }
+    }
+
     /// `aptitude analyze`: evaluate a test against an existing session log.
     pub fn analyze_session(
         harness: &AgentHarness,
@@ -1052,6 +1074,8 @@ mod run_cmd {
         session_path: &Path,
         cli_agent: Option<AgentType>,
     ) -> Result<i32> {
+        let resolved = resolve_session(session_path)?;
+        let session_path = resolved.as_path();
         let (test, test_opts) = load_test_with_options(test_path).context("Failed to load test file")?;
         let agent_type = cli_agent.or_else(|| test.agent.as_ref().and_then(|s| AgentType::from_str(s))).unwrap_or(AgentType::Claude);
 

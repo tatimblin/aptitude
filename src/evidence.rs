@@ -275,68 +275,6 @@ pub struct EvidenceInput<'a> {
     pub allowed_tools: &'a [String],
 }
 
-/// What [`analyze`] needs from the raw session JSONL: tool_result text and denial codes
-/// by tool_use id, and the log text itself (for tokens).
-#[derive(Debug, Default)]
-struct LogFacts {
-    results: HashMap<String, (String, Option<String>)>,
-    tokens: Option<u64>,
-}
-
-fn read_log_facts(log: &Path) -> LogFacts {
-    let mut texts = Vec::new();
-    if let Ok(t) = std::fs::read_to_string(log) {
-        texts.push(t);
-    } else {
-        return LogFacts::default();
-    }
-    let sub = log.with_extension("").join("subagents");
-    if let Ok(rd) = std::fs::read_dir(&sub) {
-        let mut files: Vec<PathBuf> = rd
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-            .collect();
-        files.sort();
-        texts.extend(files.iter().filter_map(|f| std::fs::read_to_string(f).ok()));
-    }
-    let all = texts.join("\n");
-    LogFacts { results: tool_results(&all), tokens: Some(crate::trigger::session_tokens(&all)) }
-}
-
-/// `tool_use_id -> (result text, permissionDecision.reasonCode)` from session JSONL.
-fn tool_results(log: &str) -> HashMap<String, (String, Option<String>)> {
-    let mut out = HashMap::new();
-    for line in log.lines() {
-        if !line.contains("\"tool_result\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let code = v
-            .pointer("/permissionDecision/reasonCode")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else { continue };
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else { continue };
-            let text = match b.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(parts)) => parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
-            };
-            let code = crate::reasons::code(code.as_deref(), &text);
-            out.insert(id.to_string(), (text, code));
-        }
-    }
-    out
-}
 
 /// `a, b, c` or `a, b, c and 2 more`.
 fn list_some(items: &[String], n: usize) -> String {
@@ -665,7 +603,7 @@ fn outside(path: &str, forms: &[String], workdir: &Path) -> Option<String> {
 
 /// Compute the evidence of one run.
 pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
-    let facts = input.session_log.map(read_log_facts).unwrap_or_default();
+    let trace = input.session_log.and_then(|log| crate::trace::read_claude(log, std::time::Duration::ZERO).ok());
     let home = home_dir();
     let skill_scripts: Vec<(&InstalledSkill, Vec<String>)> = input.skills.iter().map(|s| (s, s.scripts())).collect();
     let session = match (input.session_log, input.skills.is_empty()) {
@@ -677,7 +615,7 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
 
     let mut ev = Evidence {
         skills_installed: input.skills.iter().map(|s| s.name.clone()).collect(),
-        tokens: facts.tokens,
+        tokens: trace.as_ref().map(crate::trace::Trace::total_tokens),
         ..Default::default()
     };
     for call in input.calls {
@@ -709,8 +647,8 @@ pub fn analyze(input: EvidenceInput<'_>) -> Evidence {
                 let (reason, reason_code) = call
                     .id
                     .as_ref()
-                    .and_then(|id| facts.results.get(id))
-                    .cloned()
+                    .and_then(|id| trace.as_ref()?.outcome(id))
+                    .map(|o| (o.text.clone(), o.reason_code.clone()))
                     .unwrap_or_default();
                 let target = target_of(call);
                 let (prescribed, tied) = cmd

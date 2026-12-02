@@ -454,14 +454,18 @@ impl Decoder {
 
     /// Join each call with its result.
     fn finish(mut self) -> Trace {
+        let mut joined = HashSet::new();
         for e in &mut self.trace.events {
             let Event::Call(c) = e else { continue };
             c.outcome = self.outcomes.get(&c.id).cloned();
+            joined.insert(c.id.clone());
             if let Some(h) = self.hits.get(&c.id) {
                 c.grep_hits = h.clone();
             }
             c.read_text = self.read_texts.get(&c.id).copied();
         }
+        self.outcomes.retain(|id, _| !joined.contains(id));
+        self.trace.unjoined = self.outcomes;
         self.trace
     }
 }

@@ -32,6 +32,8 @@ pub struct Trace {
     /// Steering text the session saw, by [`text_hash`]: the content of each steering load,
     /// each injected SKILL.md body, each markdown `Read` result.
     pub texts: HashMap<u64, String>,
+    /// Tool results whose `tool_use` is not in the log, by tool_use id.
+    pub unjoined: HashMap<String, Outcome>,
     /// Lines that could not be decoded (a final line without a newline, still being written,
     /// is not one) and subagent logs that could not be read. Readers that need every call
     /// ([`Trace::tool_calls`]) fail on them; the profile skips them.
@@ -286,6 +288,12 @@ impl Trace {
             Event::Call(c) => Some(c),
             _ => None,
         })
+    }
+
+    /// The outcome of the call with tool_use id `id` (also when the call itself is not in
+    /// the log).
+    pub fn outcome(&self, id: &str) -> Option<&Outcome> {
+        self.calls().find(|c| c.id == id).and_then(|c| c.outcome.as_ref()).or_else(|| self.unjoined.get(id))
     }
 
     /// The calls as [`ToolCall`]s, for assertions: the main log's calls (its sidechain lines

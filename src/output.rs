@@ -347,18 +347,9 @@ impl OutputFormatter {
         }
     }
 
-    /// Truncate a string to the configured maximum length.
-    /// Handles multi-byte UTF-8 characters safely.
+    /// Truncate a string to the configured maximum length (in characters).
     fn truncate(&self, s: &str) -> String {
-        let max = self.config.truncate_at;
-        let char_count = s.chars().count();
-
-        if char_count <= max {
-            s.to_string()
-        } else {
-            let truncated: String = s.chars().take(max.saturating_sub(3)).collect();
-            format!("{}...", truncated)
-        }
+        crate::fmt::truncate_chars(s, self.config.truncate_at)
     }
 }
 
@@ -387,6 +378,22 @@ fn extract_time(ts: &str) -> &str {
     }
     // Fallback for old format without T
     ts.get(11..19).unwrap_or("??:??:??")
+}
+
+/// Print one live stream event (a tool call, the detected session log, or a stream error).
+pub fn print_stream_event(event: &crate::streaming::StreamEvent, formatter: &OutputFormatter, verbose: bool) {
+    match event {
+        crate::streaming::StreamEvent::ToolCall(tc) => {
+            println!("  {}", formatter.format_tool_call(tc));
+        }
+        crate::streaming::StreamEvent::SessionDetected(path) => {
+            let formatted = formatter.format_session_path(path, verbose);
+            println!("  {}", paint("2", &format!("[session: {formatted}]")));
+        }
+        crate::streaming::StreamEvent::Error(msg) => {
+            eprintln!("  {}", paint_err("33", &format!("[stream error: {msg}]")));
+        }
+    }
 }
 
 #[cfg(test)]

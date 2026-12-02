@@ -32,4 +32,4 @@ exclude:
 # run:
 #   max_runs: 60
 #   max_tokens: 5000000      # off by default
-#   default_tokens_per_run: { test: 50000, trigger: 35000 }   # estimate without history
+#   default_tokens_per_run: { test: 50000, trigger: 8000 }   # estimate without history

@@ -24,6 +24,16 @@ pub enum AgentType {
     Kiro,
 }
 
+/// Parse an `--agent` value: `None` stays `None`; an unknown name is an error.
+pub fn parse_agent_type(agent: Option<&str>) -> Result<Option<AgentType>> {
+    match agent {
+        None => Ok(None),
+        Some(name) => AgentType::from_str(name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown agent: '{}'. Use 'aptitude agents' to list available agents.", name))
+            .map(Some),
+    }
+}
+
 impl AgentType {
     /// Parse an agent type from a string.
     pub fn from_str(s: &str) -> Option<Self> {
@@ -248,31 +258,6 @@ impl AgentHarness {
         }
 
         agent.grade(prompt, model)
-    }
-
-    /// Async version of grade for parallel processing.
-    ///
-    /// Resolves the agent type and delegates to [`Agent::grade_async()`].
-    pub async fn grade_async(
-        &self,
-        agent_type: Option<AgentType>,
-        prompt: &str,
-        model: Option<&str>,
-    ) -> Result<String> {
-        let agent_type = agent_type.unwrap_or(self.default_agent);
-        let agent = self
-            .agents
-            .get(&agent_type)
-            .ok_or_else(|| anyhow::anyhow!("Agent not registered: {:?}", agent_type))?;
-
-        if !agent.is_available() {
-            bail!(
-                "Agent '{}' is not available on this system",
-                agent.name()
-            );
-        }
-
-        agent.grade_async(prompt, model).await
     }
 
     /// List all registered agents.

@@ -93,8 +93,8 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches the subcommands (`lint`/`profile` to `cli/`; `run` modes to `run/`), builds `RunOptions`
-  from flags, renders `TestReport`s (text or `--json`), and sets exit codes. No test logic.
+- **main.rs** — CLI entry point (`clap`). Dispatches `lint`/`run`/`analyze`/`profile` to `cli/`, sets
+  exit codes, and holds the small `log` and `agents` commands. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
 - **execute.rs** *(feature `yaml`)* — `execute_test(&Test, path, &RunOptions) -> TestReport`:
@@ -110,10 +110,12 @@ assertions are written against canonical names regardless of which agent produce
 - **evidence.rs** — Run evidence from the session log (`skill_not_invoked`, `script_errors`,
   `denials` with the prescribing SKILL.md line, `outside_reads`, `unused_allow_rules`),
   attached to `TestReport.evidence`; plus ledger-append helpers (`LedgerTarget`).
-- **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run).
+- **ledger.rs** — The run ledger `<root>/.aptitude/runs.jsonl` (`RunRecord` per agent run) and the
+  content hashes its records carry (`content_hash`, `steering_hash`, `inputs` parts).
 - **reasons.rs** — Claude Code denial reason codes (`bashMiss:*`, ...) → short plain text; the code itself stays in `--json`.
 - **stats.rs** *(feature `yaml`)* — Assertion discrimination from the ledger (as-is vs
   without-context rates, labels, flaky tests) for `run --stats`; `measured_label` is also the `run --without` vocabulary.
+- **fmt.rs** — Shared text formatting helpers (`thousands` digit grouping, `truncate_chars`).
 - **paths.rs** — Workdir-relative path helpers with a path-boundary check and the macOS
   `/var` ↔ `/private/var` aliases; used by matchers, file assertions and output.
 - **parser.rs** — Parses Claude Code JSONL session logs into
@@ -166,7 +168,8 @@ assertions are written against canonical names regardless of which agent produce
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
   names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report
   the hot-line share (traced / ties / no match).
-- **cli/** — `lint`, `profile`, `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
+- **cli/** — `lint`, `profile`, `run.rs` (`run` and `analyze`: `RunArgs` → `RunOptions`, test/trigger
+  selection, `TestReport` rendering as text or `--json`; the steering modes it calls live in `run/`), `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
   `originalFile`, never runs script rules, exits 0 on any error), and `steering_config`.
 
 Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FACTS.md`.
@@ -174,7 +177,7 @@ Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FA
 ### Agent abstraction (`src/agents/`)
 
 - **mod.rs** — Defines the `Agent` trait (`execute`, `parse_session`, `tool_mapping`,
-  `supports_streaming`, `is_available`, `grade`/`grade_async`), `ExecutionConfig`,
+  `supports_streaming`, `is_available`, `grade`), `ExecutionConfig`,
   `AgentOptions` (permission mode, allowed/disallowed tools, model, extra args),
   `RawExecutionResult`, and `ToolNameMapping` (agent-native → canonical name map).
 - **harness.rs** — `AgentHarness` facade + `AgentType` enum. Registers built-in agents,

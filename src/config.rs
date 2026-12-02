@@ -105,7 +105,7 @@ pub struct RunConfig {
 pub struct DefaultTokens {
     /// One YAML test run. Default 50,000.
     pub test: u64,
-    /// One trigger prompt run. Default 35,000.
+    /// One trigger prompt run. Default 8,000.
     pub trigger: u64,
 }
 

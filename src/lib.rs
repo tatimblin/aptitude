@@ -69,6 +69,7 @@ pub mod execute;
 #[cfg(feature = "yaml")]
 pub mod experiment;
 pub mod fluent;
+pub mod fmt;
 pub mod ledger;
 #[cfg(feature = "yaml")]
 pub mod lint;

@@ -3,7 +3,6 @@
 //! This adapter integrates with Claude Code CLI (`claude --print`).
 
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -34,7 +33,6 @@ impl Default for ClaudeAdapter {
     }
 }
 
-#[async_trait]
 impl Agent for ClaudeAdapter {
     fn name(&self) -> &'static str {
         "claude"

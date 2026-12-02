@@ -182,7 +182,7 @@ pub fn execute_test_with_options(
     let model = options.model.clone();
     let steering = opts.ledger.as_ref().map(|_| {
         (
-            format!("{:08x}", crate::run::variant::steering_hash(&test_path_abs, test_opts, &options)),
+            format!("{:08x}", crate::ledger::steering_hash(&test_path_abs, test_opts, &options)),
             crate::run::variant::inputs(test, &test_path_abs, test_opts, &options),
         )
     });

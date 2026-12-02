@@ -102,6 +102,8 @@ pub struct Lexer<'a> {
     pub heredocs: Vec<Heredoc>,
     /// The `#` comments skipped so far.
     pub comments: Vec<Span>,
+    /// The next word starts a command: a `(` there opens a subshell.
+    cmd_start: bool,
 }
 
 fn is_meta(c: u8) -> bool {
@@ -111,7 +113,7 @@ fn is_meta(c: u8) -> bool {
 impl<'a> Lexer<'a> {
     pub fn new(s: &'a str, range: Span) -> Self {
         let end = range.end.min(s.len());
-        Lexer { s, b: s.as_bytes(), i: range.start.min(end), end, pending: Vec::new(), heredocs: Vec::new(), comments: Vec::new() }
+        Lexer { s, b: s.as_bytes(), i: range.start.min(end), end, pending: Vec::new(), heredocs: Vec::new(), comments: Vec::new(), cmd_start: true }
     }
 
     fn peek(&self, k: usize) -> Option<u8> {
@@ -280,8 +282,9 @@ impl<'a> Lexer<'a> {
         while self.i < self.end {
             let c = self.b[self.i];
             match c {
-                b'(' if text.ends_with('=') => {
-                    // An array assignment: `A=(x y)`.
+                b'(' => {
+                    // Not at a command start, so not a subshell: an array assignment
+                    // (`A=(x y)`), a function name (`f()`), or text (`see (below)`).
                     let close = self.close_paren(self.i);
                     let next = (close + 1).min(self.end);
                     text.push_str(&self.s[self.i..next]);
@@ -385,7 +388,7 @@ impl<'a> Lexer<'a> {
         self.skip_blanks();
         let target = match self.peek(0) {
             Some(b'<' | b'>') if self.peek(1) == Some(b'(') => Some(self.word()),
-            Some(c) if !is_meta(c) => Some(self.word()),
+            Some(c) if !is_meta(c) && !(c == b'#' && self.i > op_end) => Some(self.word()),
             _ => None,
         };
         if matches!(op, "<<" | "<<-") {
@@ -398,10 +401,26 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Words after which a command starts.
+const LEADERS: &[&str] = &["if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"];
+
 impl Iterator for Lexer<'_> {
     type Item = Tok;
 
     fn next(&mut self) -> Option<Tok> {
+        let tok = self.token()?;
+        self.cmd_start = match &tok {
+            Tok::Op(..) | Tok::Open(_) => true,
+            Tok::Close(_) => false,
+            Tok::Word(w) => !w.quoted && LEADERS.contains(&w.text.as_str()),
+            Tok::Redirect(_) => self.cmd_start,
+        };
+        Some(tok)
+    }
+}
+
+impl Lexer<'_> {
+    fn token(&mut self) -> Option<Tok> {
         loop {
             self.skip_blanks();
             if self.i >= self.end {
@@ -442,7 +461,7 @@ impl Iterator for Lexer<'_> {
                     Some(b'&') => op(self, Op::Pipe, 2),
                     _ => op(self, Op::Pipe, 1),
                 },
-                b'(' => {
+                b'(' if self.cmd_start => {
                     self.i += 1;
                     Some(Tok::Open(s..s + 1))
                 }

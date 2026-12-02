@@ -22,6 +22,11 @@ fn splits_at_operators_outside_quotes() {
     assert_eq!(items("a |& b ;; c"), ["a", "b", "c"]);
     assert_eq!(items("(cd a && make) | tee log"), ["(cd a && make)", "tee log"]);
     assert_eq!(items("{ a; b; } > out"), ["{ a; b; } > out"]);
+    // A `(` opens a subshell only where a command starts; elsewhere it is text.
+    assert_eq!(parts("see (below) && f() x"), ["see (below)", "f() x"]);
+    assert_eq!(parts("if (a) then (b; c) fi"), ["if", "a", "then", "b", "c", "fi"]);
+    // A comment is not a redirect target.
+    assert_eq!(parts("a <in.txt>  # out"), ["a <in.txt>"]);
 }
 
 #[test]

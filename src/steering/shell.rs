@@ -233,7 +233,7 @@ pub fn block_asks(block: &[BlockCommand]) -> Vec<(usize, Ask)> {
     for (ci, cmd) in block.iter().enumerate() {
         let script = &parsed[ci];
         // The commands it runs; those inside a substitution are part of their word.
-        let simples: Vec<&Simple> = script.parts.iter().filter(|p| !p.in_sub).collect();
+        let simples: Vec<&Simple> = script.parts.iter().filter(|p| !p.in_sub()).collect();
         // assigned-variable
         for (si, s) in simples.iter().enumerate() {
             let w: Vec<&crate::command::Word> = s.all_words().collect();

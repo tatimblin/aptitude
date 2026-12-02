@@ -26,7 +26,20 @@ fn splits_at_operators_outside_quotes() {
     assert_eq!(parts("see (below) && f() x"), ["see (below)", "f() x"]);
     assert_eq!(parts("if (a) then (b; c) fi"), ["if", "a", "then", "b", "c", "fi"]);
     // A comment is not a redirect target.
-    assert_eq!(parts("a <in.txt>  # out"), ["a <in.txt>"]);
+    assert_eq!(parts("a <x <in.txt  # out"), ["a <x <in.txt"]);
+}
+
+#[test]
+fn placeholders_trailing_backslashes_and_backticks() {
+    // A docs placeholder is a word, not two redirections.
+    assert_eq!(argv("aptitude analyze <test.yaml> <session.jsonl> [--x <ref>]"), [["aptitude", "analyze", "<test.yaml>", "<session.jsonl>", "[--x", "<ref>]"]]);
+    assert!(!Script::parse("cat <file>").parts[0].words[1].exact);
+    assert_eq!(Script::parse("sort <in >out").parts[0].redirects.len(), 2);
+    // A line ending in `\` continues; the `\` is no word.
+    assert_eq!(argv("python3 x.py \\"), [["python3", "x.py"]]);
+    let s = Script::parse("a `b $(c)` $(d)");
+    let t: Vec<(&str, bool)> = s.parts.iter().map(|p| (p.text.as_str(), p.in_backticks())).collect();
+    assert_eq!(t, [("a `b $(c)` $(d)", false), ("b $(c)", true), ("c", true), ("d", false)]);
 }
 
 #[test]
@@ -36,8 +49,27 @@ fn opens_subshells_groups_and_substitutions() {
     assert_eq!(parts("echo `date` <(sort x)"), ["echo `date` <(sort x)", "date", "sort x"]);
     assert_eq!(parts("x=\"$(git rev-parse HEAD)\""), ["x=\"$(git rev-parse HEAD)\"", "git rev-parse HEAD"]);
     let s = Script::parse("(a; $(b))");
-    let d: Vec<(usize, bool)> = s.parts.iter().map(|p| (p.depth, p.in_sub)).collect();
+    let d: Vec<(usize, bool)> = s.parts.iter().map(|p| (p.depth, p.in_sub())).collect();
     assert_eq!(d, [(1, false), (1, false), (2, true)]);
+    // Subshells (and substitution bodies) are scopes; groups are not.
+    let s = Script::parse("a; (b; (c)); { d; }; (e) $(f) `g` <(h)");
+    let sc: Vec<(&str, usize, Vec<SubKind>)> = s.parts.iter().map(|p| (p.text.as_str(), p.scope, p.subs.clone())).collect();
+    use SubKind::*;
+    assert_eq!(
+        sc,
+        [
+            ("a", 0, vec![]),
+            ("b", 1, vec![]),
+            ("c", 2, vec![]),
+            ("d", 0, vec![]),
+            ("e", 3, vec![]),
+            ("$(f) `g` <(h)", 0, vec![]),
+            ("f", 4, vec![Dollar]),
+            ("g", 5, vec![Backtick]),
+            ("h", 6, vec![Process]),
+        ]
+    );
+    assert_eq!(s.scopes, [0, 0, 1, 0, 0, 0, 0]);
 }
 
 #[test]

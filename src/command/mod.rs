@@ -10,7 +10,7 @@
 //! - Heredoc bodies are data ([`Script::heredocs`]), never commands.
 //! - Subshells `( ... )` and `{ ...; }` groups are opened up: their commands are parts with
 //!   a greater [`Simple::depth`]. The commands inside `$(...)`, backticks and `<(...)` come
-//!   right after the part holding them ([`Simple::in_sub`]).
+//!   right after the part holding them ([`Simple::subs`]).
 //! - [`Script::items`]: the top-level commands as written (a subshell or group is one item),
 //!   the way Claude Code's permission checker lists them.
 
@@ -35,6 +35,8 @@ pub struct Script {
     pub heredocs: Vec<Heredoc>,
     /// The `#` comments, each to the end of its line.
     pub comments: Vec<Span>,
+    /// The parent of each subshell ([`Simple::scope`]); the top level (0) is its own.
+    pub scopes: Vec<usize>,
 }
 
 /// One simple command.
@@ -51,8 +53,11 @@ pub struct Simple {
     pub text: String,
     /// Subshells, groups and substitutions it sits in.
     pub depth: usize,
-    /// Inside a `$(...)`, backtick or `<(...)` substitution.
-    pub in_sub: bool,
+    /// The substitutions it sits in, outermost first (empty: not in one).
+    pub subs: Vec<SubKind>,
+    /// The subshell it runs in ([`Script::scopes`]; 0: the top level). A substitution body
+    /// is a subshell too.
+    pub scope: usize,
     /// The index of the [`Script::items`] entry it belongs to.
     pub item: usize,
 }
@@ -96,7 +101,28 @@ pub fn expands(text: &str, name: &str) -> bool {
     false
 }
 
+/// What a substitution is written with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubKind {
+    /// `$(...)` (and `$((...))`).
+    Dollar,
+    /// `` `...` ``.
+    Backtick,
+    /// `<(...)`, `>(...)`.
+    Process,
+}
+
 impl Simple {
+    /// Inside a substitution: part of a word of the part holding it.
+    pub fn in_sub(&self) -> bool {
+        !self.subs.is_empty()
+    }
+
+    /// Inside a backtick substitution, at any depth.
+    pub fn in_backticks(&self) -> bool {
+        self.subs.contains(&SubKind::Backtick)
+    }
+
     /// Its words with the assignments first, in source order.
     pub fn all_words(&self) -> impl Iterator<Item = &Word> {
         self.assigns.iter().chain(&self.words)
@@ -116,9 +142,9 @@ impl Simple {
 impl Script {
     /// Lexes and parses `src`. Never fails: unclosed quotes and parentheses run to the end.
     pub fn parse(src: &str) -> Script {
-        let mut out = Script { src: src.to_string(), ..Script::default() };
+        let mut out = Script { src: src.to_string(), scopes: vec![0], ..Script::default() };
         let mut p = Parser { src, out: &mut out };
-        p.run(0..src.len(), 0, false, None);
+        p.run(0..src.len(), Ctx::default());
         out
     }
 
@@ -226,22 +252,26 @@ impl Building {
 }
 
 impl Parser<'_, '_> {
-    /// Parses `range` at nesting `depth`; `item` is the item of a substitution (None at the
-    /// top level, where items are recorded).
-    fn run(&mut self, range: Span, depth: usize, in_sub: bool, item: Option<usize>) {
+    /// Parses `range` in context `ctx`. Items are recorded at the top level only.
+    fn run(&mut self, range: Span, ctx: Ctx) {
         let mut lx = Lexer::new(self.src, range);
         let mut cur = Building::default();
-        let mut nest = depth;
+        // `(` opens a subshell (a new scope); `{` a group (the same scope).
+        let mut nest: Vec<Option<usize>> = Vec::new();
         let mut item_span: Option<Span> = None;
-        let top = item.is_none();
+        let top = ctx.item.is_none();
+        let at_depth = |nest: &Vec<Option<usize>>| {
+            let scope = nest.iter().rev().find_map(|s| *s).unwrap_or(ctx.scope);
+            Ctx { depth: ctx.depth + nest.len(), scope, ..ctx.clone() }
+        };
         for tok in lx.by_ref() {
             let at = match &tok {
                 Tok::Word(w) => w.span.clone(),
                 Tok::Op(_, s) | Tok::Open(s) | Tok::Close(s) => s.clone(),
                 Tok::Redirect(r) => r.span.clone(),
             };
-            let cur_item = item.unwrap_or(self.out.items.len());
-            if top && !(matches!(tok, Tok::Op(..)) && nest == depth) {
+            let here = Ctx { item: Some(ctx.item.unwrap_or(self.out.items.len())), ..at_depth(&nest) };
+            if top && !(matches!(tok, Tok::Op(..)) && nest.is_empty()) {
                 item_span = Some(match item_span {
                     Some(a) => a.start..at.end,
                     None => at.clone(),
@@ -252,10 +282,10 @@ impl Parser<'_, '_> {
                     let raw = &self.src[w.span.clone()];
                     let start = cur.words.is_empty() && cur.assigns.is_empty();
                     if cur.is_empty() && raw == "{" {
-                        nest += 1;
-                    } else if start && raw == "}" && nest > depth {
-                        self.finish(&mut cur, nest, in_sub, cur_item);
-                        nest -= 1;
+                        nest.push(None);
+                    } else if start && raw == "}" && nest.last() == Some(&None) {
+                        self.finish(&mut cur, &here);
+                        nest.pop();
                     } else {
                         cur.extend(&w.span);
                         if cur.words.is_empty() && assigned_name(raw).is_some() {
@@ -270,25 +300,30 @@ impl Parser<'_, '_> {
                     cur.redirects.push(r);
                 }
                 Tok::Op(..) => {
-                    self.finish(&mut cur, nest, in_sub, cur_item);
-                    if top && nest == depth {
+                    self.finish(&mut cur, &here);
+                    if top && nest.is_empty() {
                         if let Some(s) = item_span.take() {
                             self.out.items.push(s);
                         }
                     }
                 }
                 Tok::Open(_) => {
-                    self.finish(&mut cur, nest, in_sub, cur_item);
-                    nest += 1;
+                    self.finish(&mut cur, &here);
+                    nest.push(Some(self.new_scope(here.scope)));
                 }
                 Tok::Close(_) => {
-                    self.finish(&mut cur, nest, in_sub, cur_item);
-                    nest = nest.saturating_sub(1).max(depth);
+                    self.finish(&mut cur, &here);
+                    // Close the innermost subshell (and any group left open in it).
+                    while let Some(s) = nest.pop() {
+                        if s.is_some() {
+                            break;
+                        }
+                    }
                 }
             }
         }
-        let cur_item = item.unwrap_or(self.out.items.len());
-        self.finish(&mut cur, nest, in_sub, cur_item);
+        let here = Ctx { item: Some(ctx.item.unwrap_or(self.out.items.len())), ..at_depth(&nest) };
+        self.finish(&mut cur, &here);
         if let Some(s) = item_span.take() {
             self.out.items.push(s);
         }
@@ -298,7 +333,12 @@ impl Parser<'_, '_> {
         }
     }
 
-    fn finish(&mut self, cur: &mut Building, depth: usize, in_sub: bool, item: usize) {
+    fn new_scope(&mut self, parent: usize) -> usize {
+        self.out.scopes.push(parent);
+        self.out.scopes.len() - 1
+    }
+
+    fn finish(&mut self, cur: &mut Building, ctx: &Ctx) {
         let b = std::mem::take(cur);
         let Some(span) = b.span else { return };
         let text = self.src[span.clone()].replace("\\\r\n", " ").replace("\\\n", " ");
@@ -315,16 +355,36 @@ impl Parser<'_, '_> {
             redirects: b.redirects,
             span,
             text,
-            depth,
-            in_sub,
-            item,
+            depth: ctx.depth,
+            subs: ctx.subs.clone(),
+            scope: ctx.scope,
+            item: ctx.item.unwrap_or(0),
         });
-        if depth < MAX_DEPTH {
+        if ctx.depth < MAX_DEPTH {
             for s in subs {
-                self.run(s, depth + 1, true, Some(item));
+                let kind = match self.src.as_bytes()[s.start - 1] {
+                    b'`' => SubKind::Backtick,
+                    _ if self.src.as_bytes()[s.start - 2] == b'$' => SubKind::Dollar,
+                    _ => SubKind::Process,
+                };
+                let mut chain = ctx.subs.clone();
+                chain.push(kind);
+                let scope = self.new_scope(ctx.scope);
+                self.run(s, Ctx { depth: ctx.depth + 1, subs: chain, scope, item: ctx.item });
             }
         }
     }
+}
+
+/// Where a range of the source sits.
+#[derive(Debug, Clone, Default)]
+struct Ctx {
+    /// Subshells, groups and substitutions around it.
+    depth: usize,
+    subs: Vec<SubKind>,
+    scope: usize,
+    /// The item of a substitution body (None at the top level).
+    item: Option<usize>,
 }
 
 #[cfg(test)]

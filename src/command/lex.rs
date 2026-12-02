@@ -126,7 +126,27 @@ impl<'a> Lexer<'a> {
         match (self.b.get(j), self.b.get(j + 1), self.b.get(j + 2)) {
             (Some(b'\\'), Some(b'\n'), _) if j + 1 < self.end => 2,
             (Some(b'\\'), Some(b'\r'), Some(b'\n')) if j + 2 < self.end => 3,
+            // A `\` ending the text continues onto a line not given.
+            (Some(b'\\'), _, _) if j + 1 == self.end => 1,
             _ => 0,
+        }
+    }
+
+    /// The length of a `<name>` placeholder at `j` (docs' usage lines: `<file>`,
+    /// `<session.jsonl>`), else 0. Not a redirection: nothing in shell writes `<x>` glued.
+    fn placeholder(&self, j: usize) -> usize {
+        if self.b.get(j) != Some(&b'<') || !self.b.get(j + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+            return 0;
+        }
+        let mut k = j + 1;
+        while k < self.end && !is_meta(self.b[k]) && !matches!(self.b[k], b'\'' | b'"' | b'`' | b'$') {
+            k += 1;
+        }
+        let glued = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'$' | b'~' | b'(');
+        if k < self.end && self.b[k] == b'>' && !(k + 1 < self.end && glued(self.b[k + 1])) {
+            k + 1 - j
+        } else {
+            0
         }
     }
 
@@ -274,7 +294,7 @@ impl<'a> Lexer<'a> {
         let mut text = String::new();
         let (mut exact, mut quoted) = (true, false);
         let mut subs = Vec::new();
-        if matches!(self.b[start], b'<' | b'>') {
+        if matches!(self.b[start], b'<' | b'>') && self.peek(1) == Some(b'(') {
             // A process substitution: `<(...)`, `>(...)`.
             exact = false;
             self.substitution(&mut text, &mut subs);
@@ -289,6 +309,12 @@ impl<'a> Lexer<'a> {
                     let next = (close + 1).min(self.end);
                     text.push_str(&self.s[self.i..next]);
                     self.i = next;
+                }
+                b'<' if self.placeholder(self.i) > 0 => {
+                    let n = self.placeholder(self.i);
+                    exact = false;
+                    text.push_str(&self.s[self.i..self.i + n]);
+                    self.i += n;
                 }
                 _ if is_meta(c) => break,
                 b'\'' => {
@@ -328,18 +354,15 @@ impl<'a> Lexer<'a> {
                     }
                     self.i = (self.i + 1).min(self.end);
                 }
-                b'\\' => {
-                    quoted = true;
-                    match self.continuation(self.i) {
-                        0 if self.i + 1 < self.end => {
-                            let n = self.char_len(self.i + 1);
-                            text.push_str(&self.s[self.i + 1..self.i + 1 + n]);
-                            self.i += 1 + n;
-                        }
-                        0 => self.i += 1,
-                        n => self.i += n,
+                b'\\' => match self.continuation(self.i) {
+                    0 => {
+                        quoted = true;
+                        let n = self.char_len(self.i + 1);
+                        text.push_str(&self.s[self.i + 1..self.i + 1 + n]);
+                        self.i += 1 + n;
                     }
-                }
+                    n => self.i += n,
+                },
                 b'$' if matches!(self.peek(1), Some(b'(' | b'{')) => {
                     exact = false;
                     self.substitution(&mut text, &mut subs);
@@ -387,7 +410,7 @@ impl<'a> Lexer<'a> {
         let op_end = self.i;
         self.skip_blanks();
         let target = match self.peek(0) {
-            Some(b'<' | b'>') if self.peek(1) == Some(b'(') => Some(self.word()),
+            Some(b'<' | b'>') if self.peek(1) == Some(b'(') || self.placeholder(self.i) > 0 => Some(self.word()),
             Some(c) if !is_meta(c) && !(c == b'#' && self.i > op_end) => Some(self.word()),
             _ => None,
         };
@@ -469,7 +492,9 @@ impl Lexer<'_> {
                     self.i += 1;
                     Some(Tok::Close(s..s + 1))
                 }
-                b'<' | b'>' if self.peek(1) != Some(b'(') => Some(Tok::Redirect(self.redirect(None, s))),
+                b'<' | b'>' if self.peek(1) != Some(b'(') && self.placeholder(s) == 0 => {
+                    Some(Tok::Redirect(self.redirect(None, s)))
+                }
                 _ => {
                     let w = self.word();
                     // A descriptor right before a redirection: `2>`, `0<`.

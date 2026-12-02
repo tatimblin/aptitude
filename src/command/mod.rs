@@ -8,6 +8,8 @@
 //! - Split at `;`, `&&`, `||`, `|`, `|&`, `&` and newlines. Redirections (`2>&1`, `&>`,
 //!   `>&2`) are [`Redirect`]s, not splits.
 //! - Heredoc bodies are data ([`Script::heredocs`]), never commands.
+//! - A `(` opens a subshell only where a command starts (elsewhere it is text: `see (x)`,
+//!   `f()`, `A=(x y)`), and a glued `<name>` is a docs placeholder word, not redirections.
 //! - Subshells `( ... )` and `{ ...; }` groups are opened up: their commands are parts with
 //!   a greater [`Simple::depth`]. The commands inside `$(...)`, backticks and `<(...)` come
 //!   right after the part holding them ([`Simple::subs`]).

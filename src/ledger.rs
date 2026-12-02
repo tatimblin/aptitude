@@ -436,57 +436,16 @@ impl Usage {
         )
     }
 
-    /// Usage of session JSONL text: every `assistant` line's `message.usage`, once per
-    /// `message.id`. Cache writes are split by
-    /// `usage.cache_creation.ephemeral_{5m,1h}_input_tokens`; writes not covered by that
-    /// split count as 5m writes.
+    /// Usage of session JSONL text ([`crate::trace::Trace::usage`]): every `assistant`
+    /// line's `message.usage`, once per `message.id`.
     pub fn from_log(log: &str) -> Usage {
-        let mut out = Usage::default();
-        let mut seen = std::collections::HashSet::new();
-        for line in log.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-                continue;
-            }
-            let msg = &v["message"];
-            let Some(u) = msg.get("usage") else { continue };
-            if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
-                if !seen.insert(id.to_string()) {
-                    continue;
-                }
-            }
-            let n = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-            out.input += n(u, "input_tokens");
-            out.cache_read += n(u, "cache_read_input_tokens");
-            out.output += n(u, "output_tokens");
-            let write = n(u, "cache_creation_input_tokens");
-            let cc = &u["cache_creation"];
-            let (m5, h1) = (n(cc, "ephemeral_5m_input_tokens"), n(cc, "ephemeral_1h_input_tokens"));
-            out.cache_write_5m += m5 + write.saturating_sub(m5 + h1);
-            out.cache_write_1h += h1;
-        }
-        out
+        crate::trace::decode_claude(log, Some(&[])).usage()
     }
 
     /// Usage of a session log plus its `<session>/subagents/*.jsonl`; `None` when the log
     /// cannot be read.
     pub fn from_session(log: &Path) -> Option<Usage> {
-        let mut out = Usage::from_log(&std::fs::read_to_string(log).ok()?);
-        let sub = log.with_extension("").join("subagents");
-        if let Ok(rd) = std::fs::read_dir(&sub) {
-            let mut files: Vec<PathBuf> = rd
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-                .collect();
-            files.sort();
-            for f in files {
-                if let Ok(t) = std::fs::read_to_string(&f) {
-                    out.add(&Usage::from_log(&t));
-                }
-            }
-        }
-        Some(out)
+        Some(crate::trace::read_claude(log, std::time::Duration::ZERO).ok()?.usage())
     }
 }
 

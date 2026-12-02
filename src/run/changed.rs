@@ -122,13 +122,12 @@ pub struct ChangedPlan {
 /// Work out the base, the changed files and the selection for the project at `root`.
 pub fn plan(root: &Path, base: Option<&str>) -> anyhow::Result<ChangedPlan> {
     let root = root.canonicalize()?;
-    let (cfg, cfg_path) = crate::lint::LintConfig::discover(&root)?;
-    let config = crate::config::Config::try_discover(&root)?.map(|(c, _)| c).unwrap_or_default();
-    let model = crate::steering::build(&root, &crate::cli::steering_config(&root, &cfg.steering))?;
+    let config = crate::config::Config::find(&root)?;
+    let model = crate::steering::build(&root, &config.steering_config(&root))?;
     let (coverage, warnings) = crate::experiment::coverage::build(&root, &config, &model)?;
     let base = detect_base(&root, base)?;
     let files = changed_files(&root, &base.sha)?;
-    let loc = crate::trigger::PromptsLocation::from_config(cfg_path.as_deref(), &root, &cfg.trigger.prompts);
+    let loc = crate::trigger::PromptsLocation::from_config(config.file(), &root, &config.trigger.prompts);
     let skills = skill_candidates(&root, &model, &loc)?;
     Ok(ChangedPlan { selection: select(&model, &coverage, &files, &skills), base, warnings })
 }

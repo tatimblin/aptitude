@@ -1,7 +1,6 @@
 //! Reading one run's session: was the skill triggered, which other skills ran, what was
 //! listed, and how many tokens it cost. Facts per `tests/fixtures/claude-2.1.332/FACTS.md`.
 
-use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -98,50 +97,8 @@ pub(crate) struct LogScan {
 /// Scan session JSONL for skill listings, usage and max-turns. Unknown and malformed lines
 /// are skipped.
 pub(crate) fn scan_log(log: &str) -> LogScan {
-    let mut out = LogScan::default();
-    let mut seen_listed = HashSet::new();
-    let mut seen_msgs = HashSet::new();
-    for line in log.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        match v.get("type").and_then(Value::as_str) {
-            Some("attachment") => {
-                let att = &v["attachment"];
-                match att.get("type").and_then(Value::as_str) {
-                    Some("skill_listing") => {
-                        for n in att["names"].as_array().into_iter().flatten() {
-                            if let Some(n) = n.as_str() {
-                                if seen_listed.insert(n.to_string()) {
-                                    out.listed.push(n.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Some("max_turns_reached") => out.max_turns_reached = true,
-                    _ => {}
-                }
-            }
-            Some("assistant") => {
-                let msg = &v["message"];
-                let Some(usage) = msg.get("usage") else { continue };
-                if let Some(id) = msg.get("id").and_then(Value::as_str) {
-                    if !seen_msgs.insert(id.to_string()) {
-                        continue;
-                    }
-                }
-                out.tokens += [
-                    "input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                    "output_tokens",
-                ]
-                .iter()
-                .filter_map(|k| usage.get(k).and_then(Value::as_u64))
-                .sum::<u64>();
-            }
-            _ => {}
-        }
-    }
-    out
+    let t = crate::trace::decode_claude(log, Some(&[]));
+    LogScan { listed: t.listed(), tokens: t.total_tokens(), max_turns_reached: t.max_turns_reached() }
 }
 
 /// Total tokens of a session log, deduplicated by `message.id`.

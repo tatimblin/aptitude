@@ -64,7 +64,8 @@ pub struct RunRecord {
     pub v: u32,
     /// Unix seconds when the run finished.
     pub ts: i64,
-    /// Which command made the run: `run`, `check`, `prune`, `trigger`.
+    /// Which command made the run: `run` or `trigger` (older ledgers: `check`, `prune`).
+    /// Shown in `run --without`'s reuse line.
     pub source: String,
     /// Repo-relative path of the test file (trigger runs: the prompts file).
     pub test_path: PathBuf,
@@ -590,7 +591,7 @@ pub fn read(root: &Path) -> Vec<RunRecord> {
 pub struct LedgerTarget {
     /// Project root (`<root>/.aptitude/runs.jsonl`).
     pub root: PathBuf,
-    /// `run`, `check`, `trigger`.
+    /// `run` or `trigger`.
     pub source: String,
 }
 

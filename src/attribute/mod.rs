@@ -5,15 +5,33 @@
 //! - [`command`]: a Bash command against doc lines (its simple commands, each on its unique
 //!   best line, with basis, runners-up and ties);
 //! - [`ask`]: the `needs-approval` finding that predicted a denial;
-//! - [`versions`]: the version of a file a session saw (logged text, git) and the line diff
-//!   that maps it onto the working tree.
+//! - [`paths`]: a path tool's target against the docs' `path`/`script` refs, and which
+//!   lines a Bash read covers;
+//! - [`store`]: the docs in every version sessions saw ([`TextStore`]);
+//! - [`versions`]: where a version's text comes from (logged text, git) and the line diff
+//!   that maps it onto the working tree;
+//! - [`Attributor`]: the operations over a store (a call, a path, an edge, the prediction),
+//!   with [`InContext`], the docs a session has in context at a call.
 //!
 //! Facts only: a call lands on a line only when that line is the unique best match; a tie
 //! lands nowhere ([`Match::Tie`]), never guessed.
 
 pub mod ask;
 pub mod command;
+pub mod paths;
+pub mod store;
 pub mod versions;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+pub use command::{PartMatch, Prescription};
+pub use store::{Doc, DocSpec, Place, TextStore, Version};
+use crate::steering::markdown::LineIndex;
+use crate::steering::shell::Ask;
+use crate::steering::SourceKind;
 
 /// A line of a doc: `(doc index, 1-based line)`.
 pub type Line = (usize, u32);
@@ -39,4 +57,206 @@ pub fn unique_best<T: Ord + Clone>(mut cands: Vec<(u32, T)>) -> Match<T> {
     } else {
         Match::One(one)
     }
+}
+
+/// Which docs a session has in context at a call, and in which version.
+#[derive(Debug, Clone, Default)]
+pub struct InContext {
+    /// In-context docs: the index of the version the session has of each.
+    pub active: Vec<usize>,
+    /// Base doc index → the version this session has (absent: not yet known).
+    pub view: HashMap<usize, usize>,
+    /// Per skill dir: the most recent line a call was attributed to.
+    pub hot: HashMap<PathBuf, Line>,
+}
+
+impl InContext {
+    /// Doc `v` is in context (where it was, else last).
+    pub fn activate(&mut self, v: usize) {
+        if !self.active.contains(&v) {
+            self.active.push(v);
+        }
+    }
+
+    /// Version `v` of doc `base` enters context now: any version of it leaves, and `v` comes
+    /// last (run evidence's order).
+    pub fn enter(&mut self, store: &TextStore, base: usize, v: usize) {
+        self.active.retain(|&a| store.docs[a].base != base);
+        self.active.push(v);
+    }
+
+    /// The session now has version `v` of doc `base` (in context or not).
+    pub fn set_view(&mut self, store: &TextStore, base: usize, v: usize) {
+        self.view.insert(base, v);
+        for a in self.active.iter_mut() {
+            if store.docs[*a].base == base {
+                *a = v;
+            }
+        }
+    }
+}
+
+/// Attribution over one [`TextStore`]: calls, paths, edges and the `needs-approval`
+/// prediction, all as `(doc index, 1-based line)` of the store.
+pub struct Attributor {
+    pub store: TextStore,
+    /// The script names every command is matched with (run evidence: the installed skills'
+    /// files); `None`: the in-context docs' own (their skill's files and the files their
+    /// refs name, in the repo at `root`).
+    scripts: Option<Vec<String>>,
+    root: PathBuf,
+}
+
+impl Attributor {
+    /// Attribution with the in-context docs' own script names, in the repo at `root`.
+    pub fn new(store: TextStore, root: &Path) -> Self {
+        Attributor { store, scripts: None, root: root.to_path_buf() }
+    }
+
+    /// Attribution with a fixed list of script names.
+    pub fn with_scripts(store: TextStore, scripts: Vec<String>) -> Self {
+        Attributor { store, scripts: Some(scripts), root: PathBuf::new() }
+    }
+
+    /// Script names (`scripts/x.py`, `references/a.md`) that in-context steering knows and
+    /// `cmd` mentions: files of in-context skills, and files of `script`/`path` refs.
+    fn script_names(&self, active: &[usize], cmd: &str) -> Vec<String> {
+        if let Some(s) = &self.scripts {
+            return s.clone();
+        }
+        let mut names: Vec<String> = Vec::new();
+        for &a in active {
+            let doc = &self.store.docs[a];
+            // Files the refs name (repo-relative), and the same relative to the skill dir.
+            let files: Vec<&String> =
+                doc.refs.refs.iter().flat_map(|(_, c)| c.iter()).filter(|p| self.root.join(p).is_file()).collect();
+            let doc_dir = Path::new(&doc.key).parent().map(Path::to_path_buf).unwrap_or_default();
+            let in_skill = files.iter().flat_map(|p| {
+                [doc.skill_dir.as_deref(), Some(doc_dir.as_path())]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| Path::new(p).strip_prefix(d).ok().map(|r| r.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>()
+            });
+            let all: Vec<String> =
+                doc.skill_files.iter().cloned().chain(in_skill).chain(files.iter().map(|p| (*p).clone())).collect();
+            for n in all {
+                if n.contains('/') && !names.contains(&n) && command::mentions_script(cmd, &n) {
+                    names.push(n);
+                }
+            }
+        }
+        names
+    }
+
+    /// A Bash command against the `active` docs ([`command::prescribe`]): each part on its
+    /// own unique best line; lines as store indices.
+    pub fn bash(&self, active: &[usize], cmd: &str) -> Prescription {
+        let names = self.script_names(active, cmd);
+        let docs: Vec<&LineIndex> = active.iter().map(|&a| &self.store.docs[a].idx).collect();
+        let mut p = command::prescribe(&docs, cmd, &names);
+        let at = |(d, l): Line| (active[d], l);
+        for part in &mut p.parts {
+            part.found = match std::mem::replace(&mut part.found, Match::None) {
+                Match::None => Match::None,
+                Match::Tie(v) => Match::Tie(v.into_iter().map(at).collect()),
+                Match::One(x) => Match::One(at(x)),
+            };
+            part.others = part.others.iter().map(|&x| at(x)).collect();
+        }
+        p
+    }
+
+    /// A path tool's target (`form`, repo-relative) against the refs of the `active` docs
+    /// ([`paths::path_match`]).
+    pub fn path(&self, active: &[usize], form: &str) -> Match<Line> {
+        paths::path_match(active.iter().map(|&a| (a, &self.store.docs[a].idx, &self.store.docs[a].refs)), form)
+    }
+
+    /// Tool call `name` (`input`) against the `active` docs: a Bash command per
+    /// [`Self::bash`], a path tool's target per [`Self::path`] (one part; `form` turns its
+    /// absolute path, relative ones taken against `cwd`, into the repo-relative form). None
+    /// for a call no line prescribes (Skill, other tools).
+    pub fn call(
+        &self,
+        active: &[usize],
+        name: &str,
+        input: &Value,
+        cwd: Option<&str>,
+        form: impl Fn(&str) -> String,
+    ) -> Option<Prescription> {
+        if name == "Bash" {
+            return Some(match input.get("command").and_then(Value::as_str) {
+                Some(cmd) => self.bash(active, cmd),
+                None => Prescription::default(),
+            });
+        }
+        if let Some(t) = target_path(name, input, cwd) {
+            let found = self.path(active, &form(&t));
+            return Some(Prescription { parts: vec![PartMatch { part: t, found, basis: Vec::new(), others: Vec::new() }] });
+        }
+        matches!(name, "Glob" | "Grep").then(Prescription::default)
+    }
+
+    /// The `needs-approval` finding that predicted Bash command `cmd` (`reason`: the denial
+    /// text and code) landing on `lines` ([`ask::predicted_ask`] per doc, in line order):
+    /// the line the finding is on (for a variable, where it is set), and the finding.
+    pub fn predicted(&self, cmd: &str, reason: &str, lines: &[Line]) -> Option<(Line, &Ask)> {
+        let ex = ask::exhibited(cmd, reason);
+        if ex.is_empty() {
+            return None;
+        }
+        let mut seen: Vec<usize> = Vec::new();
+        for &(d, _) in lines {
+            if seen.contains(&d) {
+                continue;
+            }
+            seen.push(d);
+            let ls: Vec<u32> = lines.iter().filter(|x| x.0 == d).map(|x| x.1).collect();
+            if let Some((at, a)) = ask::predicted_ask(&ex, &self.store.docs[d].asks, &ls) {
+                return Some(((d, *at as u32), a));
+            }
+        }
+        None
+    }
+
+    /// The reference line that led a session (`cx`) to open skill file `to` (`form`: its
+    /// repo-relative path): the line of an in-context doc of the same skill (a SKILL.md
+    /// among them) whose ref names it. When several do equally, the one inside the section
+    /// of the skill's latest hot line, if exactly one is; else the closest heading enclosing
+    /// them all. Only an edge from a current line (pprof's lines are the working tree's): as
+    /// `(doc index, current line)`.
+    pub fn edge(&self, cx: &InContext, to: usize, form: &str) -> Option<(usize, u32)> {
+        let doc = &self.store.docs[to];
+        let (SourceKind::SkillFile, Some(sd)) = (doc.kind, &doc.skill_dir) else { return None };
+        let same: Vec<usize> = cx.active.iter().copied().filter(|&a| self.store.docs[a].skill_dir == doc.skill_dir).collect();
+        if !same.iter().any(|&a| self.store.docs[a].kind == SourceKind::Skill) {
+            return None;
+        }
+        let (a, l) = match self.path(&same, form) {
+            Match::One(x) => x,
+            Match::Tie(v) => cx
+                .hot
+                .get(sd)
+                .and_then(|&(h, hl)| paths::section_pick(&self.store.docs[h].idx, h, hl, &v))
+                .or_else(|| paths::common_heading(|a| &self.store.docs[a].idx, &v))?,
+            Match::None => return None,
+        };
+        self.store.current(a, l).map(|c| (a, c))
+    }
+}
+
+/// The target path of a path tool, absolute (relative paths against `cwd`).
+pub fn target_path(name: &str, input: &Value, cwd: Option<&str>) -> Option<String> {
+    let key = match name {
+        "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
+        "NotebookEdit" | "NotebookRead" => "notebook_path",
+        "Glob" | "Grep" => "path",
+        _ => return None,
+    };
+    let p = input.get(key).and_then(Value::as_str)?;
+    Some(match cwd {
+        Some(cwd) if !p.starts_with('/') => format!("{}/{}", cwd.trim_end_matches('/'), p),
+        _ => p.to_string(),
+    })
 }

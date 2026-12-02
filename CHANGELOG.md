@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
+
+An internal rebuild: each concept that aptitude implemented several times now has one home. There is one session-log decoder, one shell lexer, one markdown line index, one matcher for "which steering line", one run-record type, one config reader and one token counter. Output is the same as 0.6, except for the changes listed below. Run ledgers written by 0.5 and 0.6 still read.
 
 ### Changed
 - `.aptitude.yaml` is read by one config loader. A key with an invalid value now fails every command that reads the config, with the same error text. Before, some commands ignored keys they didn't use (for example `lint` ignored a bad `recursive`).

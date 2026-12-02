@@ -174,7 +174,7 @@ Live Claude Code log/hook facts these rely on: `tests/fixtures/claude-2.1.332/FA
 ### Agent abstraction (`src/agents/`)
 
 - **mod.rs** — Defines the `Agent` trait (`execute`, `parse_session`, `tool_mapping`,
-  `supports_streaming`, `is_available`, `grade`/`grade_async`), `ExecutionConfig`,
+  `supports_streaming`, `is_available`, `grade`), `ExecutionConfig`,
   `AgentOptions` (permission mode, allowed/disallowed tools, model, extra args),
   `RawExecutionResult`, and `ToolNameMapping` (agent-native → canonical name map).
 - **harness.rs** — `AgentHarness` facade + `AgentType` enum. Registers built-in agents,

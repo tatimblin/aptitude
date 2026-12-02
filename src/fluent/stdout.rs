@@ -261,84 +261,6 @@ impl StdoutAssertion {
         }
     }
 
-    /// Async version of evaluate for parallel processing.
-    ///
-    /// This method uses the async grading pipeline for better performance
-    /// when multiple assertions are evaluated concurrently.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let result = assertion.evaluate_async().await;
-    /// ```
-    pub async fn evaluate_async(&self) -> AssertionResult {
-        let criteria = match &self.review {
-            Some(c) => c,
-            None => {
-                return AssertionResult::fail(
-                    "stdout review",
-                    "no review criteria specified",
-                )
-            }
-        };
-
-        let grader = match &self.grader {
-            Some(g) => g.clone(),
-            None => {
-                return AssertionResult::fail(
-                    format!("stdout review: \"{}\"", criteria),
-                    "no grading agent configured (call .with_grader())",
-                )
-            }
-        };
-
-        let config = ReviewConfig {
-            criteria: criteria.clone(),
-            threshold: self.threshold,
-            model: self.model.clone(),
-        };
-
-        let result = review::grade_stdout_async(&self.stdout, &config, |prompt, model| {
-            let grader_clone = grader.clone();
-            async move {
-                grader_clone.grade_async(&prompt, model.as_deref()).await
-            }
-        }).await;
-
-        match result {
-            Ok(review_result) => {
-                let description = format!(
-                    "stdout review: \"{}\" (score: {}/10, threshold: {})",
-                    criteria, review_result.score, self.threshold,
-                );
-                if review_result.passed {
-                    AssertionResult::pass(description)
-                } else {
-                    AssertionResult::fail(description, review_result.reasoning)
-                }
-            }
-            Err(e) => AssertionResult::fail(
-                format!("stdout review: \"{}\"", criteria),
-                format!("grading failed: {}", e),
-            ),
-        }
-    }
-
-    /// Async version of to_pass for parallel processing.
-    ///
-    /// Panics with a detailed error message if the assertion fails.
-    /// Uses async grading for better performance.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the review score is below the threshold or grading fails.
-    pub async fn to_pass_async(&self) {
-        let result = self.evaluate_async().await;
-        if !result.passed {
-            self.panic_with_context(&result);
-        }
-    }
-
     // =========================================================================
     // Internal helpers
     // =========================================================================
@@ -490,7 +412,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl Agent for MockAgent {
         fn name(&self) -> &'static str {
             "mock"

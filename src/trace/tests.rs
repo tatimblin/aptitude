@@ -109,6 +109,15 @@ fn tool_use(uuid: &str, id: &str, name: &str, input: Value) -> String {
 }
 
 #[test]
+fn main_skill_calls_keep_order_and_repeats_but_not_subagents() {
+    let s = |u: &str, id: &str, skill: &str| tool_use(u, id, "Skill", json!({"skill": skill}));
+    let main = format!("{}{}{}", s("u1", "a", "notes"), s("u1", "a", "notes"), s("u2", "b", "plan"));
+    let sub = SubagentLog { id: "x".into(), text: s("u3", "c", "other"), ..Default::default() };
+    let t = decode_claude(&main, Some(&[sub]));
+    assert_eq!(t.main_skill_calls(), ["notes", "notes", "plan"]);
+}
+
+#[test]
 fn repeated_lines_are_marked_not_dropped() {
     let a = tool_use("u1", "x", "Bash", json!({"command":"ls"}));
     let log = format!("{a}{a}{}", tool_use("u2", "x", "Bash", json!({"command":"ls"})));
@@ -201,7 +210,6 @@ fn equivalent_to_the_old_readers_on_every_fixture() {
         assert_eq!(t.total_tokens(), crate::trigger::session_tokens(&text), "{name}");
         let scan = crate::trigger::detect::scan_log(&text);
         assert_eq!((t.listed(), t.max_turns_reached()), (scan.listed, scan.max_turns_reached), "{name}");
-        assert_eq!(t.main_skill_calls(), crate::run::variant::skills_in_log(&text), "{name}");
         let old = crate::agents::AgentHarness::new().parse_session_file(Some(crate::agents::AgentType::Claude), &p);
         match (old, t.tool_calls()) {
             (Ok(a), Ok(b)) => assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap(), "{name}"),

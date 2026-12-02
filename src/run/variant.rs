@@ -164,23 +164,10 @@ fn read_log(report: &TestReport) -> Option<String> {
     report.session_log_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
 }
 
-/// `skill` params of `Skill` tool calls in a session log, in order.
-pub fn skills_in_log(log: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in log.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-            continue;
-        }
-        for c in v["message"]["content"].as_array().into_iter().flatten() {
-            if c["type"] == "tool_use" && c["name"] == "Skill" {
-                if let Some(s) = c["input"]["skill"].as_str() {
-                    out.push(s.to_string());
-                }
-            }
-        }
-    }
-    out
+/// `skill` params of the main session's `Skill` tool calls, in order.
+fn skills_in_log(report: &TestReport) -> Vec<String> {
+    let Some(log) = report.session_log_path.as_deref() else { return Vec::new() };
+    crate::trace::read_claude(log, std::time::Duration::ZERO).map(|t| t.main_skill_calls()).unwrap_or_default()
 }
 
 /// Names of the skills a test's `context:` installs (`.claude/skills/<name>`).
@@ -1280,7 +1267,7 @@ fn ensure_runs(
             match r {
                 Ok(report) => {
                     let rec = RunRecord::from_report(&report);
-                    let invoked = read_log(&report).map(|l| skills_in_log(&l)).unwrap_or_default();
+                    let invoked = skills_in_log(&report);
                     let skill_invoked = (!skills.is_empty())
                         .then(|| invoked.iter().any(|i| skills.iter().any(|s| crate::trigger::skill_matches(i, s))));
                     stats.new_runs += 1;

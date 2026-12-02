@@ -171,8 +171,8 @@ pub fn run(
     let plan = plan(ctx, files, settings)?;
     let opts = run_options(ctx, settings)?;
     let reuse = trigger::run::Reuse::find(&plan, &opts);
-    eprintln!("{}", plan.describe_with(&reuse));
-    plan.check_budget_with(ctx.trigger().max_runs, &reuse)?;
+    eprintln!("{}", plan.describe(&reuse));
+    plan.check_budget(ctx.trigger().max_runs, &reuse)?;
     let report = runner.run(&plan, &opts)?;
     let passed = report
         .skills

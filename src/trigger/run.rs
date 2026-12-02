@@ -50,14 +50,9 @@ impl TriggerPlan {
         self.prompt_count() as u64 * self.runs as u64
     }
 
-    /// One-line plan, e.g. `Running 48 runs (16 prompts × 3) for volo-sports…`.
-    pub fn describe(&self) -> String {
-        self.describe_with(&Reuse::default())
-    }
-
     /// One-line plan counting `reuse`, e.g. `Running 40 runs (16 prompts × 3; 8 reused from
     /// the ledger) for volo-sports…`.
-    pub fn describe_with(&self, reuse: &Reuse) -> String {
+    pub fn describe(&self, reuse: &Reuse) -> String {
         let names: Vec<&str> = self.skills.iter().map(|(s, _)| s.name.as_str()).collect();
         let reused = reuse.reused_runs(self);
         let note = match reused {
@@ -73,13 +68,8 @@ impl TriggerPlan {
         )
     }
 
-    /// Refuse a plan over the spend cap.
-    pub fn check_budget(&self, max_runs: u32) -> anyhow::Result<()> {
-        self.check_budget_with(max_runs, &Reuse::default())
-    }
-
     /// Refuse a plan whose new runs (reused ones do not count) are over the spend cap.
-    pub fn check_budget_with(&self, max_runs: u32, reuse: &Reuse) -> anyhow::Result<()> {
+    pub fn check_budget(&self, max_runs: u32, reuse: &Reuse) -> anyhow::Result<()> {
         let total = self.total_runs() - reuse.reused_runs(self);
         if total > max_runs as u64 {
             bail!(
@@ -112,7 +102,7 @@ pub struct TriggerRunOptions {
     /// (`trigger.confirm_runs`); 0 disables the confirmation pass.
     pub confirm_runs: u32,
     /// Spend cap over both passes (0 = none). The first pass is checked by
-    /// [`TriggerPlan::check_budget_with`]; confirmation runs past the cap are skipped.
+    /// [`TriggerPlan::check_budget`]; confirmation runs past the cap are skipped.
     pub max_runs: u32,
     /// Append one [`crate::ledger::RunRecord`] per run here (`None`: no ledger).
     pub ledger: Option<crate::ledger::LedgerTarget>,
@@ -435,7 +425,7 @@ pub fn execute(
     // single miss is not reported as a property of the prompt. Older ledger runs of the
     // prompt are reused first.
     let (confirm, skipped, confirm_reused) =
-        confirm_jobs_with(plan, &results, opts.confirm_runs, opts.max_runs, first_new, &reuse);
+        confirm_jobs(plan, &results, opts.confirm_runs, opts.max_runs, first_new, &reuse);
     results.extend(confirm_reused);
     if !confirm.is_empty() {
         let agent = harness.get_agent(AgentType::Claude).context("claude agent not registered")?;
@@ -524,20 +514,13 @@ fn run_jobs(
     results.into_inner().unwrap().into_iter().flatten().collect()
 }
 
-/// [`confirm_jobs_with`] without ledger reuse, the whole cap left for confirmation.
-#[cfg(test)]
-fn confirm_jobs(plan: &TriggerPlan, first: &[RunResult], confirm_runs: u32, max_runs: u32) -> (Vec<Job>, u32) {
-    let (jobs, skipped, _) = confirm_jobs_with(plan, first, confirm_runs, max_runs, first.len(), &Reuse::default());
-    (jobs, skipped)
-}
-
 /// The confirmation runs: `confirm_runs` more runs of every prompt whose first-pass runs
 /// disagreed with its expectation (a should prompt that missed, a should-not prompt that
 /// triggered). Older ledger runs of the prompt (past the first `plan.runs`) are reused
 /// first. With `max_runs` > 0, prompts whose new runs would exceed it (counting the
 /// `first_new` runs of the first pass) are skipped. Returns the jobs, the number of prompts
 /// skipped and the reused results.
-fn confirm_jobs_with(
+fn confirm_jobs(
     plan: &TriggerPlan,
     first: &[RunResult],
     confirm_runs: u32,
@@ -813,12 +796,12 @@ mod tests {
     fn budget_and_description() {
         let p = plan(8, 8, 3, 1);
         assert_eq!(p.total_runs(), 48);
-        assert_eq!(p.describe(), "Running 48 runs (16 prompts × 3) for k0…");
-        assert!(p.check_budget(60).is_ok());
-        assert!(p.check_budget(48).is_ok());
+        assert_eq!(p.describe(&Reuse::default()), "Running 48 runs (16 prompts × 3) for k0…");
+        assert!(p.check_budget(60, &Reuse::default()).is_ok());
+        assert!(p.check_budget(48, &Reuse::default()).is_ok());
         let two = plan(8, 8, 3, 2);
         assert_eq!(two.total_runs(), 96);
-        let err = two.check_budget(60).unwrap_err().to_string();
+        let err = two.check_budget(60, &Reuse::default()).unwrap_err().to_string();
         assert!(err.contains("96") && err.contains("60") && err.contains("trigger.max_runs"), "{err}");
         assert_eq!(jobs(&two).len(), 96);
     }
@@ -876,16 +859,16 @@ mod tests {
         first[2] = r(PromptKind::ShouldNot, 1, ev(true));
         first[0] = r(PromptKind::Should, 0, Err("boom".into()));
 
-        let (jobs, skipped) = confirm_jobs(&p, &first, 2, 0);
+        let (jobs, skipped, _) = confirm_jobs(&p, &first, 2, 0, first.len(), &Reuse::default());
         let keys: Vec<(PromptKind, usize)> = jobs.iter().map(|j| (j.kind, j.prompt)).collect();
         assert_eq!(
             keys,
             [(PromptKind::Should, 1), (PromptKind::Should, 1), (PromptKind::ShouldNot, 1), (PromptKind::ShouldNot, 1)]
         );
         assert_eq!(skipped, 0);
-        assert!(confirm_jobs(&p, &first, 0, 0).0.is_empty(), "0 disables");
+        assert!(confirm_jobs(&p, &first, 0, 0, first.len(), &Reuse::default()).0.is_empty(), "0 disables");
         // Cap: 12 first-pass runs, cap 14 leaves room for one prompt's 2 reruns.
-        let (jobs, skipped) = confirm_jobs(&p, &first, 2, 14);
+        let (jobs, skipped, _) = confirm_jobs(&p, &first, 2, 14, first.len(), &Reuse::default());
         assert_eq!((jobs.len(), skipped), (2, 1));
 
         // The reruns confirm s1 (missed again twice: 2/5, a majority miss) and clear n1.
@@ -1067,7 +1050,7 @@ mod tests {
         assert_eq!(reuse.available((0, PromptKind::Should, 0)), 0);
         assert_eq!(reuse.reused_runs(&p), 1);
         assert_eq!(Reuse::find(&p, &opts).reused_runs(&p), 0, "reuse off");
-        let d = p.describe_with(&reuse);
+        let d = p.describe(&reuse);
         assert!(d.starts_with("Running 1 runs (2 prompts × 1; 1 reused from the ledger)"), "{d}");
         let (warm, first, repeats) = phases(&p, &reuse);
         assert_eq!((warm.len(), first.len(), repeats.len()), (1, 0, 0));
@@ -1154,7 +1137,7 @@ mod tests {
         assert_eq!(reuse.reused_runs(&p), 2);
         let (warm, first, repeats) = phases(&p, &reuse);
         assert_eq!(warm.len() + first.len() + repeats.len(), 7);
-        assert!(p.check_budget_with(7, &reuse).is_ok() && p.check_budget_with(6, &reuse).is_err());
+        assert!(p.check_budget(7, &reuse).is_ok() && p.check_budget(6, &reuse).is_err());
     }
 
     #[test]
@@ -1165,11 +1148,11 @@ mod tests {
         let reuse = Reuse::from_records(&p, &keys, &[trigger_rec("should", true), trigger_rec("should", false)]);
         let first = reused_results(&p, &reuse, 0, 1);
         assert!(!first[0].outcome.as_ref().unwrap().triggered);
-        let (jobs, skipped, old) = confirm_jobs_with(&p, &first, 2, 0, 0, &reuse);
+        let (jobs, skipped, old) = confirm_jobs(&p, &first, 2, 0, 0, &reuse);
         assert_eq!((jobs.len(), skipped, old.len()), (1, 0, 1));
         assert!(old[0].reused && old[0].outcome.as_ref().unwrap().triggered);
         // No new runs left under the cap: the prompt is skipped and nothing is reused.
-        let (jobs, skipped, old) = confirm_jobs_with(&p, &first, 2, 1, 1, &reuse);
+        let (jobs, skipped, old) = confirm_jobs(&p, &first, 2, 1, 1, &reuse);
         assert_eq!((jobs.len(), skipped, old.len()), (0, 1, 0));
     }
 

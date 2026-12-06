@@ -125,7 +125,7 @@ assertions are written against canonical names regardless of which agent produce
   `Trace { meta, events, texts }`: `Event::{Call, Load, Listing, Api, Prompt, Compaction,
   Injected, MaxTurns}`, calls with `Outcome { status, decided_by, reason_code (refined by
   reasons::code), text }`. `derive.rs` holds what readers take from it (`usage`,
-  `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, ...);
+  `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, `dispatch_spend`: each main-log Agent call's subagent spend, ...);
   `Trace::tool_calls` is the assertions' view. Kiro gets `Trace::from_calls` (no outcomes).
 - **command/** — The one shell lexer: `Script::parse(cmd)` (quotes, escapes, heredoc bodies
   as data, `\` continuations, `;` `&&` `||` `|` `&`, subshells, `{ ...; }` groups, `$(...)` and
@@ -184,7 +184,7 @@ assertions are written against canonical names regardless of which agent produce
   `trigger.min_should` / `trigger.max_should_not` breaches.
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
   logs (skills listed/invoked, skill files opened); `session.rs` is the profile's view of a `Trace`; `attrib.rs`
-  tallies `attribute/`'s answers into rows (hot lines, reads, residency, edges, findings); `pprof.rs` writes
+  tallies `attribute/`'s answers into rows (hot lines, reads, residency, edges, findings, subagent dispatches); `pprof.rs` writes
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
   names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report

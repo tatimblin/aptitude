@@ -124,6 +124,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     if let Some(out) = &args.pprof {
         write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), found.as_ref(), scfg.chars_per_token, &scfg, out)?;
     }
+    let dispatches = attribution.as_ref().and_then(|a| render::Dispatches::of(a, &root, &skills));
     if args.json {
         let mut v = serde_json::to_value(&profile)?;
         if let Some(obj) = v.as_object_mut() {
@@ -132,6 +133,9 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
             }
             if let Some(f) = &found {
                 obj.insert("findings".into(), serde_json::to_value(f)?);
+            }
+            if let Some(d) = &dispatches {
+                obj.insert("dispatches".into(), serde_json::to_value(d)?);
             }
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -142,6 +146,9 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         print!("{}", render::files(&profile, &model));
     } else {
         print!("{}", render::text(&profile, found.as_ref()));
+        if let Some(d) = &dispatches {
+            print!("{}", d.text());
+        }
     }
     Ok(0)
 }

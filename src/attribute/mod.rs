@@ -92,6 +92,8 @@ pub struct InContext {
     pub view: HashMap<usize, usize>,
     /// Per skill dir: the most recent line a call was attributed to.
     pub hot: HashMap<PathBuf, Line>,
+    /// The doc version a read of the session last showed (a skill file, SKILL.md, ...).
+    pub last_read: Option<usize>,
 }
 
 impl InContext {
@@ -261,6 +263,58 @@ impl Attributor {
         matches!(name, "Glob" | "Grep").then(Prescription::default)
     }
 
+    /// A subagent dispatch (an `Agent`/`Task` call's `input`) against the lines of the
+    /// in-context skill docs (SKILL.md and skill files) of `cx`. A line scores 4 when it sets
+    /// `model:` and the call sets a model, 2 when it names the call's `subagent_type`, 1 for
+    /// `Task tool` / `Agent tool`, 1 for `description:` (frontmatter excluded). The unique
+    /// best line wins; a tie goes to the doc the session read last ([`InContext::last_read`])
+    /// when exactly one of its lines is tied, else, when the tied lines are all in one doc, to
+    /// the deepest heading enclosing them all; otherwise it stays a tie.
+    pub fn dispatch(&self, cx: &InContext, input: &Value) -> Match<Line> {
+        let model = input.get("model").and_then(Value::as_str).is_some_and(|m| !m.is_empty());
+        let ty = input.get("subagent_type").and_then(Value::as_str).filter(|t| !t.is_empty());
+        let mut cands: Vec<(u32, Line)> = Vec::new();
+        for &a in &cx.active {
+            let doc = &self.store.docs[a];
+            if !matches!(doc.kind, SourceKind::Skill | SourceKind::SkillFile) {
+                continue;
+            }
+            let lines = &doc.idx.lines;
+            let body = frontmatter_end(lines);
+            for (i, line) in lines.iter().enumerate().skip(body) {
+                let mut score = 0;
+                if model && line.trim_start().starts_with("model:") {
+                    score += 4;
+                }
+                if ty.is_some_and(|t| line.contains(t)) {
+                    score += 2;
+                }
+                if line.contains("Task tool") || line.contains("Agent tool") {
+                    score += 1;
+                }
+                if line.trim_start().starts_with("description:") {
+                    score += 1;
+                }
+                if score > 0 {
+                    cands.push((score, (a, i as u32 + 1)));
+                }
+            }
+        }
+        match unique_best(cands) {
+            Match::Tie(v) => {
+                let last: Vec<Line> = v.iter().copied().filter(|l| Some(l.0) == cx.last_read).collect();
+                if let [one] = last[..] {
+                    return Match::One(one);
+                }
+                match paths::common_heading(|a| &self.store.docs[a].idx, &v) {
+                    Some(h) => Match::One(h),
+                    None => Match::Tie(v),
+                }
+            }
+            m => m,
+        }
+    }
+
     /// The `needs-approval` finding that predicted Bash command `cmd` (`reason`: the denial
     /// text and code) landing on `lines` ([`ask::predicted_ask`] per doc, in line order):
     /// the line the finding is on (for a variable, where it is set), and the finding.
@@ -307,6 +361,14 @@ impl Attributor {
         };
         self.store.current(a, l).map(|c| (a, c))
     }
+}
+
+/// The index of the first line after a leading YAML frontmatter block (0 without one).
+fn frontmatter_end(lines: &[String]) -> usize {
+    if lines.first().map(|l| l.trim_end()) != Some("---") {
+        return 0;
+    }
+    lines.iter().skip(1).position(|l| l.trim_end() == "---").map_or(0, |i| i + 2)
 }
 
 /// The target path of a path tool, absolute (relative paths against `cwd`).

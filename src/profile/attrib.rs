@@ -8,6 +8,10 @@
 //! - residency: how many API calls each loaded file sat through after it entered context;
 //! - edges: which reference line led to a skill file being opened
 //!   ([`crate::attribute::Attributor::edge`]);
+//! - dispatches: each main-log `Agent`/`Task` call on the skill line that set it up
+//!   ([`crate::attribute::Attributor::dispatch`]), else on the one skill file the main agent
+//!   read in that turn (a file-level `(dispatch)` spot), with the models it asked for and ran
+//!   on and the tokens its subagent spent ([`crate::trace::Trace::dispatch_spend`]);
 //! - calls: per line, the failed calls (denied, errored) and the permission prompts the
 //!   user answered with an approval (`decided_by` `user_*`), with the sessions, commands and
 //!   reasons behind them: what `profile`'s findings list. One call is one entry, on its
@@ -26,11 +30,12 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::measure::{is_build_artifact, Context, PathMap};
-use super::session::{Call, Session};
+use super::session::{Call, Dispatch, Session};
 use crate::attribute::paths::{bash_reads, line_range};
 use crate::attribute::store::Place;
 use crate::attribute::versions::Via;
-use crate::attribute::{Attributor, InContext, Line, TextStore};
+use crate::attribute::{Attributor, InContext, Line, Match, TextStore};
+use crate::ledger::Usage;
 use crate::parser::ToolOutcome;
 use crate::steering::shell::AskKind;
 use crate::steering::SourceKind;
@@ -181,6 +186,113 @@ impl CallTally {
     }
 }
 
+/// Where a subagent dispatch landed in a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchAt {
+    /// A current line (1-based).
+    Line(u32),
+    /// A line of another version, off the current lines.
+    Off(OffLine),
+    /// No line matched; the file is the one skill file the main agent read in that turn.
+    File,
+}
+
+/// The requested model of a dispatch that set none.
+pub const INHERIT: &str = "(inherit)";
+/// The actual model of a dispatch with no subagent log tied to it.
+pub const NO_LOG: &str = "(no subagent log)";
+
+/// What dispatches that ran on one model spent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ModelSpend {
+    /// Dispatches.
+    pub dispatches: u64,
+    /// Raw tokens (every kind summed).
+    pub tokens: u64,
+    /// By kind.
+    pub usage: Usage,
+    /// API calls.
+    pub api_calls: u64,
+}
+
+impl ModelSpend {
+    fn add(&mut self, u: &Usage, api_calls: u64) {
+        self.dispatches += 1;
+        self.tokens += u.total();
+        self.usage.input += u.input;
+        self.usage.cache_read += u.cache_read;
+        self.usage.cache_write_5m += u.cache_write_5m;
+        self.usage.cache_write_1h += u.cache_write_1h;
+        self.usage.output += u.output;
+        self.api_calls += api_calls;
+    }
+}
+
+/// Subagent dispatches that landed on one spot (or on none).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchTally {
+    /// Dispatches.
+    pub calls: u64,
+    /// Sessions (log paths) with at least one.
+    pub sessions: BTreeSet<PathBuf>,
+    /// By requested model (the call's `model`; [`INHERIT`] when unset).
+    pub requested: BTreeMap<String, u64>,
+    /// By the model the subagent ran on ([`NO_LOG`] without a subagent log).
+    pub actual: BTreeMap<String, ModelSpend>,
+    /// `(actual model, subagent_type)` → raw tokens: the pprof samples.
+    #[serde(skip)]
+    pub samples: BTreeMap<(String, String), u64>,
+}
+
+impl DispatchTally {
+    fn add(&mut self, s: &Session, d: &Dispatch) {
+        self.calls += 1;
+        self.sessions.insert(s.path.clone());
+        *self.requested.entry(d.model.clone().unwrap_or_else(|| INHERIT.into())).or_default() += 1;
+        let actual = d.actual();
+        let (u, n) = d.spend.as_ref().map_or((Usage::default(), 0), |sp| (sp.usage, sp.api_calls));
+        self.actual.entry(actual.clone()).or_default().add(&u, n);
+        *self.samples.entry((actual, d.subagent_type.clone().unwrap_or_default())).or_default() += u.total();
+    }
+}
+
+impl Dispatch {
+    /// The model its subagent ran on, or [`NO_LOG`].
+    pub fn actual(&self) -> String {
+        self.spend.as_ref().and_then(|sp| sp.model.clone()).unwrap_or_else(|| NO_LOG.into())
+    }
+}
+
+/// One dispatch, where it landed: what `profile --json` lists per call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchCall {
+    /// The session's log.
+    pub session: PathBuf,
+    /// tool_use id.
+    pub id: String,
+    /// The call's `subagent_type`.
+    pub subagent_type: Option<String>,
+    /// The call's `description`.
+    pub description: Option<String>,
+    /// The call's `model`, or [`INHERIT`].
+    pub requested: String,
+    /// The model its subagent ran on, or [`NO_LOG`].
+    pub actual: String,
+    /// Raw tokens of its subagent (and the subagents that one started).
+    pub tokens: u64,
+    /// By kind.
+    pub usage: Usage,
+    /// API calls.
+    pub api_calls: u64,
+    /// Subagent logs rolled in.
+    pub agents: u32,
+    /// `(repo-relative path, spot)`, when it landed.
+    pub at: Option<(String, DispatchAt)>,
+    /// Lines tied for it (it landed nowhere).
+    pub tied: bool,
+}
+
 /// How long a loaded file stayed in context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Residency {
@@ -218,6 +330,14 @@ pub struct Attribution {
     pub failed_calls: u64,
     /// Calls the user approved at a permission prompt, attributed or not.
     pub prompted_calls: u64,
+    /// `(repo-relative path, spot)` → main-log subagent dispatches that landed there.
+    pub dispatches: BTreeMap<(String, DispatchAt), DispatchTally>,
+    /// Dispatches that landed nowhere (no line matched, or lines tied).
+    pub dispatches_unattributed: DispatchTally,
+    /// Of those, the dispatches where two or more lines tied.
+    pub dispatch_ties: u64,
+    /// Every main-log dispatch, in session then log order.
+    pub dispatch_calls: Vec<DispatchCall>,
 }
 
 
@@ -314,6 +434,9 @@ impl<'a> Profiler<'a> {
         if !matches!(doc.kind, SourceKind::Skill | SourceKind::SkillFile) {
             return;
         }
+        if !c.subagent {
+            cx.last_read = Some(i);
+        }
         if let Some((a, cur)) = self.attr.edge(cx, i, &form(&self.map, target, s)) {
             *out.edges.entry((self.attr.store.docs[a].key.clone(), cur, doc.key.clone())).or_insert(0) += 1;
         }
@@ -388,6 +511,9 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
     }
     loads.sort_by(|a, b| a.0.cmp(&b.0));
     let mut next_load = 0;
+    // Skill files (doc versions) the main agent read in the current turn.
+    let mut turn_reads: Vec<usize> = Vec::new();
+    let mut next_prompt = 0;
     let agent = |c: &Call| if c.subagent { "subagent" } else { "main" };
     let abs = |p: &str| match cwd {
         Some(cwd) if !p.starts_with('/') => format!("{}/{}", cwd.trim_end_matches('/'), p),
@@ -399,6 +525,15 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
             let (_, i, hash) = loads[next_load];
             p.attr.load(&mut cx, i, hash, &s.texts);
             next_load += 1;
+        }
+        while next_prompt < s.prompts.len() && s.prompts[next_prompt] <= c.ts {
+            turn_reads.clear();
+            next_prompt += 1;
+        }
+        if !c.subagent && matches!(c.name.as_str(), "Agent" | "Task") {
+            if let Some(d) = s.dispatches.iter().find(|d| d.id == c.id) {
+                dispatch(p, &cx, &turn_reads, s, d, out);
+            }
         }
         let failed = matches!(c.outcome, Some(ToolOutcome::Denied) | Some(ToolOutcome::Error));
         let prompted = c.decided_by.is_some_and(|d| d.is_user_approval());
@@ -458,6 +593,9 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                         let i = p.attr.read_view(&mut cx, base, shown, s.start());
                         let range = read_range(c, p.attr.store.docs[i].idx.lines.len());
                         p.read(&mut cx, out, s, c, i, range, &t);
+                        if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
+                            turn_reads.push(i);
+                        }
                     }
                 }
             } else if c.name == "Bash" {
@@ -468,6 +606,9 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                         let i = p.attr.view_of(&mut cx, base, s.start());
                         let range = line_range(off, lim, p.attr.store.docs[i].idx.lines.len());
                         p.read(&mut cx, out, s, c, i, range, &t);
+                        if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
+                            turn_reads.push(i);
+                        }
                     }
                 }
             }
@@ -503,6 +644,58 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
             }
         }
     }
+}
+
+/// Dispatch `d` of session `s` (`cx`: the docs in context at it; `turn_reads`: the skill
+/// files the main agent read in its turn): on its line ([`Attributor::dispatch`]), else on
+/// the one skill file read in the turn, else unattributed.
+fn dispatch(p: &Profiler, cx: &InContext, turn_reads: &[usize], s: &Session, d: &Dispatch, out: &mut Attribution) {
+    let store = &p.attr.store;
+    let input = serde_json::json!({ "model": d.model, "subagent_type": d.subagent_type });
+    let m = p.attr.dispatch(cx, &input);
+    let at = match &m {
+        Match::One((a, l)) => Some((
+            store.docs[*a].key.clone(),
+            match store.place(*a, *l) {
+                Place::Line(cur, _) => DispatchAt::Line(cur),
+                Place::Removed { heading, .. } => DispatchAt::Off(OffLine::Removed(heading.map(|h| h.0))),
+                Place::Older => DispatchAt::Off(OffLine::Older),
+            },
+        )),
+        Match::None => {
+            let mut keys: Vec<&str> = turn_reads.iter().map(|&i| store.docs[i].key.as_str()).collect();
+            keys.sort();
+            keys.dedup();
+            match keys[..] {
+                [one] => Some((one.to_string(), DispatchAt::File)),
+                _ => None,
+            }
+        }
+        Match::Tie(_) => None,
+    };
+    let tied = matches!(m, Match::Tie(_));
+    match &at {
+        Some(k) => out.dispatches.entry(k.clone()).or_default().add(s, d),
+        None => {
+            out.dispatches_unattributed.add(s, d);
+            out.dispatch_ties += u64::from(tied);
+        }
+    }
+    let (usage, api_calls, agents) = d.spend.as_ref().map_or((Usage::default(), 0, 0), |sp| (sp.usage, sp.api_calls, sp.agents));
+    out.dispatch_calls.push(DispatchCall {
+        session: s.path.clone(),
+        id: d.id.clone(),
+        subagent_type: d.subagent_type.clone(),
+        description: d.description.clone(),
+        requested: d.model.clone().unwrap_or_else(|| INHERIT.into()),
+        actual: d.actual(),
+        tokens: usage.total(),
+        usage,
+        api_calls,
+        agents,
+        at,
+        tied,
+    });
 }
 
 /// Where a line landed, as a findings row's [`Spot`], and how its version was known.
@@ -610,8 +803,71 @@ mod tests {
             self.push(json!({"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}));
         }
         fn session(&self) -> Session {
-            Session::from_trace(&crate::trace::decode_claude(&self.lines.join("\n"), Some(&[])), Path::new("s.jsonl"), Origin::Run, 4.0)
+            self.session_with(&[])
         }
+        fn session_with(&self, subs: &[crate::trace::SubagentLog]) -> Session {
+            let t = crate::trace::decode_claude(&self.lines.join("\n"), Some(subs));
+            Session::from_trace(&t, Path::new("s.jsonl"), Origin::Run, 4.0)
+        }
+    }
+
+    /// A subagent log started by main-log call `call`: one API call on `model` with `input`
+    /// uncached and 1 output token.
+    fn subagent(id: &str, call: &str, model: &str, input: u64) -> crate::trace::SubagentLog {
+        let line = json!({"type":"assistant","message":{"id":format!("msg-{id}"),"model":model,"usage":{"input_tokens":input,"output_tokens":1}}});
+        crate::trace::SubagentLog { id: id.into(), tool_use_id: Some(call.into()), text: format!("{line}\n"), ..Default::default() }
+    }
+
+    const DISPATCH_SKILL: &str = "---\nname: foo\ndescription: reviews\n---\n# Foo\n\nDispatch a `general-purpose` subagent with [t.md](t.md).\n";
+    /// Line 4: the dispatch header, 5: `description:`, 6: `model:`.
+    const TEMPLATE: &str = "# T\n\n```\nSubagent (general-purpose):\n  description: \"Review\"\n  model: [MODEL]\n```\n";
+
+    fn dispatch_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        repo_with(&[("skills/foo/SKILL.md", DISPATCH_SKILL), ("skills/foo/t.md", TEMPLATE), ("skills/foo/plain.md", "# Plain\n\nReview it.\n")])
+    }
+
+    #[test]
+    fn a_dispatch_lands_on_the_template_line_that_set_it_up() {
+        let (_d, root) = dispatch_repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        l.call("r1", "Read", json!({"file_path":format!("{r}/skills/foo/t.md")}), "ok", "");
+        // With a model: the `model:` line. Without: the header and SKILL.md tie on
+        // `general-purpose`; the template, read last, wins.
+        l.call("a1", "Agent", json!({"subagent_type":"general-purpose","model":"sonnet","prompt":"p"}), "ok", "done");
+        l.call("a2", "Agent", json!({"subagent_type":"general-purpose","prompt":"p"}), "ok", "done");
+        let subs = [subagent("x1", "a1", "claude-sonnet-5-5", 100), subagent("x2", "a2", "claude-opus-5-5", 300)];
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session_with(&subs)]));
+        let t = "skills/foo/t.md".to_string();
+        let b = &a.dispatches[&(t.clone(), DispatchAt::Line(6))];
+        assert_eq!((b.calls, &b.requested), (1, &BTreeMap::from([("sonnet".to_string(), 1)])));
+        assert_eq!(b.actual["claude-sonnet-5-5"].tokens, 101);
+        assert_eq!(b.samples, BTreeMap::from([(("claude-sonnet-5-5".to_string(), "general-purpose".to_string()), 101)]));
+        let a_like = &a.dispatches[&(t, DispatchAt::Line(4))];
+        assert_eq!((a_like.requested.keys().next().unwrap().as_str(), a_like.actual["claude-opus-5-5"].tokens), (INHERIT, 301));
+        assert_eq!((a.dispatch_calls.len(), a.dispatches_unattributed.calls), (2, 0));
+    }
+
+    #[test]
+    fn a_dispatch_no_line_names_lands_on_the_one_file_read_in_its_turn_or_nowhere() {
+        let (_d, root) = dispatch_repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        l.call("r1", "Read", json!({"file_path":format!("{r}/skills/foo/plain.md")}), "ok", "");
+        l.call("a1", "Agent", json!({"prompt":"p"}), "ok", "done");
+        // A new turn: no skill file read in it.
+        l.prompt("again");
+        l.call("a2", "Agent", json!({"prompt":"p"}), "ok", "done");
+        // No subagent log for a2.
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session_with(&[subagent("x1", "a1", "claude-opus-5-5", 9)])]));
+        let f = &a.dispatches[&("skills/foo/plain.md".to_string(), DispatchAt::File)];
+        assert_eq!((f.calls, f.actual["claude-opus-5-5"].tokens), (1, 10));
+        let u = &a.dispatches_unattributed;
+        assert_eq!((u.calls, a.dispatch_ties, u.actual[NO_LOG].tokens), (1, 0, 0));
+        let calls: Vec<(&str, bool)> = a.dispatch_calls.iter().map(|c| (c.id.as_str(), c.at.is_some())).collect();
+        assert_eq!(calls, [("a1", true), ("a2", false)]);
     }
 
     fn hits(a: &Attribution, path: &str, line: u32) -> LineHits {

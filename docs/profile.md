@@ -265,8 +265,11 @@ unused ones are zero.
 | `prompts` | count | of the traced calls, those the user approved at a permission prompt (`decided_by` `user_once`, `user_session`, `user_permanent`). |
 | `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
 | `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
+| `subagent_tokens` | tokens | raw tokens (every kind summed, no price weights) the subagent of a main-session `Agent`/`Task` call spent, with the subagents it started rolled in; on a `subagent model:<id>` leaf under the line that set the dispatch up (see Subagent dispatches). `tokens` never includes them. |
 
 `actions`/`denials`/`errors`/`reads`/`prompts` carry a string label `agent` (`main` or `subagent`).
+`subagent_tokens` carries `subagent_model` (the model the subagent ran on) and, when the call
+set one, `subagent_type`; they are sample labels, not group labels (not in `--pprof-split`).
 A call is attributed only when one line is its unique best match; the rest are counted, not
 placed.
 
@@ -277,6 +280,41 @@ when no session group used the file.
 
 `effect` 0 means "tested, no change", and `-top` hides zero values. To list every tested
 item, 0 included, with its runs: `go tool pprof -traces -sample_index=effect -tagfocus=n=1: profile.pb.gz`.
+
+### Subagent dispatches
+
+Each `Agent`/`Task` call of the main session is a dispatch. Its spend is its subagent's API
+calls (`<session>/subagents/agent-<id>.jsonl`, tied to the call by the meta's `toolUseId`,
+else by the main log's result line naming `toolUseResult.agentId`), once per message, with
+subagents it started (`parentAgentId`, any depth) rolled in; messages a log repeats from its
+parent's log and `<synthetic>` messages are left out. The model is the first real
+`message.model` of the subagent's own log. Subagents' own dispatches are never separate rows.
+
+A dispatch lands on the line of an in-context skill doc (SKILL.md, or a skill file once read)
+that set it up: a line scores 4 for `model:` when the call sets a model, 2 for naming the
+call's `subagent_type`, 1 for `Task tool` / `Agent tool`, 1 for `description:` (frontmatter
+excluded). The unique best line wins; a tie goes to the doc the main agent read last when one
+of its lines is tied, else (all tied lines in one doc) to the heading enclosing them all.
+With no match it lands on the file (`(dispatch)` frame) when the main agent read exactly one
+skill file in that turn; otherwise it is unattributed. The stack ends in a
+`subagent model:<id>` leaf at the line:
+
+```
+skill:requesting-code-review › SKILL.md › … › → code-reviewer.md › code-reviewer.md › … › Subagent (general-purpose): › subagent model:claude-sonnet-5-5
+(unattributed dispatch) › subagent model:claude-opus-5-5
+```
+
+```
+go tool pprof -http=: -sample_index=subagent_tokens profile.pb.gz
+go tool pprof -top -lines -sample_index=subagent_tokens profile.pb.gz   # which line, which model
+go tool pprof -http=: -sample_index=subagent_tokens -tagroot=subagent_model profile.pb.gz
+```
+
+The text report lists them in a `subagent dispatches` section (skill, `file:line`, requested
+model, `(inherit)` when unset, the model it ran on, subagent tokens), and `--json` as
+`dispatches`: `rows` (per spot and model), `unattributed`, `ties`, and `calls` (every
+dispatch with its session, tool_use id, `requested`, `actual`, `tokens`, `usage` by kind,
+`api_calls`, `agents` and `at`).
 
 ### Labels
 

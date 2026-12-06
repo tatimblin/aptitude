@@ -3,7 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use super::attrib::Attribution;
+use std::path::Path;
+
+use super::attrib::{Attribution, DispatchAt, DispatchCall, DispatchTally, ModelSpend, OffLine};
+use crate::fmt::{thousands, truncate_chars};
+use crate::steering::SkillDir;
 use super::measure::{is_build_artifact, kind_str, load_str, Profile, SkillRow, SourceRow};
 use crate::steering::SteeringModel;
 
@@ -330,4 +334,128 @@ fn used(p: &Profile, skill: Option<&str>, path: &str, is_skill_md: bool) -> Stri
         .and_then(|f| f.files.iter().find(|r| r.path == path))
         .map_or(0, |r| r.opened);
     format!("opened in {opened}/{invocations} invocations")
+}
+
+/// One spot that subagent dispatches landed on, for one actual model.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchRow {
+    /// Repo-relative path of the file.
+    pub path: String,
+    /// The skill that owns it.
+    pub skill: Option<String>,
+    /// Where in the file.
+    pub at: DispatchAt,
+    /// The current text of the line (trimmed), for a line.
+    pub text: Option<String>,
+    /// By requested model ([`super::attrib::INHERIT`] when unset).
+    pub requested: BTreeMap<String, u64>,
+    /// The model the subagents ran on.
+    pub actual: String,
+    /// Sessions with at least one.
+    pub sessions: usize,
+    /// What they spent.
+    pub spend: ModelSpend,
+}
+
+/// The `dispatches` section: main-session subagent dispatches by the line that set them up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Dispatches {
+    /// Per (spot, actual model), by spot.
+    pub rows: Vec<DispatchRow>,
+    /// Dispatches that landed nowhere.
+    pub unattributed: DispatchTally,
+    /// Of those, the ones where lines tied.
+    pub ties: u64,
+    /// Every dispatch.
+    pub calls: Vec<DispatchCall>,
+}
+
+impl Dispatches {
+    /// The section of `a` (`None` without dispatches); `root`: the repo, for line texts.
+    pub fn of(a: &Attribution, root: &Path, skills: &[SkillDir]) -> Option<Self> {
+        if a.dispatch_calls.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for ((path, at), t) in &a.dispatches {
+            let skill = skills.iter().find(|s| Path::new(path).starts_with(&s.dir)).map(|s| s.name.clone());
+            let text = match at {
+                DispatchAt::Line(l) => std::fs::read_to_string(root.join(path))
+                    .ok()
+                    .and_then(|f| f.lines().nth((*l as usize).saturating_sub(1)).map(|l| l.trim().to_string())),
+                _ => None,
+            };
+            for (actual, spend) in &t.actual {
+                let here: Vec<&DispatchCall> = a
+                    .dispatch_calls
+                    .iter()
+                    .filter(|c| c.at.as_ref().is_some_and(|(p, x)| p == path && x == at) && &c.actual == actual)
+                    .collect();
+                let mut requested: BTreeMap<String, u64> = BTreeMap::new();
+                for c in &here {
+                    *requested.entry(c.requested.clone()).or_default() += 1;
+                }
+                let sessions = here.iter().map(|c| &c.session).collect::<std::collections::BTreeSet<_>>().len();
+                rows.push(DispatchRow {
+                    path: path.clone(),
+                    skill: skill.clone(),
+                    at: *at,
+                    text: text.clone(),
+                    requested,
+                    actual: actual.clone(),
+                    sessions,
+                    spend: spend.clone(),
+                });
+            }
+        }
+        Some(Dispatches { rows, unattributed: a.dispatches_unattributed.clone(), ties: a.dispatch_ties, calls: a.dispatch_calls.clone() })
+    }
+
+    /// The text section.
+    pub fn text(&self) -> String {
+        let mut o = format!(
+            "\nsubagent dispatches ({}: the main session's Agent/Task calls, on the skill line that set each up; tokens: what its subagent spent, raw)\n",
+            self.calls.len()
+        );
+        let list = |m: &BTreeMap<String, u64>| m.iter().map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ");
+        let mut rows = vec![["skill", "where", "dispatches", "requested", "ran on", "subagent tokens", "line"].map(String::from).to_vec()];
+        for r in &self.rows {
+            let file = match &r.skill {
+                Some(_) => Path::new(&r.path).file_name().map_or(r.path.clone(), |f| f.to_string_lossy().into_owned()),
+                None => r.path.clone(),
+            };
+            let at = match r.at {
+                DispatchAt::Line(l) => format!("{file}:{l}"),
+                DispatchAt::File => format!("{file} (no line)"),
+                DispatchAt::Off(OffLine::Removed(Some(h))) => format!("{file}: removed line under :{h}"),
+                DispatchAt::Off(OffLine::Removed(None)) => format!("{file}: removed line"),
+                DispatchAt::Off(OffLine::Older) => format!("{file}: older version"),
+            };
+            rows.push(vec![
+                r.skill.clone().unwrap_or_else(|| "-".into()),
+                at,
+                r.spend.dispatches.to_string(),
+                list(&r.requested),
+                r.actual.clone(),
+                thousands(r.spend.tokens),
+                r.text.as_deref().map(|t| truncate_chars(t, 50)).unwrap_or_default(),
+            ]);
+        }
+        if self.rows.is_empty() {
+            o.push_str("  none landed on a skill file\n");
+        } else {
+            o.push_str(&table(&rows, &[1, 3, 4], 6, "  "));
+        }
+        let u = &self.unattributed;
+        if u.calls > 0 {
+            let actual = u
+                .actual
+                .iter()
+                .map(|(k, s)| format!("{k} ({}, {} tokens)", s.dispatches, thousands(s.tokens)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            o.push_str(&format!("  unattributed: {} ({} ties); requested {}; ran on {actual}\n", u.calls, self.ties, list(&u.requested)));
+        }
+        o
+    }
 }

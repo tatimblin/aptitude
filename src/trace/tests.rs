@@ -275,3 +275,55 @@ fn a_slash_command_skill_is_a_skill_call_with_its_injected_body() {
     assert!(t.events.iter().any(|e| matches!(e, Event::Injected { source, .. } if source == "slash:u2")));
     assert_eq!(t.events.iter().filter(|e| matches!(e, Event::Prompt { .. })).count(), 2);
 }
+
+#[test]
+fn dispatch_spend_ties_subagent_logs_to_their_main_log_call() {
+    let t = read("claude-2.1.332/subagents/22222222-0000-4000-8000-000000000002.jsonl");
+    let spend = t.dispatch_spend();
+    // a1 (meta toolUseId) and a2 (nested under a1) roll into the main log's Agent call; a3
+    // (no toolUseId, no result naming it) is tied to no call.
+    assert_eq!(spend.keys().collect::<Vec<_>>(), ["toolu_main_agent"]);
+    let s = &spend["toolu_main_agent"];
+    assert_eq!((s.agents, s.api_calls, s.model.as_deref()), (2, 4, Some("claude-opus-5-5")));
+    assert_eq!(t.agent_results.get("a1000000000000001").map(String::as_str), Some("toolu_main_agent"));
+    let a2 = t.subagents.iter().find(|s| s.id == "a2000000000000002").unwrap();
+    assert_eq!((a2.depth, a2.parent_id.as_deref()), (2, Some("a1000000000000001")));
+}
+
+#[test]
+fn dispatch_spend_skips_messages_repeated_from_the_parent_and_synthetic_ones() {
+    let msg = |id: &str, model: &str, input: u64| {
+        line(json!({"type":"assistant","message":{"id":id,"model":model,"usage":{"input_tokens":input,"output_tokens":1,
+            "cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}}))
+    };
+    let agent = |uuid: &str, id: &str| tool_use(uuid, id, "Agent", json!({"description":"d","prompt":"p","model":"sonnet"}));
+    // The main log: an Agent call whose result names subagent s1 (s1's meta has no toolUseId).
+    let main = msg("m1", "claude-opus-5-5", 100)
+        + &agent("u1", "call")
+        + &line(json!({"type":"user","uuid":"u2","toolUseResult":{"agentId":"s1"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"call","content":"done"}]}}));
+    // s1 repeats the parent's m1, spends m2, has a synthetic message, and starts s2.
+    let s1 = msg("m1", "claude-opus-5-5", 100) + &msg("m2", "claude-sonnet-5-5", 20) + &msg("m3", "<synthetic>", 7) + &agent("u3", "s1-call");
+    // s2 (depth 2) repeats s1's m2 and spends m4.
+    let s2 = msg("m2", "claude-sonnet-5-5", 20) + &msg("m4", "claude-sonnet-5-5", 30);
+    let subs = [
+        SubagentLog { id: "s1".into(), model: Some("sonnet".into()), text: s1, ..Default::default() },
+        SubagentLog {
+            id: "s2".into(),
+            depth: Some(2),
+            parent_id: Some("s1".into()),
+            tool_use_id: Some("s1-call".into()),
+            text: s2,
+            ..Default::default()
+        },
+    ];
+    let t = decode_claude(&main, Some(&subs));
+    let spend = t.dispatch_spend();
+    let s = &spend["call"];
+    // m2, s1's Agent call and m4; the model is s1's first own one, not the meta's alias.
+    assert_eq!((s.agents, s.api_calls, s.model.as_deref()), (2, 3, Some("claude-sonnet-5-5")));
+    let u = s.usage;
+    assert_eq!((u.input, u.output, u.cache_write_5m, u.cache_write_1h), (50, 2, 8, 12));
+    // s1's own Agent call is not a dispatch of the main session.
+    assert!(!spend.contains_key("s1-call"));
+}

@@ -190,32 +190,44 @@ aptitude profile [path] --base <ref> --annotate[=text|md|svg] \
   attributed against `<ref>`'s tree. Without it the column is empty.
 - `--sessions` (or the repo's default logs, like the rest of `profile`): sessions on the
   working tree's steering (the **after** column), attributed against the working tree.
-- Output goes to stdout: `text` (the default), `md` or `svg`. Not with `--json` or `--files`.
+- Output goes to stdout: `text` (the default), `md`, `svg`, or JSON with `--json`
+  (`--annotate --json`; `--annotate=md --json` is an error). Not with `--files`.
 
-Each changed hunk shows with 2 lines of context, plus every unchanged line a dispatch landed
+Each changed hunk shows with 2 lines of context, plus every unchanged line something landed
 on in either arm; the lines between collapse to `⋮ N unchanged lines`. Each line carries
-the [subagent dispatches](#subagent-dispatches) attributed to it in each arm, grouped as
-`N× <requested> → <model family it ran on>`: `10× not set → opus` (the call set no model),
-`5× model: sonnet` (it set one and ran on it), `model: sonnet → opus` (it set one and ran on
-another). The before column is numbered by the old text, the after column by the new.
+what was attributed to it in each arm:
 
-An added line with dispatches is a hit; the other added lines of that block show
-`↑ same block`. A block whose added lines have nothing attributed after is **untraced**:
-no dispatch was placed on it. That is not "ineffective": a dispatch lands on the one line
-that best names it (a `model:` line, the `subagent_type`), and a paragraph of prose can work
-through another line. Dispatches that landed on no line go in a note under the file when
-their session had only that changed file in context, else under the whole annotation, as do
-dispatches on files outside the diff.
+- the [subagent dispatches](#subagent-dispatches), grouped as `N× <requested> → <model
+  family it ran on>`: `10× not set → opus` (the call set no model), `5× model: sonnet` (it
+  set one and ran on it), `model: sonnet → opus` (it set one and ran on another);
+- the tool calls traced to the line (its hot-line hits, main agent and subagents), grouped
+  by tool and short shape: `12× Bash: git diff` (a Bash part's command and subcommand, or
+  the script it runs: `ab.sh`, `local_routine.py add`), `2× Read: skills/x/t.md` (a path
+  tool's repo-relative target). A compound command counts once per line its parts land on.
 
-The header: dispatches that set a model (before → after, of all dispatches), changed blocks
-with dispatches attributed after (blocks with added text), after-dispatches on changed
-lines, and dispatches on no line per arm. Per file: sessions with it in context (loaded,
-invoked or opened) per arm.
+Dispatches come first, then tool calls, most first. The before column is numbered by the
+old text, the after column by the new.
+
+An added line with dispatches or tool calls is a hit; the other added lines of that block
+show `↑ same block`. A block whose added lines have nothing attributed after is
+**untraced**: no dispatch or tool call was placed on it. That is not "ineffective": a call
+lands on the one line that best names it (a `model:` line, the `subagent_type`, the
+command), and a paragraph of prose can work through another line. Dispatches that landed on
+no line go in a note under the file when their session had only that changed file in
+context, else under the whole annotation, as do dispatches on files outside the diff. Tool
+calls on no line are not noted (most calls name no steering line).
+
+The header: sessions, dispatches and tool calls traced to a steering line (anywhere in the
+repo) per arm; dispatches that set a model (before → after, of all dispatches); changed
+blocks with anything attributed after (blocks with added text); after-dispatches and after
+tool calls on changed lines (a call counted once however many changed lines it hit); and
+dispatches on no line per arm. Per file: sessions with it in context (loaded, invoked or
+opened) per arm.
 
 ```
-steering diff HEAD (d4b6d3b) → working tree · subagent dispatches: 25 in 15 sessions before, 25 in 15 after
+steering diff HEAD (d4b6d3b) → working tree · 15 sessions before, 15 after · subagent dispatches: 25 before, 25 after · tool calls on a steering line: 41 before, 39 after
 dispatches that set a model: 0/25 before → 25/25 after
-changed blocks with dispatches attributed after: 1 of 2 · after-dispatches on changed lines: 10/25
+changed blocks with anything attributed after: 1 of 2 · on changed lines after: 10/25 dispatches, 0/39 tool calls
 dispatches on no line: 0 before, 3 after
 
 skills/requesting-code-review/code-reviewer.md   in context: before 10/15 sessions, after 10/15
@@ -224,18 +236,65 @@ before              after                              old  new
 .                   .                                    9    9     description: "Review code changes"
 .                   5× model: opus, 5× model: sonnet         10 +   model: [MODEL — REQUIRED: choose per ...
 .                   ↑ same block                             11 +          Model Selection; an omitted model ...
+                                                                  ⋮ 17 unchanged lines
+9× Bash: git diff   12× Bash: git diff                  29   32       git diff --stat [BASE_SHA]..[HEAD_SHA]
 ```
 
 `md` is the same as a fenced `diff` block per file (GitHub colours it), with annotation
 lines under the line they belong to: `# before: …` and `! after: …`, and one
 `! after: untraced — …` after an untraced block. The fence is longer than any backtick run
 in the file. `svg` is a self-contained figure (no scripts, no fonts fetched): before and
-after chips per line, colour = the model family it ran on (opus `#6a4ce2`, sonnet `#257de0`,
-haiku `#008a17`), solid when the call set a model, dashed outline when it did not; a gutter
-bar per line (green: added line with dispatches, amber: untraced, grey: unchanged line with
-dispatches); header figures and a legend. All three are deterministic.
+after chips per line. Dispatch chips: colour = the model family it ran on (opus `#6a4ce2`,
+sonnet `#257de0`, haiku `#008a17`), solid when the call set a model, dashed outline when it
+did not. Tool-call chips: grey outline, square corners; at most 3 per cell, then `+N more`
+(text, md and JSON list them all). A gutter bar per line (green: added line with something
+attributed, amber: untraced, grey: unchanged line with something attributed); header
+figures and a legend. All four forms are deterministic.
 
-Tool-call hits (hot lines) are not annotated yet: only dispatches.
+### JSON
+
+`--annotate --json` prints the same content:
+
+```json
+{
+  "base": "HEAD (d4b6d3b)",
+  "summary": {
+    "sessions": {"before": 15, "after": 15},
+    "dispatches": {"before": 25, "after": 25},
+    "dispatches_set_model": {"before": 0, "after": 25},
+    "dispatches_on_no_line": {"before": 0, "after": 3},
+    "tool_calls_on_steering": {"before": 41, "after": 39},
+    "changed_blocks": 2,
+    "changed_blocks_hit": 1,
+    "after_on_changed_lines": {"dispatches": 10, "tool_calls": 0}
+  },
+  "files": [{
+    "path": "skills/requesting-code-review/code-reviewer.md",
+    "in_context": {"before": 10, "after": 10},
+    "lines": [
+      {"kind": "context", "old": 8, "new": 8, "text": "Subagent (general-purpose):", "mark": "attributed",
+       "before": {"dispatches": [{"n": 10, "requested": null, "ran": "opus", "label": "not set → opus"}], "tool_calls": []},
+       "after": {"dispatches": [], "tool_calls": []}},
+      {"kind": "added", "old": null, "new": 10, "text": "  model: [MODEL — REQUIRED: …", "mark": "hit",
+       "before": {"dispatches": [], "tool_calls": []},
+       "after": {"dispatches": [{"n": 5, "requested": "opus", "ran": "opus", "label": "model: opus"}, …], "tool_calls": []}},
+      {"kind": "gap", "lines": 17},
+      {"kind": "context", "old": 29, "new": 32, "text": "    git diff --stat [BASE_SHA]..[HEAD_SHA]", "mark": "attributed",
+       "before": {"dispatches": [], "tool_calls": [{"n": 9, "tool": "Bash", "shape": "git diff", "label": "Bash: git diff"}]},
+       "after": {"dispatches": [], "tool_calls": [{"n": 12, "tool": "Bash", "shape": "git diff", "label": "Bash: git diff"}]}}
+    ],
+    "notes": []
+  }],
+  "notes": [{"arm": "after", "what": "on CLAUDE.md:2, outside the diff", "dispatches": […]}]
+}
+```
+
+A line's `kind` is `added`, `removed`, `context` or `gap` (`lines`: unchanged lines
+skipped); `old` / `new` are null on the side a line is absent from. `mark` is `hit` (added,
+something attributed after), `same_block`, `untraced`, `attributed` (an unchanged or
+removed line with something in either arm) or null. `requested` is null when the call set
+no model; `ran` is the model family (`no log` without a subagent log). `in_context` is null
+for an arm with no sessions.
 
 ## pprof
 

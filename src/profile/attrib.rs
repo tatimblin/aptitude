@@ -302,6 +302,27 @@ pub struct DispatchCall {
     pub tied: bool,
 }
 
+/// One tool call on a current steering line (a hot line): what `profile --annotate` lists
+/// per line. A call whose parts land on several lines has one entry per line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CallHit {
+    /// The session's log.
+    pub session: PathBuf,
+    /// tool_use id.
+    pub id: String,
+    /// Canonical tool name (`Bash`, `Read`, ...).
+    pub tool: String,
+    /// What it ran, short: a Bash part's command and subcommand (`npm test`,
+    /// [`crate::attribute::command::part_shape`]), a path tool's repo-relative target.
+    pub shape: String,
+    /// Made by a subagent.
+    pub subagent: bool,
+    /// Repo-relative steering path.
+    pub path: String,
+    /// 1-based current line.
+    pub line: u32,
+}
+
 /// How long a loaded file stayed in context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Residency {
@@ -347,6 +368,8 @@ pub struct Attribution {
     pub dispatch_ties: u64,
     /// Every main-log dispatch, in session then log order.
     pub dispatch_calls: Vec<DispatchCall>,
+    /// Every tool call that landed on a current line, per line, in session then log order.
+    pub call_hits: Vec<CallHit>,
 }
 
 
@@ -556,6 +579,29 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
             if hot_now.is_empty() {
                 out.unattributed += 1;
                 out.ties += u64::from(m.tied());
+            }
+            let first = out.call_hits.len();
+            for part in &m.parts {
+                let Match::One((a, l)) = part.found else { continue };
+                let Place::Line(line, _) = p.attr.store.place(a, l) else { continue };
+                let shape = if c.name == "Bash" {
+                    crate::attribute::command::part_shape(&part.part)
+                } else {
+                    form(&p.map, &part.part, s)
+                };
+                let path = &p.attr.store.docs[a].key;
+                if out.call_hits[first..].iter().any(|h| h.line == line && &h.path == path && h.shape == shape) {
+                    continue;
+                }
+                out.call_hits.push(CallHit {
+                    session: s.path.clone(),
+                    id: c.id.clone(),
+                    tool: c.name.clone(),
+                    shape,
+                    subagent: c.subagent,
+                    path: path.clone(),
+                    line,
+                });
             }
         }
         for &(a, l) in &hot_now {

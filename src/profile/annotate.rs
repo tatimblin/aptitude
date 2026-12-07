@@ -2,25 +2,28 @@
 //!
 //! The steering files changed since a base ref, as diff hunks (with [`CONTEXT`] lines of
 //! context), and on each line what the agent did there before and after the change: the
-//! subagent dispatches attributed to it (`10× not set → opus`, `5× model: sonnet`). The
-//! "before" sessions are attributed against the base ref's text, the "after" sessions
-//! against the working tree's; this module only lines the two up on the diff.
+//! subagent dispatches attributed to it (`10× not set → opus`, `5× model: sonnet`) and the
+//! tool calls (hot lines: `3× Bash: npm test`). The "before" sessions are attributed against
+//! the base ref's text, the "after" sessions against the working tree's; this module only
+//! lines the two up on the diff.
 //!
-//! Unchanged lines show only when a dispatch landed on them in either arm (the gaps collapse
+//! Unchanged lines show only when something landed on them in either arm (the gaps collapse
 //! to `⋮ N unchanged lines`). An added line in a block with nothing attributed after is
-//! *untraced*: no dispatch was placed on it. That is not "ineffective": attribution places
-//! a dispatch on the one line that best names it, and the change may have worked through
-//! another line.
+//! *untraced*: no dispatch or tool call was placed on it. That is not "ineffective":
+//! attribution places a call on the one line that best names it, and the change may have
+//! worked through another line.
 //!
-//! Three renderings, all deterministic: [`Annotation::text`] (terminal), [`Annotation::md`]
-//! (a fenced `diff` block GitHub renders, annotation lines `# before …` / `! after …`), and
-//! [`Annotation::svg`] (a self-contained figure).
+//! Four renderings, all deterministic: [`Annotation::text`] (terminal), [`Annotation::md`]
+//! (a fenced `diff` block GitHub renders, annotation lines `# before …` / `! after …`),
+//! [`Annotation::svg`] (a self-contained figure) and [`Annotation::json`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::attrib::{DispatchAt, DispatchCall, INHERIT, NO_LOG};
+use serde_json::{json, Value};
+
+use super::attrib::{Attribution, CallHit, DispatchAt, DispatchCall, INHERIT, NO_LOG};
 use crate::attribute::versions::line_map;
 
 /// Lines of context kept around each change.
@@ -43,6 +46,10 @@ pub struct FileDiff {
 pub struct ArmInput {
     /// Every main-log dispatch, where it landed ([`super::attrib::Attribution::dispatch_calls`]).
     pub calls: Vec<DispatchCall>,
+    /// Every tool call on a current line ([`super::attrib::Attribution::call_hits`]).
+    pub hits: Vec<CallHit>,
+    /// Tool calls traced to a steering line at all (current or not).
+    pub traced: usize,
     /// Sessions read.
     pub sessions: usize,
     /// Session log → the repo-relative steering paths it had in context (loaded, invoked
@@ -51,6 +58,12 @@ pub struct ArmInput {
 }
 
 impl ArmInput {
+    /// An arm from its attribution.
+    pub fn of(a: Attribution, sessions: usize, in_context: BTreeMap<PathBuf, BTreeSet<String>>) -> Self {
+        let traced = a.considered.saturating_sub(a.unattributed) as usize;
+        ArmInput { calls: a.dispatch_calls, hits: a.call_hits, traced, sessions, in_context }
+    }
+
     /// Sessions that had `path` in context.
     fn sessions_with(&self, path: &str) -> usize {
         self.in_context.values().filter(|s| s.contains(path)).count()
@@ -58,8 +71,7 @@ impl ArmInput {
 }
 
 /// Which arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Arm {
     /// Sessions on the base ref's steering.
     Before,
@@ -77,7 +89,7 @@ impl Arm {
 }
 
 /// Dispatches with one requested model that ran on one model family.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chip {
     /// Dispatches.
     pub n: u64,
@@ -133,9 +145,77 @@ fn chips_text(cs: &[Chip]) -> String {
     cs.iter().map(Chip::text).collect::<Vec<_>>().join(", ")
 }
 
+/// Longest shape shown in a label.
+const SHAPE_CHARS: usize = 40;
+
+/// Tool calls of one tool and shape on a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallChip {
+    /// Calls.
+    pub n: u64,
+    /// Tool (`Bash`, `Read`, ...).
+    pub tool: String,
+    /// What it ran, short ([`CallHit::shape`]).
+    pub shape: String,
+}
+
+impl CallChip {
+    /// `Bash: npm test`.
+    pub fn label(&self) -> String {
+        format!("{}: {}", self.tool, crate::fmt::truncate_chars(&self.shape, SHAPE_CHARS))
+    }
+    /// `3× Bash: npm test`.
+    pub fn text(&self) -> String {
+        format!("{}× {}", self.n, self.label())
+    }
+}
+
+/// Call chips of `hits`, most calls first.
+fn call_chips<'a>(hits: impl IntoIterator<Item = &'a CallHit>) -> Vec<CallChip> {
+    let mut by: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    for h in hits {
+        *by.entry((h.tool.as_str(), h.shape.as_str())).or_default() += 1;
+    }
+    let mut v: Vec<CallChip> =
+        by.into_iter().map(|((tool, shape), n)| CallChip { n, tool: tool.into(), shape: shape.into() }).collect();
+    v.sort_by(|a, b| b.n.cmp(&a.n).then_with(|| a.label().cmp(&b.label())));
+    v
+}
+
+/// What one arm did on one line: dispatches and tool calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hits {
+    /// Subagent dispatches.
+    pub dispatches: Vec<Chip>,
+    /// Tool calls.
+    pub calls: Vec<CallChip>,
+}
+
+impl Hits {
+    /// Nothing landed.
+    pub fn is_empty(&self) -> bool {
+        self.dispatches.is_empty() && self.calls.is_empty()
+    }
+    /// `10× not set → opus, 3× Bash: npm test`: dispatches first.
+    pub fn text(&self) -> String {
+        self.dispatches.iter().map(Chip::text).chain(self.calls.iter().map(CallChip::text)).collect::<Vec<_>>().join(", ")
+    }
+    fn json(&self) -> Value {
+        json!({
+            "dispatches": self.dispatches.iter().map(Chip::json).collect::<Vec<_>>(),
+            "tool_calls": self.calls.iter().map(|c| json!({"n": c.n, "tool": c.tool, "shape": c.shape, "label": c.label()})).collect::<Vec<_>>(),
+        })
+    }
+}
+
+impl Chip {
+    fn json(&self) -> Value {
+        json!({"n": self.n, "requested": self.requested, "ran": self.ran, "label": self.label()})
+    }
+}
+
 /// A diff row's kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tag {
     /// In both texts.
     Same,
@@ -156,24 +236,36 @@ impl Tag {
 }
 
 /// What a row says about the change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     /// Nothing to say.
     None,
-    /// An added line with dispatches attributed after.
+    /// An added line with dispatches or tool calls attributed after.
     Hit,
     /// An added line with none, in a block whose other lines have some.
     SameBlock,
     /// An added line in a block with nothing attributed after; `first`: the block's first
     /// such line.
     Untraced { first: bool },
-    /// An unchanged or removed line with dispatches.
-    Dispatches,
+    /// An unchanged or removed line with something attributed in either arm.
+    Attributed,
+}
+
+impl Mark {
+    /// The JSON name: `null`, `hit`, `same_block`, `untraced`, `attributed`.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Mark::None => None,
+            Mark::Hit => Some("hit"),
+            Mark::SameBlock => Some("same_block"),
+            Mark::Untraced { .. } => Some("untraced"),
+            Mark::Attributed => Some("attributed"),
+        }
+    }
 }
 
 /// One diff row.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     /// Kind.
     pub tag: Tag,
@@ -183,17 +275,16 @@ pub struct Row {
     pub new: Option<u32>,
     /// The line.
     pub text: String,
-    /// Dispatches of the before sessions on `old`.
-    pub before: Vec<Chip>,
-    /// Dispatches of the after sessions on `new`.
-    pub after: Vec<Chip>,
+    /// What the before sessions did on `old`.
+    pub before: Hits,
+    /// What the after sessions did on `new`.
+    pub after: Hits,
     /// What it says.
     pub mark: Mark,
 }
 
 /// A row, or a gap of unchanged lines not shown.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
     /// A row.
     Row(Row),
@@ -203,7 +294,7 @@ pub enum Line {
 
 /// A note under a file (or under the whole annotation): dispatches that landed on no line
 /// of the diff.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     /// Arm.
     pub arm: Arm,
@@ -220,7 +311,7 @@ impl Note {
 }
 
 /// One changed file, annotated.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAnn {
     /// Repo-relative path.
     pub path: String,
@@ -233,7 +324,7 @@ pub struct FileAnn {
 }
 
 /// The header's figures.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     /// Sessions: (before, after).
     pub sessions: (usize, usize),
@@ -243,16 +334,20 @@ pub struct Summary {
     pub set_model: (usize, usize),
     /// Changed blocks with added text.
     pub blocks: usize,
-    /// Of those, the blocks with dispatches attributed after.
+    /// Of those, the blocks with dispatches or tool calls attributed after.
     pub blocks_hit: usize,
     /// After-dispatches on added lines.
     pub on_changed: usize,
     /// Dispatches on no line at all: (before, after).
     pub unattributed: (usize, usize),
+    /// Tool calls traced to a steering line: (before, after).
+    pub calls: (usize, usize),
+    /// After tool calls on added lines (a call counted once however many lines it hit).
+    pub calls_on_changed: usize,
 }
 
 /// The whole annotation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Annotation {
     /// The base, as shown (`HEAD (d4b6d3b)`).
     pub base: String,
@@ -306,11 +401,27 @@ fn by_line(calls: &[DispatchCall]) -> ByLine<'_> {
     m
 }
 
-/// Annotate `files` (base text → working tree) with the dispatches of `before` (attributed
-/// against the base text) and `after` (against the working tree). `base`: the base as shown.
+/// Tool calls of an arm by line: `(path, line)` → calls.
+type HitsByLine<'a> = BTreeMap<(&'a str, u32), Vec<&'a CallHit>>;
+
+fn hits_by_line(hits: &[CallHit]) -> HitsByLine<'_> {
+    let mut m: HitsByLine = BTreeMap::new();
+    for h in hits {
+        m.entry((h.path.as_str(), h.line)).or_default().push(h);
+    }
+    m
+}
+
+/// Annotate `files` (base text → working tree) with the dispatches and tool calls of
+/// `before` (attributed against the base text) and `after` (against the working tree).
+/// `base`: the base as shown.
 pub fn annotate(base: &str, files: &[FileDiff], before: &ArmInput, after: &ArmInput) -> Annotation {
     let (bl, al) = (by_line(&before.calls), by_line(&after.calls));
+    let (bh, ah) = (hits_by_line(&before.hits), hits_by_line(&after.hits));
+    // After tool calls on added lines: (session, id).
+    let mut on_changed: BTreeSet<(&PathBuf, &str)> = BTreeSet::new();
     let mut summary = Summary {
+        calls: (before.traced, after.traced),
         sessions: (before.sessions, after.sessions),
         dispatches: (before.calls.len(), after.calls.len()),
         set_model: (
@@ -332,8 +443,19 @@ pub fn annotate(base: &str, files: &[FileDiff], before: &ArmInput, after: &ArmIn
         let mut rows: Vec<Row> = raw
             .into_iter()
             .map(|(tag, old, new, text)| {
-                let get = |m: &ByLine, l: Option<u32>| l.and_then(|l| m.get(&(f.path.as_str(), l))).map(|v| chips(v.iter().copied())).unwrap_or_default();
-                Row { tag, before: get(&bl, old), after: get(&al, new), old, new, text, mark: Mark::None }
+                let get = |m: &ByLine, h: &HitsByLine, l: Option<u32>| {
+                    let Some(k) = l.map(|l| (f.path.as_str(), l)) else { return Hits::default() };
+                    Hits {
+                        dispatches: m.get(&k).map(|v| chips(v.iter().copied())).unwrap_or_default(),
+                        calls: h.get(&k).map(|v| call_chips(v.iter().copied())).unwrap_or_default(),
+                    }
+                };
+                if let (Tag::Added, Some(l)) = (tag, new) {
+                    for h in ah.get(&(f.path.as_str(), l)).into_iter().flatten() {
+                        on_changed.insert((&h.session, h.id.as_str()));
+                    }
+                }
+                Row { tag, before: get(&bl, &bh, old), after: get(&al, &ah, new), old, new, text, mark: Mark::None }
             })
             .collect();
         // Blocks: runs of changed rows.
@@ -358,7 +480,7 @@ pub fn annotate(base: &str, files: &[FileDiff], before: &ArmInput, after: &ArmIn
             let mut first = true;
             for r in &mut rows[block] {
                 if r.tag == Tag::Added {
-                    summary.on_changed += r.after.iter().map(|c| c.n as usize).sum::<usize>();
+                    summary.on_changed += r.after.dispatches.iter().map(|c| c.n as usize).sum::<usize>();
                 }
                 if !added(r) {
                     continue;
@@ -376,7 +498,7 @@ pub fn annotate(base: &str, files: &[FileDiff], before: &ArmInput, after: &ArmIn
         }
         for r in &mut rows {
             if r.mark == Mark::None && (!r.before.is_empty() || !r.after.is_empty()) {
-                r.mark = Mark::Dispatches;
+                r.mark = Mark::Attributed;
             }
         }
         // Keep changed rows with their context, and rows with dispatches.
@@ -456,6 +578,7 @@ pub fn annotate(base: &str, files: &[FileDiff], before: &ArmInput, after: &ArmIn
             }
         }
     }
+    summary.calls_on_changed = on_changed.len();
     Annotation { base: base.to_string(), summary, files: out_files, notes }
 }
 
@@ -469,13 +592,13 @@ impl Annotation {
         let s = &self.summary;
         vec![
             format!(
-                "steering diff {} → working tree · subagent dispatches: {} in {} sessions before, {} in {} after",
-                self.base, s.dispatches.0, s.sessions.0, s.dispatches.1, s.sessions.1
+                "steering diff {} → working tree · {} sessions before, {} after · subagent dispatches: {} before, {} after · tool calls on a steering line: {} before, {} after",
+                self.base, s.sessions.0, s.sessions.1, s.dispatches.0, s.dispatches.1, s.calls.0, s.calls.1
             ),
             format!("dispatches that set a model: {}/{} before → {}/{} after", s.set_model.0, s.dispatches.0, s.set_model.1, s.dispatches.1),
             format!(
-                "changed blocks with dispatches attributed after: {} of {} · after-dispatches on changed lines: {}/{}",
-                s.blocks_hit, s.blocks, s.on_changed, s.dispatches.1
+                "changed blocks with anything attributed after: {} of {} · on changed lines after: {}/{} dispatches, {}/{} tool calls",
+                s.blocks_hit, s.blocks, s.on_changed, s.dispatches.1, s.calls_on_changed, s.calls.1
             ),
             format!("dispatches on no line: {} before, {} after", s.unattributed.0, s.unattributed.1),
         ]
@@ -492,9 +615,9 @@ impl Annotation {
         for h in self.header() {
             let _ = writeln!(o, "{h}");
         }
-        let cell = |cs: &[Chip], mark: Mark, after: bool| -> String {
+        let cell = |cs: &Hits, mark: Mark, after: bool| -> String {
             if !cs.is_empty() {
-                return chips_text(cs);
+                return cs.text();
             }
             match (after, mark) {
                 (true, Mark::SameBlock) => "↑ same block".into(),
@@ -559,14 +682,14 @@ impl Annotation {
         let mut o = String::new();
         let _ = writeln!(
             o,
-            "**Steering diff `{}` → working tree: what the agent did on each changed line.** Subagent dispatches: {} in {} sessions before, {} in {} after.\n",
-            self.base, s.dispatches.0, s.sessions.0, s.dispatches.1, s.sessions.1
+            "**Steering diff `{}` → working tree: what the agent did on each changed line.** {} sessions before, {} after; subagent dispatches: {} before, {} after; tool calls on a steering line: {} before, {} after.\n",
+            self.base, s.sessions.0, s.sessions.1, s.dispatches.0, s.dispatches.1, s.calls.0, s.calls.1
         );
         let _ = writeln!(o, "- dispatches that set a model: **{}/{} → {}/{}**", s.set_model.0, s.dispatches.0, s.set_model.1, s.dispatches.1);
         let _ = writeln!(
             o,
-            "- changed blocks with dispatches attributed after: **{} of {}**; after-dispatches on changed lines: {}/{}",
-            s.blocks_hit, s.blocks, s.on_changed, s.dispatches.1
+            "- changed blocks with anything attributed after: **{} of {}**; on changed lines after: {}/{} dispatches, {}/{} tool calls",
+            s.blocks_hit, s.blocks, s.on_changed, s.dispatches.1, s.calls_on_changed, s.calls.1
         );
         let _ = writeln!(o, "- dispatches on no line: {} before, {} after", s.unattributed.0, s.unattributed.1);
         for f in &self.files {
@@ -581,10 +704,10 @@ impl Annotation {
                         ri += 1;
                         body.push(format!("{}{}", r.tag.sign(), r.text));
                         if !r.before.is_empty() {
-                            body.push(format!("# before: {}", chips_text(&r.before)));
+                            body.push(format!("# before: {}", r.before.text()));
                         }
                         if !r.after.is_empty() {
-                            body.push(format!("! after: {}", chips_text(&r.after)));
+                            body.push(format!("! after: {}", r.after.text()));
                         }
                         // After an untraced block's last untraced line: one note for the block.
                         let untraced = |x: &Row| matches!(x.mark, Mark::Untraced { .. });
@@ -596,7 +719,7 @@ impl Annotation {
                                 (_, Some(b)) => format!("line {b}"),
                                 _ => "these lines".into(),
                             };
-                            body.push(format!("! after: untraced — no dispatch attributed to {span}"));
+                            body.push(format!("! after: untraced — no dispatch or tool call attributed to {span}"));
                         }
                     }
                 }
@@ -615,10 +738,59 @@ impl Annotation {
         }
         let _ = writeln!(
             o,
-            "\n`# before`: dispatches of the sessions on `{}`, on that line; `! after`: of the sessions on the working tree. `not set → opus`: the call set no model and its subagent ran on opus; `model: sonnet`: it asked for sonnet. *untraced*: no dispatch was placed on the added lines (attribution picks one line per dispatch; it is not a verdict on the text).",
+            "\n`# before`: what the sessions on `{}` did on that line; `! after`: the sessions on the working tree. `not set → opus`: a subagent dispatch that set no model and ran on opus; `model: sonnet`: one that asked for sonnet; `Bash: npm test`: tool calls traced to the line. *untraced*: nothing was placed on the added lines (attribution picks one line per call; it is not a verdict on the text).",
             self.base
         );
         o
+    }
+
+    /// JSON: what the text, md and svg show. `kind` of a line is `added`, `removed`,
+    /// `context` or `gap`; `mark` is `hit`, `same_block`, `untraced`, `attributed` or null.
+    pub fn json(&self) -> Value {
+        let s = &self.summary;
+        let pair = |p: (usize, usize)| json!({"before": p.0, "after": p.1});
+        let note = |n: &Note| {
+            json!({"arm": n.arm.word(), "what": n.what, "dispatches": n.chips.iter().map(Chip::json).collect::<Vec<_>>()})
+        };
+        let line = |l: &Line| match l {
+            Line::Gap(n) => json!({"kind": "gap", "lines": n}),
+            Line::Row(r) => {
+                let kind = match r.tag {
+                    Tag::Added => "added",
+                    Tag::Removed => "removed",
+                    Tag::Same => "context",
+                };
+                json!({
+                    "kind": kind,
+                    "old": r.old,
+                    "new": r.new,
+                    "text": r.text,
+                    "mark": r.mark.name(),
+                    "before": r.before.json(),
+                    "after": r.after.json(),
+                })
+            }
+        };
+        json!({
+            "base": self.base,
+            "summary": {
+                "sessions": pair(s.sessions),
+                "dispatches": pair(s.dispatches),
+                "dispatches_set_model": pair(s.set_model),
+                "dispatches_on_no_line": pair(s.unattributed),
+                "tool_calls_on_steering": pair(s.calls),
+                "changed_blocks": s.blocks,
+                "changed_blocks_hit": s.blocks_hit,
+                "after_on_changed_lines": {"dispatches": s.on_changed, "tool_calls": s.calls_on_changed},
+            },
+            "files": self.files.iter().map(|f| json!({
+                "path": f.path,
+                "in_context": {"before": f.in_context.0, "after": f.in_context.1},
+                "lines": f.lines.iter().map(line).collect::<Vec<_>>(),
+                "notes": f.notes.iter().map(note).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "notes": self.notes.iter().map(note).collect::<Vec<_>>(),
+        })
     }
 }
 
@@ -683,8 +855,64 @@ fn chip_w(c: &Chip) -> f64 {
     c.text().chars().count() as f64 * CHIP_PX * MONO_EM + 16.0
 }
 
-fn chips_w(cs: &[Chip]) -> f64 {
-    cs.iter().map(|c| chip_w(c) + 6.0).sum::<f64>()
+/// Tool-call chips shown per cell in the SVG; the rest are `+N more`.
+const MAX_CALL_CHIPS: usize = 3;
+/// Tool-call chip: neutral, square-cornered (code, not a model).
+const CALL_FILL: &str = "#f6f8fa";
+const CALL_STROKE: &str = "#8c959f";
+
+fn call_chip_w(c: &CallChip) -> f64 {
+    c.text().chars().count() as f64 * CHIP_PX * MONO_EM + 16.0
+}
+
+fn more_text(n: usize) -> String {
+    format!("+{n} more")
+}
+
+/// The chips of a cell, laid out: dispatches, then up to [`MAX_CALL_CHIPS`] tool calls, then
+/// `+N more`.
+fn hits_w(h: &Hits) -> f64 {
+    let shown = h.calls.len().min(MAX_CALL_CHIPS);
+    let mut w = h.dispatches.iter().map(|c| chip_w(c) + 6.0).sum::<f64>()
+        + h.calls[..shown].iter().map(|c| call_chip_w(c) + 6.0).sum::<f64>();
+    if h.calls.len() > shown {
+        w += more_text(h.calls.len() - shown).chars().count() as f64 * 6.6 + 6.0;
+    }
+    w
+}
+
+/// One tool-call chip at `(x, y)`; returns its width.
+fn call_chip_svg(o: &mut String, c: &CallChip, x: f64, y: f64) -> f64 {
+    let w = call_chip_w(c);
+    let _ = write!(
+        o,
+        r##"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="18" rx="3" fill="{CALL_FILL}" stroke="{CALL_STROKE}" stroke-width="1"/><text x="{tx:.1}" y="{ty:.1}" font-family="{MONO}" font-size="{CHIP_PX}" fill="#1f2328"><tspan font-weight="700">{n}×</tspan>{rest}</text>"##,
+        tx = x + 8.0,
+        ty = y + 13.0,
+        n = c.n,
+        rest = esc(&format!(" {}", c.label())),
+    );
+    o.push('\n');
+    w
+}
+
+/// A cell's chips from `x`.
+fn hits_svg(o: &mut String, h: &Hits, x: f64, y: f64) {
+    let mut cx = x;
+    for c in &h.dispatches {
+        cx += chip_svg(o, c, cx, y) + 6.0;
+    }
+    for c in h.calls.iter().take(MAX_CALL_CHIPS) {
+        cx += call_chip_svg(o, c, cx, y) + 6.0;
+    }
+    if h.calls.len() > MAX_CALL_CHIPS {
+        let _ = writeln!(
+            o,
+            r#"<text x="{cx:.1}" y="{ty:.1}" font-family="{SANS}" font-size="12" fill="{MUTED}">{}</text>"#,
+            esc(&more_text(h.calls.len() - MAX_CALL_CHIPS)),
+            ty = y + 13.0
+        );
+    }
 }
 
 /// One chip at `(x, y)` (top-left; height 18); returns its width.
@@ -708,14 +936,15 @@ fn chip_svg(o: &mut String, c: &Chip, x: f64, y: f64) -> f64 {
 }
 
 impl Annotation {
-    /// A self-contained SVG figure: per file, the diff with before / after chips per line,
-    /// a gutter bar (green: added line with dispatches, amber: untraced, grey: unchanged
-    /// line with dispatches), the header figures and a legend. Light background.
+    /// A self-contained SVG figure: per file, the diff with before / after chips per line
+    /// (dispatches in model colours, tool calls grey and square), a gutter bar (green: added
+    /// line with something attributed, amber: untraced, grey: unchanged line with something
+    /// attributed), the header figures and a legend. Light background.
     pub fn svg(&self) -> String {
         let s = &self.summary;
         let rows = || self.files.iter().flat_map(|f| &f.lines).filter_map(|l| if let Line::Row(r) = l { Some(r) } else { None });
-        let col_b = rows().map(|r| chips_w(&r.before)).fold(0.0, f64::max).max(220.0) + 16.0;
-        let col_a = rows().map(|r| chips_w(&r.after)).fold(0.0, f64::max).max(240.0) + 16.0;
+        let col_b = rows().map(|r| hits_w(&r.before)).fold(0.0, f64::max).max(220.0) + 16.0;
+        let col_a = rows().map(|r| hits_w(&r.after)).fold(0.0, f64::max).max(240.0) + 16.0;
         let code_chars = rows().map(|r| r.text.chars().count()).max().unwrap_or(40).clamp(40, MAX_CODE_CHARS) + 3;
         let code_w = code_chars as f64 * CODE_PX * MONO_EM + 24.0;
         let (x_b, x_a) = (MARGIN, MARGIN + col_b);
@@ -735,12 +964,21 @@ impl Annotation {
             ty = y + 16.0
         );
         y += 26.0;
-        let sub = format!(
-            "Subagent dispatches, placed on the steering line each one followed · before = {}, after = working tree · {} dispatches in {} sessions before, {} in {} after",
-            self.base, s.dispatches.0, s.sessions.0, s.dispatches.1, s.sessions.1
-        );
-        let _ = writeln!(o, r#"<text x="{MARGIN}" y="{ty:.1}" font-family="{SANS}" font-size="13" fill="{MUTED}">{}</text>"#, esc(&sub), ty = y + 12.0);
-        y += 26.0;
+        let subs = [
+            format!(
+                "Subagent dispatches and tool calls, placed on the steering line each one followed · before = {}, after = working tree",
+                self.base
+            ),
+            format!(
+                "{} sessions before, {} after · subagent dispatches: {} before, {} after · tool calls on a steering line: {} before, {} after",
+                s.sessions.0, s.sessions.1, s.dispatches.0, s.dispatches.1, s.calls.0, s.calls.1
+            ),
+        ];
+        for sub in subs {
+            let _ = writeln!(o, r#"<text x="{MARGIN}" y="{ty:.1}" font-family="{SANS}" font-size="13" fill="{MUTED}">{}</text>"#, esc(&sub), ty = y + 12.0);
+            y += 19.0;
+        }
+        y += 7.0;
         let _ = writeln!(
             o,
             r##"<rect x="{MARGIN}" y="{y:.1}" width="{w:.1}" height="42" rx="6" fill="#f6f8fa" stroke="{BORDER}"/>"##,
@@ -748,10 +986,11 @@ impl Annotation {
         );
         let b = |t: String| format!(r#"<tspan font-weight="700" font-size="17">{}</tspan>"#, esc(&t));
         let figures = format!(
-            "{} dispatches set a model · {} changed blocks have dispatches attributed after · {} after-dispatches trace to a changed line · {} landed on no line",
+            "{} dispatches set a model · {} changed blocks have something attributed after · on changed lines after: {} dispatches, {} tool calls · {} dispatches on no line",
             b(format!("{}/{} → {}/{}", s.set_model.0, s.dispatches.0, s.set_model.1, s.dispatches.1)),
             b(format!("{} of {}", s.blocks_hit, s.blocks)),
             b(format!("{}/{}", s.on_changed, s.dispatches.1)),
+            b(format!("{}/{}", s.calls_on_changed, s.calls.1)),
             b(format!("{} before, {} after", s.unattributed.0, s.unattributed.1)),
         )
         .replace(" · ", "\u{a0}\u{a0}·\u{a0}\u{a0}");
@@ -816,7 +1055,7 @@ impl Annotation {
                         let (after_bg, bar) = match r.mark {
                             Mark::Hit | Mark::SameBlock => (Some("#dafbe1"), Some("#1a7f37")),
                             Mark::Untraced { .. } => (Some("#fff8c5"), Some("#d4a72c")),
-                            Mark::Dispatches => (None, Some("#8c959f")),
+                            Mark::Attributed => (None, Some("#8c959f")),
                             Mark::None => (None, None),
                         };
                         if let Some(bg) = after_bg {
@@ -825,17 +1064,11 @@ impl Annotation {
                         if let Some(c) = bar {
                             let _ = writeln!(o, r#"<rect x="{x_bar:.1}" y="{y:.1}" width="6" height="{ROW_H}" fill="{c}"/>"#);
                         }
-                        let mut cx = x_b + 8.0;
-                        for c in &r.before {
-                            cx += chip_svg(&mut o, c, cx, y + 4.0) + 6.0;
-                        }
-                        let mut cx = x_a + 8.0;
-                        for c in &r.after {
-                            cx += chip_svg(&mut o, c, cx, y + 4.0) + 6.0;
-                        }
+                        hits_svg(&mut o, &r.before, x_b + 8.0, y + 4.0);
+                        hits_svg(&mut o, &r.after, x_a + 8.0, y + 4.0);
                         let note = match r.mark {
                             Mark::SameBlock => Some(("↑ same block", "#1a7f37")),
-                            Mark::Untraced { first: true } => Some(("untraced: no dispatch attributed", "#9a6700")),
+                            Mark::Untraced { first: true } => Some(("untraced: nothing attributed", "#9a6700")),
                             Mark::Untraced { first: false } => Some(("↑", "#9a6700")),
                             _ => None,
                         };
@@ -901,9 +1134,9 @@ impl Annotation {
             let _ = writeln!(o, r#"<text x="{tx:.1}" y="{ty:.1}" font-family="{SANS}" font-size="12.5" fill="{MUTED}">{}</text>"#, esc(t), tx = *x + 11.0, ty = ly + 13.5);
             *x += 11.0 + t.chars().count() as f64 * 6.3 + 22.0;
         };
-        sw(&mut o, &mut x, "#1a7f37", "added line, dispatches attributed to it");
+        sw(&mut o, &mut x, "#1a7f37", "added line, something attributed to it");
         sw(&mut o, &mut x, "#d4a72c", "added line, nothing attributed (untraced)");
-        sw(&mut o, &mut x, "#8c959f", "unchanged line with dispatches");
+        sw(&mut o, &mut x, "#8c959f", "unchanged line with something attributed");
         let y2 = ly + 26.0;
         let mut x = MARGIN;
         let legend = |o: &mut String, x: &mut f64, c: Chip, t: &str| {
@@ -913,6 +1146,13 @@ impl Annotation {
         };
         legend(&mut o, &mut x, Chip { n: 1, requested: None, ran: "opus".into() }, "dashed: no model set on the call (inherited the session's)");
         legend(&mut o, &mut x, Chip { n: 1, requested: Some("sonnet".into()), ran: "sonnet".into() }, "solid: model set on the call");
+        let w = call_chip_svg(&mut o, &CallChip { n: 1, tool: "Bash".into(), shape: "npm test".into() }, x, y2);
+        let _ = writeln!(
+            o,
+            r#"<text x="{tx:.1}" y="{ty:.1}" font-family="{SANS}" font-size="12.5" fill="{MUTED}">grey: tool calls traced to the line</text>"#,
+            tx = x + w + 6.0,
+            ty = y2 + 13.5
+        );
         let y3 = y2 + 26.0;
         let mut x = MARGIN;
         let _ = writeln!(o, r#"<text x="{x:.1}" y="{ty:.1}" font-family="{SANS}" font-size="12.5" fill="{MUTED}">colour = model it ran on:</text>"#, ty = y3 + 13.5);

@@ -35,7 +35,7 @@ pub struct ProfileArgs {
     #[arg(long)]
     pub files: bool,
 
-    /// Print the profile summary as JSON
+    /// Print the profile summary as JSON (with --annotate: the annotation as JSON)
     #[arg(long)]
     pub json: bool,
 
@@ -73,11 +73,11 @@ pub struct ProfileArgs {
     pub labels: Vec<String>,
 
     /// Annotate the steering diff since --base REF with what the agent did on each line:
-    /// the subagent dispatches of the --base-sessions (attributed against REF's text) beside
-    /// those of the --sessions (against the working tree), as text, md (a GitHub `diff`
-    /// block) or svg (a figure); written to stdout
+    /// the subagent dispatches and tool calls of the --base-sessions (attributed against
+    /// REF's text) beside those of the --sessions (against the working tree), as text, md (a
+    /// GitHub `diff` block) or svg (a figure); with --json, as JSON; written to stdout
     #[arg(long, value_name = "FORMAT", num_args = 0..=1, require_equals = true, default_missing_value = "text",
-          value_parser = ["text", "md", "svg"], requires = "base", conflicts_with_all = ["json", "files"])]
+          value_parser = ["text", "md", "svg"], requires = "base", conflicts_with = "files")]
     pub annotate: Option<String>,
 
     /// With --annotate: the git ref the steering changed from (the diff's old side)
@@ -140,6 +140,10 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
     if let (Some(format), Some(rev)) = (&args.annotate, &args.base) {
+        anyhow::ensure!(
+            !args.json || format == "text",
+            "--annotate={format} --json: --json prints the annotation as JSON; drop ={format}"
+        );
         let before = match (&args.base_sessions, &projects) {
             (Some(glob), Some(projects)) => {
                 let src = Sources {
@@ -155,6 +159,10 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
             _ => vec![],
         };
         let a = annotation(&ctx, &scfg, rev, &before, &sessions)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&a.json())?);
+            return Ok(0);
+        }
         print!(
             "{}",
             match format.as_str() {
@@ -227,10 +235,9 @@ fn annotation(
             path: p.to_string_lossy().into_owned(),
         })
         .collect();
-    let arm = |cx: &Context, ss: &[Session]| annotate::ArmInput {
-        calls: if ss.is_empty() { vec![] } else { attrib::attribute(cx, ss).dispatch_calls },
-        sessions: ss.len(),
-        in_context: annotate::in_context(cx, ss),
+    let arm = |cx: &Context, ss: &[Session]| {
+        let a = if ss.is_empty() { Default::default() } else { attrib::attribute(cx, ss) };
+        annotate::ArmInput::of(a, ss.len(), annotate::in_context(cx, ss))
     };
     let short = &tree.sha[..tree.sha.len().min(7)];
     Ok(annotate::annotate(&format!("{rev} ({short})"), &files, &arm(&base_ctx, before), &arm(ctx, after)))

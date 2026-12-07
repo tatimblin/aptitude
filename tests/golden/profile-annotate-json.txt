@@ -1,0 +1,395 @@
+{
+  "base": "main (abc1234)",
+  "summary": {
+    "sessions": {
+      "before": 3,
+      "after": 3
+    },
+    "dispatches": {
+      "before": 4,
+      "after": 5
+    },
+    "dispatches_set_model": {
+      "before": 0,
+      "after": 5
+    },
+    "dispatches_on_no_line": {
+      "before": 0,
+      "after": 1
+    },
+    "tool_calls_on_steering": {
+      "before": 2,
+      "after": 6
+    },
+    "changed_blocks": 3,
+    "changed_blocks_hit": 2,
+    "after_on_changed_lines": {
+      "dispatches": 2,
+      "tool_calls": 3
+    }
+  },
+  "files": [
+    {
+      "path": "rules/test.md",
+      "in_context": {
+        "before": 0,
+        "after": 0
+      },
+      "lines": [
+        {
+          "kind": "context",
+          "old": 2,
+          "new": 2,
+          "text": "",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 3,
+          "new": 3,
+          "text": "Run the tests.",
+          "mark": "attributed",
+          "before": {
+            "dispatches": [],
+            "tool_calls": [
+              {
+                "n": 2,
+                "tool": "Bash",
+                "shape": "npm test",
+                "label": "Bash: npm test"
+              }
+            ]
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": [
+              {
+                "n": 1,
+                "tool": "Bash",
+                "shape": "npm test",
+                "label": "Bash: npm test"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "added",
+          "old": null,
+          "new": 4,
+          "text": "Run `npm test` and `npm run lint` before you commit.",
+          "mark": "hit",
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": [
+              {
+                "n": 3,
+                "tool": "Bash",
+                "shape": "npm test",
+                "label": "Bash: npm test"
+              },
+              {
+                "n": 1,
+                "tool": "Bash",
+                "shape": "npm run",
+                "label": "Bash: npm run"
+              }
+            ]
+          }
+        }
+      ],
+      "notes": []
+    },
+    {
+      "path": "skills/par/SKILL.md",
+      "in_context": {
+        "before": 1,
+        "after": 1
+      },
+      "lines": [
+        {
+          "kind": "context",
+          "old": 11,
+          "new": 11,
+          "text": "## 3. Dispatch",
+          "mark": "attributed",
+          "before": {
+            "dispatches": [
+              {
+                "n": 2,
+                "requested": null,
+                "ran": "opus",
+                "label": "not set → opus"
+              }
+            ],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [
+              {
+                "n": 1,
+                "requested": "haiku",
+                "ran": "haiku",
+                "label": "model: haiku"
+              }
+            ],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "gap",
+          "lines": 1
+        },
+        {
+          "kind": "context",
+          "old": 13,
+          "new": 13,
+          "text": "All at once.",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 14,
+          "new": 14,
+          "text": "",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "added",
+          "old": null,
+          "new": 15,
+          "text": "Specify the model on each dispatch;",
+          "mark": "untraced",
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "added",
+          "old": null,
+          "new": 16,
+          "text": "an omitted model inherits the session's.",
+          "mark": "untraced",
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "added",
+          "old": null,
+          "new": 17,
+          "text": "",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 15,
+          "new": 18,
+          "text": "## 4. Review",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 16,
+          "new": 19,
+          "text": "",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        }
+      ],
+      "notes": [
+        {
+          "arm": "after",
+          "what": "landed on no line (in sessions with only this changed file in context)",
+          "dispatches": [
+            {
+              "n": 1,
+              "requested": "haiku",
+              "ran": "haiku",
+              "label": "model: haiku"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "skills/rev/t.md",
+      "in_context": {
+        "before": 2,
+        "after": 2
+      },
+      "lines": [
+        {
+          "kind": "context",
+          "old": 4,
+          "new": 4,
+          "text": "Subagent (general-purpose):",
+          "mark": "attributed",
+          "before": {
+            "dispatches": [
+              {
+                "n": 2,
+                "requested": null,
+                "ran": "opus",
+                "label": "not set → opus"
+              }
+            ],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 5,
+          "new": 5,
+          "text": "  description: \"Review\"",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "added",
+          "old": null,
+          "new": 6,
+          "text": "  model: [MODEL: required]",
+          "mark": "hit",
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [
+              {
+                "n": 1,
+                "requested": "opus",
+                "ran": "opus",
+                "label": "model: opus"
+              },
+              {
+                "n": 1,
+                "requested": "sonnet",
+                "ran": "sonnet",
+                "label": "model: sonnet"
+              }
+            ],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 6,
+          "new": 7,
+          "text": "  prompt: |",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        },
+        {
+          "kind": "context",
+          "old": 7,
+          "new": 8,
+          "text": "    Review it.",
+          "mark": null,
+          "before": {
+            "dispatches": [],
+            "tool_calls": []
+          },
+          "after": {
+            "dispatches": [],
+            "tool_calls": []
+          }
+        }
+      ],
+      "notes": []
+    }
+  ],
+  "notes": [
+    {
+      "arm": "after",
+      "what": "on CLAUDE.md:2, outside the diff",
+      "dispatches": [
+        {
+          "n": 1,
+          "requested": "haiku",
+          "ran": "haiku",
+          "label": "model: haiku"
+        }
+      ]
+    }
+  ]
+}

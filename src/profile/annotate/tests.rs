@@ -25,6 +25,18 @@ fn call(session: &str, id: &str, requested: &str, actual: &str, at: Option<(&str
     }
 }
 
+fn hit(session: &str, id: &str, shape: &str, path: &str, line: u32) -> CallHit {
+    CallHit {
+        session: PathBuf::from(session),
+        id: id.into(),
+        tool: "Bash".into(),
+        shape: shape.into(),
+        subagent: false,
+        path: path.into(),
+        line,
+    }
+}
+
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
 const HAIKU: &str = "claude-haiku-5-5";
@@ -34,9 +46,13 @@ const T_NEW: &str = "# T\n\n```\nSubagent (general-purpose):\n  description: \"R
 const S_OLD: &str = "# Par\n\n## 1. Split\n\nOne per domain.\n\n## 2. Write\n\nFocused prompts.\n\n## 3. Dispatch\n\nAll at once.\n\n## 4. Review\n\nCheck the results.\n";
 const S_NEW: &str = "# Par\n\n## 1. Split\n\nOne per domain.\n\n## 2. Write\n\nFocused prompts.\n\n## 3. Dispatch\n\nAll at once.\n\nSpecify the model on each dispatch;\nan omitted model inherits the session's.\n\n## 4. Review\n\nCheck the results.\n";
 
-/// Two changed files: a template whose added `model:` line the after-dispatches land on,
-/// and a skill whose added paragraph nothing lands on (its dispatches stay on the heading;
-/// one lands on no line; one lands outside the diff).
+const R_OLD: &str = "# Test\n\nRun the tests.\n";
+const R_NEW: &str = "# Test\n\nRun the tests.\nRun `npm test` and `npm run lint` before you commit.\n";
+
+/// Three changed files: a template whose added `model:` line the after-dispatches land on;
+/// a skill whose added paragraph nothing lands on (its dispatches stay on the heading; one
+/// lands on no line; one lands outside the diff); a rule whose added line only tool calls
+/// land on (one call, `npm test && npm run lint`, on it twice).
 fn sample() -> Annotation {
     let t = "skills/rev/t.md";
     let s = "skills/par/SKILL.md";
@@ -57,9 +73,20 @@ fn sample() -> Annotation {
     for (sess, p) in [("c1", t), ("c2", t), ("c3", s)] {
         after.in_context.entry(PathBuf::from(sess)).or_default().insert(p.into());
     }
+    let r = "rules/test.md";
+    before.hits = vec![hit("a1", "t1", "npm test", r, 3), hit("a2", "t2", "npm test", r, 3)];
+    after.hits = vec![
+        hit("c1", "t1", "npm test", r, 4),
+        hit("c1", "t2", "npm test", r, 4),
+        hit("c2", "t3", "npm test", r, 4),
+        hit("c2", "t3", "npm run", r, 4),
+        hit("c3", "t4", "npm test", r, 3),
+    ];
+    (before.traced, after.traced) = (2, 6);
     let files = [
         FileDiff { path: t.into(), old: T_OLD.into(), new: T_NEW.into() },
         FileDiff { path: s.into(), old: S_OLD.into(), new: S_NEW.into() },
+        FileDiff { path: r.into(), old: R_OLD.into(), new: R_NEW.into() },
     ];
     annotate("main (abc1234)", &files, &before, &after)
 }
@@ -93,25 +120,42 @@ fn lines_carry_each_arms_dispatches_and_marks() {
     let a = sample();
     assert_eq!(
         a.summary,
-        Summary { sessions: (3, 3), dispatches: (4, 5), set_model: (0, 5), blocks: 2, blocks_hit: 1, on_changed: 2, unattributed: (0, 1) }
+        Summary {
+            sessions: (3, 3),
+            dispatches: (4, 5),
+            set_model: (0, 5),
+            blocks: 3,
+            blocks_hit: 2,
+            on_changed: 2,
+            unattributed: (0, 1),
+            calls: (2, 6),
+            calls_on_changed: 3,
+        }
     );
     let paths: Vec<&str> = a.files.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(paths, ["skills/par/SKILL.md", "skills/rev/t.md"]);
+    assert_eq!(paths, ["rules/test.md", "skills/par/SKILL.md", "skills/rev/t.md"]);
+
+    // The rule: tool calls only; the added line is a hit, one chip per shape.
+    let r = rows(&a.files[0]);
+    let old = r.iter().find(|r| r.old == Some(3)).unwrap();
+    assert_eq!((old.mark, old.before.text(), old.after.text()), (Mark::Attributed, "2× Bash: npm test".into(), "1× Bash: npm test".into()));
+    let added = r.iter().find(|r| r.tag == Tag::Added).unwrap();
+    assert_eq!((added.mark, added.after.text()), (Mark::Hit, "3× Bash: npm test, 1× Bash: npm run".into()));
 
     // The template: before on the header (old 4), after on the added `model:` line.
-    let t = rows(&a.files[1]);
+    let t = rows(&a.files[2]);
     let header = t.iter().find(|r| r.old == Some(4)).unwrap();
-    assert_eq!((header.mark, chips_text(&header.before), header.after.len()), (Mark::Dispatches, "2× not set → opus".into(), 0));
+    assert_eq!((header.mark, header.before.text(), header.after.is_empty()), (Mark::Attributed, "2× not set → opus".into(), true));
     let model = t.iter().find(|r| r.tag == Tag::Added).unwrap();
-    assert_eq!((model.new, model.mark, chips_text(&model.after)), (Some(6), Mark::Hit, "1× model: opus, 1× model: sonnet".into()));
-    assert_eq!(a.files[1].in_context, (Some(2), Some(2)));
+    assert_eq!((model.new, model.mark, model.after.text()), (Some(6), Mark::Hit, "1× model: opus, 1× model: sonnet".into()));
+    assert_eq!(a.files[2].in_context, (Some(2), Some(2)));
 
     // The skill: the heading has both arms; the paragraph is untraced; a gap collapses the top.
-    let f = &a.files[0];
+    let f = &a.files[1];
     assert!(matches!(f.lines[1], Line::Gap(_)), "{:?}", f.lines);
     let s = rows(f);
     let heading = s.iter().find(|r| r.new == Some(11)).unwrap();
-    assert_eq!((chips_text(&heading.before), chips_text(&heading.after)), ("2× not set → opus".into(), "1× model: haiku".into()));
+    assert_eq!((heading.before.text(), heading.after.text()), ("2× not set → opus".into(), "1× model: haiku".into()));
     let marks: Vec<Mark> = s.iter().filter(|r| r.tag == Tag::Added).map(|r| r.mark).collect();
     assert_eq!(marks, [Mark::Untraced { first: true }, Mark::Untraced { first: false }, Mark::None]);
     // The unplaced dispatch goes under the one changed file its session had in context; the
@@ -132,10 +176,35 @@ fn golden(name: &str, text: &str) {
 }
 
 #[test]
-fn text_and_md_match_the_goldens() {
+fn text_md_and_json_match_the_goldens() {
     let a = sample();
     golden("profile-annotate-text", &a.text());
     golden("profile-annotate-md", &a.md());
+    golden("profile-annotate-json", &format!("{}\n", serde_json::to_string_pretty(&a.json()).unwrap()));
+}
+
+#[test]
+fn json_names_kinds_marks_and_both_kinds_of_hits() {
+    let v = sample().json();
+    assert_eq!(v["base"], "main (abc1234)");
+    assert_eq!(v["summary"]["tool_calls_on_steering"], json!({"before": 2, "after": 6}));
+    assert_eq!(v["summary"]["after_on_changed_lines"], json!({"dispatches": 2, "tool_calls": 3}));
+    let lines = &v["files"][0]["lines"];
+    let added = lines.as_array().unwrap().iter().find(|l| l["kind"] == "added").unwrap();
+    assert_eq!(added["new"], 4);
+    assert_eq!(added["mark"], "hit");
+    assert_eq!(added["after"]["tool_calls"][0], json!({"n": 3, "tool": "Bash", "shape": "npm test", "label": "Bash: npm test"}));
+    assert_eq!(added["before"], json!({"dispatches": [], "tool_calls": []}));
+    let skill = &v["files"][1];
+    assert_eq!(skill["lines"][1], json!({"kind": "gap", "lines": skill["lines"][1]["lines"]}));
+    let kinds: Vec<&str> = skill["lines"].as_array().unwrap().iter().map(|l| l["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"context") && kinds.contains(&"added") && kinds.contains(&"gap"), "{kinds:?}");
+    let untraced = skill["lines"].as_array().unwrap().iter().filter(|l| l["mark"] == "untraced").count();
+    assert_eq!(untraced, 2);
+    let header = v["files"][2]["lines"].as_array().unwrap().iter().find(|l| l["old"] == 4).unwrap();
+    assert_eq!(header["before"]["dispatches"][0], json!({"n": 2, "requested": null, "ran": "opus", "label": "not set → opus"}));
+    assert_eq!(skill["notes"][0]["arm"], "after");
+    assert_eq!(v["notes"][0]["dispatches"][0]["label"], "model: haiku");
 }
 
 #[test]
@@ -144,7 +213,8 @@ fn md_fences_outrun_the_backticks_inside() {
     assert_eq!(fence_for(&[" ```".into(), "+``x``".into()]), "````");
     assert_eq!(fence_for(&["plain".into()]), "```");
     assert!(md.contains("```diff\n--- a/skills/par/SKILL.md"), "{md}");
-    assert!(md.contains("! after: untraced — no dispatch attributed to lines 15–16"), "{md}");
+    assert!(md.contains("! after: untraced — no dispatch or tool call attributed to lines 15–16"), "{md}");
+    assert!(md.contains("+Run `npm test` and `npm run lint` before you commit.\n! after: 3× Bash: npm test, 1× Bash: npm run"), "{md}");
 }
 
 #[test]
@@ -157,7 +227,10 @@ fn svg_is_self_contained_and_deterministic() {
     // Palette: haiku and sonnet solid, an unset model dashed in opus violet.
     assert!(svg.contains(r##"fill="#008a17""##) && svg.contains(r##"fill="#257de0""##));
     assert!(svg.contains(r##"fill="#ffffff" stroke="#6a4ce2" stroke-width="1.3" stroke-dasharray="3 2""##));
-    assert!(svg.contains("untraced:\u{a0}no\u{a0}dispatch\u{a0}attributed"));
+    assert!(svg.contains("untraced:\u{a0}nothing\u{a0}attributed"));
+    // Tool calls: grey, square-cornered chips.
+    assert!(svg.contains(r##"rx="3" fill="#f6f8fa" stroke="#8c959f""##));
+    assert!(svg.contains("Bash:\u{a0}npm\u{a0}test"));
     assert!(!svg.contains("<script") && !svg.contains("href="));
 }
 
@@ -201,7 +274,7 @@ fn subagent(id: &str, call: &str, model: &str) -> crate::trace::SubagentLog {
     crate::trace::SubagentLog { id: id.into(), tool_use_id: Some(call.into()), text: format!("{line}\n"), ..Default::default() }
 }
 
-const SKILL: &str = "---\nname: rev\ndescription: reviews\n---\n# Rev\n\nDispatch a `general-purpose` subagent with [t.md](t.md).\n";
+const SKILL: &str = "---\nname: rev\ndescription: reviews\n---\n# Rev\n\nDispatch a `general-purpose` subagent with [t.md](t.md).\nRun `npm test` first.\n";
 
 fn tree(template: &str) -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
@@ -217,6 +290,7 @@ fn session(root: &Path, name: &str, model: Option<&str>, ran: &str) -> Session {
     let r = root.to_string_lossy().into_owned();
     let mut l = Log::new(&r);
     l.invoke("s1", &format!("{r}/skills/rev"));
+    l.call("b1", "Bash", json!({"command":"npm test -- --ci && ls"}), "ok");
     l.call("r1", "Read", json!({"file_path":format!("{r}/skills/rev/t.md")}), "");
     let mut input = json!({"subagent_type":"general-purpose","prompt":"p"});
     if let Some(m) = model {
@@ -230,11 +304,7 @@ fn arm(root: &Path, sessions: &[Session]) -> ArmInput {
     let model = steering::build(root, &SteeringConfig::default()).unwrap();
     let skills = steering::discover::skills(root).unwrap();
     let ctx = Context { root, model: &model, skills: &skills, ledger: &[] };
-    ArmInput {
-        calls: crate::profile::attrib::attribute(&ctx, sessions).dispatch_calls,
-        sessions: sessions.len(),
-        in_context: in_context(&ctx, sessions),
-    }
+    ArmInput::of(crate::profile::attrib::attribute(&ctx, sessions), sessions.len(), in_context(&ctx, sessions))
 }
 
 #[test]
@@ -247,9 +317,14 @@ fn before_lands_on_the_base_text_after_on_the_working_tree() {
     let a = annotate("main (abc1234)", &files, &before, &after);
     let r = rows(&a.files[0]);
     let header = r.iter().find(|r| r.old == Some(4)).unwrap();
-    assert_eq!(chips_text(&header.before), "1× not set → opus");
+    assert_eq!(header.before.text(), "1× not set → opus");
     let added = r.iter().find(|r| r.tag == Tag::Added).unwrap();
-    assert_eq!((added.new, chips_text(&added.after), added.mark), (Some(6), "1× model: sonnet".into(), Mark::Hit));
+    assert_eq!((added.new, added.after.text(), added.mark), (Some(6), "1× model: sonnet".into(), Mark::Hit));
     assert_eq!(a.files[0].in_context, (Some(1), Some(1)));
+    // The Bash call lands on the skill's `npm test` line, by its shape (`ls` lands nowhere);
+    // the Read of the template on the line linking it.
+    let h: Vec<(&str, u32, &str, &str)> = after.hits.iter().map(|h| (h.path.as_str(), h.line, h.tool.as_str(), h.shape.as_str())).collect();
+    assert_eq!(h, [("skills/rev/SKILL.md", 8, "Bash", "npm test"), ("skills/rev/SKILL.md", 7, "Read", "skills/rev/t.md")]);
+    assert_eq!(a.summary.calls.1, after.traced);
     assert_eq!((a.summary.set_model, a.summary.blocks_hit, a.summary.on_changed), ((0, 1), 1, 1));
 }

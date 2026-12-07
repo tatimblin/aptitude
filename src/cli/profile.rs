@@ -8,7 +8,7 @@ use crate::profile::measure::{self, Context};
 use crate::profile::findings::{self, Findings};
 use crate::profile::render::{self, HotLines};
 use crate::profile::session::Session;
-use crate::profile::{attrib, attrib::Labels, collect::Gathered, pprof, Profile};
+use crate::profile::{annotate, attrib, attrib::Labels, collect::Gathered, pprof, Profile};
 use std::collections::BTreeMap;
 use crate::steering;
 
@@ -65,6 +65,23 @@ pub struct ProfileArgs {
     #[arg(long, value_name = "LABEL", requires = "pprof")]
     pub pprof_split: Option<String>,
 
+    /// Annotate the steering diff since --base REF with what the agent did on each line:
+    /// the subagent dispatches of the --base-sessions (attributed against REF's text) beside
+    /// those of the --sessions (against the working tree), as text, md (a GitHub `diff`
+    /// block) or svg (a figure); written to stdout
+    #[arg(long, value_name = "FORMAT", num_args = 0..=1, require_equals = true, default_missing_value = "text",
+          value_parser = ["text", "md", "svg"], requires = "base", conflicts_with_all = ["json", "files"])]
+    pub annotate: Option<String>,
+
+    /// With --annotate: the git ref the steering changed from (the diff's old side)
+    #[arg(long, value_name = "REF", requires = "annotate")]
+    pub base: Option<String>,
+
+    /// With --annotate: session files (glob) that ran on the --base steering (the "before"
+    /// column); --sessions (or the default logs) are the "after" column
+    #[arg(long, value_name = "GLOB", requires = "annotate")]
+    pub base_sessions: Option<String>,
+
     /// Claude Code projects dir (default: ~/.claude/projects)
     #[arg(long, hide = true)]
     pub projects_dir: Option<PathBuf>,
@@ -115,6 +132,32 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     }
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
+    if let (Some(format), Some(rev)) = (&args.annotate, &args.base) {
+        let before = match (&args.base_sessions, &projects) {
+            (Some(glob), Some(projects)) => {
+                let src = Sources {
+                    projects: projects.clone(),
+                    user: true,
+                    runs: false,
+                    sessions_glob: Some(glob.clone()),
+                    since,
+                    chars_per_token: scfg.chars_per_token,
+                };
+                collect::gather(&root, &src).0
+            }
+            _ => vec![],
+        };
+        let a = annotation(&ctx, &scfg, rev, &before, &sessions)?;
+        print!(
+            "{}",
+            match format.as_str() {
+                "md" => a.md(),
+                "svg" => a.svg(),
+                _ => a.text(),
+            }
+        );
+        return Ok(0);
+    }
     let profile = measure::measure(&ctx, &sessions, gathered);
     // Attribution onto steering lines (only when sessions were read): the findings, and the
     // share of tool calls traced to a line.
@@ -151,6 +194,39 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `--annotate`: the steering files changed since `rev`, with `before` attributed against
+/// `rev`'s tree (extracted to a temp dir, as `lint --base` does) and `after` against the
+/// working tree.
+fn annotation(
+    ctx: &Context,
+    scfg: &steering::SteeringConfig,
+    rev: &str,
+    before: &[Session],
+    after: &[Session],
+) -> anyhow::Result<annotate::Annotation> {
+    let (tree, base_model) = crate::lint::diff::build_base(ctx.root, rev, scfg)?;
+    let base_skills = steering::discover::skills(&tree.root).unwrap_or_default();
+    let base_ctx = Context { root: &tree.root, model: &base_model, skills: &base_skills, ledger: &[] };
+    let steering: std::collections::BTreeSet<PathBuf> =
+        ctx.model.sources.iter().chain(&base_model.sources).map(|s| s.path.clone()).collect();
+    let files: Vec<annotate::FileDiff> = crate::lint::diff::changed_files(ctx.root, rev)?
+        .into_iter()
+        .filter(|p| steering.contains(p))
+        .map(|p| annotate::FileDiff {
+            old: std::fs::read_to_string(tree.root.join(&p)).unwrap_or_default(),
+            new: std::fs::read_to_string(ctx.root.join(&p)).unwrap_or_default(),
+            path: p.to_string_lossy().into_owned(),
+        })
+        .collect();
+    let arm = |cx: &Context, ss: &[Session]| annotate::ArmInput {
+        calls: if ss.is_empty() { vec![] } else { attrib::attribute(cx, ss).dispatch_calls },
+        sessions: ss.len(),
+        in_context: annotate::in_context(cx, ss),
+    };
+    let short = &tree.sha[..tree.sha.len().min(7)];
+    Ok(annotate::annotate(&format!("{rev} ({short})"), &files, &arm(&base_ctx, before), &arm(ctx, after)))
 }
 
 /// The sessions grouped by their labels, each measured and attributed. No sessions: one

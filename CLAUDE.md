@@ -60,6 +60,8 @@ cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files]
 #   [--pprof <out.pb.gz>]            pprof profile: skill › file › headings › item (go tool pprof -http=:)
 #     [--pprof-base <ref>]           + <stem>.base.pb.gz / <stem>.static.pb.gz for -diff_base
 #     [--pprof-split <label>]        + one file per value of origin|test|arm|model|steering_hash
+#   [--base <ref> --annotate[=text|md|svg] [--base-sessions <glob>]]   steering diff since ref, each line
+#                                    with the subagent dispatches before (base sessions) vs after (--sessions)
 
 # Version
 cargo run -- --version
@@ -183,7 +185,8 @@ assertions are written against canonical names regardless of which agent produce
   `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
   `trigger.min_should` / `trigger.max_should_not` breaches.
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
-  logs (skills listed/invoked, skill files opened); `session.rs` is the profile's view of a `Trace`; `attrib.rs`
+  logs (skills listed/invoked, skill files opened); `annotate.rs` is `--annotate` (the steering diff since a ref with
+  each line's dispatches before / after, as text, md or svg); `session.rs` is the profile's view of a `Trace`; `attrib.rs`
   tallies `attribute/`'s answers into rows (hot lines, reads, residency, edges, findings, subagent dispatches); `pprof.rs` writes
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame

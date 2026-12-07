@@ -1,0 +1,43 @@
+**Steering diff `main (abc1234)` → working tree: what the agent did on each changed line.** Subagent dispatches: 4 in 3 sessions before, 5 in 3 after.
+
+- dispatches that set a model: **0/4 → 5/5**
+- changed blocks with dispatches attributed after: **1 of 2**; after-dispatches on changed lines: 2/5
+- dispatches on no line: 0 before, 1 after
+
+`skills/par/SKILL.md` — in context: before 1/3 sessions, after 1/3
+
+```diff
+--- a/skills/par/SKILL.md
++++ b/skills/par/SKILL.md
+ ## 3. Dispatch
+# before: 2× not set → opus
+! after: 1× model: haiku
+@@ ⋮ 1 unchanged line @@
+ All at once.
+ 
++Specify the model on each dispatch;
++an omitted model inherits the session's.
+! after: untraced — no dispatch attributed to lines 15–16
++
+ ## 4. Review
+ 
+@@ after: 1× model: haiku landed on no line (in sessions with only this changed file in context) @@
+```
+
+`skills/rev/t.md` — in context: before 2/3 sessions, after 2/3
+
+```diff
+--- a/skills/rev/t.md
++++ b/skills/rev/t.md
+ Subagent (general-purpose):
+# before: 2× not set → opus
+   description: "Review"
++  model: [MODEL: required]
+! after: 1× model: opus, 1× model: sonnet
+   prompt: |
+     Review it.
+```
+
+- after: 1× model: haiku on CLAUDE.md:2, outside the diff
+
+`# before`: dispatches of the sessions on `main (abc1234)`, on that line; `! after`: of the sessions on the working tree. `not set → opus`: the call set no model and its subagent ran on opus; `model: sonnet`: it asked for sonnet. *untraced*: no dispatch was placed on the added lines (attribution picks one line per dispatch; it is not a verdict on the text).

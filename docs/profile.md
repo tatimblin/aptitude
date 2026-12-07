@@ -173,6 +173,70 @@ Paths under a cached copy are mapped back to the repo skill, so its skill-file t
 in. Only skill invocations and skill-file opens are kept, in aggregate; no prompt text is
 read into the report, and projects are named only with `--show-projects`.
 
+## Annotated steering diff (`--annotate`)
+
+Patch coverage for steering: the diff of a steering PR, with what the agent did on each line
+before and after the change. For a reviewer of a steering change.
+
+```
+aptitude profile [path] --base <ref> --annotate[=text|md|svg] \
+    [--base-sessions '<before glob>'] [--sessions '<after glob>']
+```
+
+- `--base <ref>`: the diff's old side. Files are the steering sources (either side's model)
+  changed since `<ref>`: committed, staged, unstaged and untracked, as `lint --base` reads
+  them. `<ref>`'s tree is extracted to a temp dir (the working tree is never touched).
+- `--base-sessions`: sessions that ran on `<ref>`'s steering (the **before** column),
+  attributed against `<ref>`'s tree. Without it the column is empty.
+- `--sessions` (or the repo's default logs, like the rest of `profile`): sessions on the
+  working tree's steering (the **after** column), attributed against the working tree.
+- Output goes to stdout: `text` (the default), `md` or `svg`. Not with `--json` or `--files`.
+
+Each changed hunk shows with 2 lines of context, plus every unchanged line a dispatch landed
+on in either arm; the lines between collapse to `⋮ N unchanged lines`. Each line carries
+the [subagent dispatches](#subagent-dispatches) attributed to it in each arm, grouped as
+`N× <requested> → <model family it ran on>`: `10× not set → opus` (the call set no model),
+`5× model: sonnet` (it set one and ran on it), `model: sonnet → opus` (it set one and ran on
+another). The before column is numbered by the old text, the after column by the new.
+
+An added line with dispatches is a hit; the other added lines of that block show
+`↑ same block`. A block whose added lines have nothing attributed after is **untraced**:
+no dispatch was placed on it. That is not "ineffective": a dispatch lands on the one line
+that best names it (a `model:` line, the `subagent_type`), and a paragraph of prose can work
+through another line. Dispatches that landed on no line go in a note under the file when
+their session had only that changed file in context, else under the whole annotation, as do
+dispatches on files outside the diff.
+
+The header: dispatches that set a model (before → after, of all dispatches), changed blocks
+with dispatches attributed after (blocks with added text), after-dispatches on changed
+lines, and dispatches on no line per arm. Per file: sessions with it in context (loaded,
+invoked or opened) per arm.
+
+```
+steering diff HEAD (d4b6d3b) → working tree · subagent dispatches: 25 in 15 sessions before, 25 in 15 after
+dispatches that set a model: 0/25 before → 25/25 after
+changed blocks with dispatches attributed after: 1 of 2 · after-dispatches on changed lines: 10/25
+dispatches on no line: 0 before, 3 after
+
+skills/requesting-code-review/code-reviewer.md   in context: before 10/15 sessions, after 10/15
+before              after                              old  new
+10× not set → opus  .                                    8    8   Subagent (general-purpose):
+.                   .                                    9    9     description: "Review code changes"
+.                   5× model: opus, 5× model: sonnet         10 +   model: [MODEL — REQUIRED: choose per ...
+.                   ↑ same block                             11 +          Model Selection; an omitted model ...
+```
+
+`md` is the same as a fenced `diff` block per file (GitHub colours it), with annotation
+lines under the line they belong to: `# before: …` and `! after: …`, and one
+`! after: untraced — …` after an untraced block. The fence is longer than any backtick run
+in the file. `svg` is a self-contained figure (no scripts, no fonts fetched): before and
+after chips per line, colour = the model family it ran on (opus `#6a4ce2`, sonnet `#257de0`,
+haiku `#008a17`), solid when the call set a model, dashed outline when it did not; a gutter
+bar per line (green: added line with dispatches, amber: untraced, grey: unchanged line with
+dispatches); header figures and a legend. All three are deterministic.
+
+Tool-call hits (hot lines) are not annotated yet: only dispatches.
+
 ## pprof
 
 ```

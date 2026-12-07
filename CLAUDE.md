@@ -60,6 +60,8 @@ cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files]
 #   [--pprof <out.pb.gz>]            pprof profile: skill › file › headings › item (go tool pprof -http=:)
 #     [--pprof-base <ref>]           + <stem>.base.pb.gz / <stem>.static.pb.gz for -diff_base
 #     [--pprof-split <label>]        + one file per value of origin|test|arm|model|steering_hash
+#   [--base <ref> --annotate[=text|md|svg] [--base-sessions <glob>] [--json]]   steering diff since ref,
+#                                    each line with the dispatches + tool calls before (base sessions) vs after
 
 # Version
 cargo run -- --version
@@ -125,7 +127,7 @@ assertions are written against canonical names regardless of which agent produce
   `Trace { meta, events, texts }`: `Event::{Call, Load, Listing, Api, Prompt, Compaction,
   Injected, MaxTurns}`, calls with `Outcome { status, decided_by, reason_code (refined by
   reasons::code), text }`. `derive.rs` holds what readers take from it (`usage`,
-  `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, ...);
+  `api_calls`, `model_id`, `cwd`, `listed`, `seen_context`, `dispatch_spend`: each main-log Agent call's subagent spend, ...);
   `Trace::tool_calls` is the assertions' view. Kiro gets `Trace::from_calls` (no outcomes).
 - **command/** — The one shell lexer: `Script::parse(cmd)` (quotes, escapes, heredoc bodies
   as data, `\` continuations, `;` `&&` `||` `|` `&`, subshells, `{ ...; }` groups, `$(...)` and
@@ -183,8 +185,9 @@ assertions are written against canonical names regardless of which agent produce
   `trigger.prompts`), runs plus `trigger.confirm_runs` reruns of misses, report with
   `trigger.min_should` / `trigger.max_should_not` breaches.
 - **profile/** — static view (sources, load mode, tokens) plus measured columns from session
-  logs (skills listed/invoked, skill files opened); `session.rs` is the profile's view of a `Trace`; `attrib.rs`
-  tallies `attribute/`'s answers into rows (hot lines, reads, residency, edges, findings); `pprof.rs` writes
+  logs (skills listed/invoked, skill files opened); `annotate.rs` is `--annotate` (the steering diff since a ref with
+  each line's dispatches and tool calls before / after, as text, md, svg or JSON); `session.rs` is the profile's view of a `Trace`; `attrib.rs`
+  tallies `attribute/`'s answers into rows (hot lines, reads, residency, edges, findings, subagent dispatches); `pprof.rs` writes
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
   names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report

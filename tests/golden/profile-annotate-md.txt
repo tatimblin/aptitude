@@ -1,0 +1,56 @@
+**Steering diff `main (abc1234)` → working tree: what the agent did on each changed line.** 3 sessions before, 3 after; subagent dispatches: 4 before, 5 after; tool calls on a steering line: 2 before, 6 after.
+
+- dispatches that set a model: **0/4 → 5/5**
+- changed blocks with anything attributed after: **2 of 3**; on changed lines after: 2/5 dispatches, 3/6 tool calls
+- dispatches on no line: 0 before, 1 after
+
+`rules/test.md` — in context: before 0/3 sessions, after 0/3
+
+```diff
+--- a/rules/test.md
++++ b/rules/test.md
+ 
+ Run the tests.
+# before: 2× Bash: npm test
+! after: 1× Bash: npm test
++Run `npm test` and `npm run lint` before you commit.
+! after: 3× Bash: npm test, 1× Bash: npm run
+```
+
+`skills/par/SKILL.md` — in context: before 1/3 sessions, after 1/3
+
+```diff
+--- a/skills/par/SKILL.md
++++ b/skills/par/SKILL.md
+ ## 3. Dispatch
+# before: 2× not set → opus
+! after: 1× model: haiku
+@@ ⋮ 1 unchanged line @@
+ All at once.
+ 
++Specify the model on each dispatch;
++an omitted model inherits the session's.
+! after: untraced — no dispatch or tool call attributed to lines 15–16
++
+ ## 4. Review
+ 
+@@ after: 1× model: haiku landed on no line (in sessions with only this changed file in context) @@
+```
+
+`skills/rev/t.md` — in context: before 2/3 sessions, after 2/3
+
+```diff
+--- a/skills/rev/t.md
++++ b/skills/rev/t.md
+ Subagent (general-purpose):
+# before: 2× not set → opus
+   description: "Review"
++  model: [MODEL: required]
+! after: 1× model: opus, 1× model: sonnet
+   prompt: |
+     Review it.
+```
+
+- after: 1× model: haiku on CLAUDE.md:2, outside the diff
+
+`# before`: what the sessions on `main (abc1234)` did on that line; `! after`: the sessions on the working tree. `not set → opus`: a subagent dispatch that set no model and ran on opus; `model: sonnet`: one that asked for sonnet; `Bash: npm test`: tool calls traced to the line. *untraced*: nothing was placed on the added lines (attribution picks one line per call; it is not a verdict on the text).

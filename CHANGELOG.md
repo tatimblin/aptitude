@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+- `profile` with session logs now follows subagent dispatches. Each main-session `Agent`/`Task` call is linked to its subagent's log (by the meta's `toolUseId`, else by `toolUseResult.agentId`), with the subagents it started rolled in. For each dispatch it reports the model requested (`(inherit)` when unset), the model the subagent actually ran on, and the tokens it spent. A dispatch is placed on the skill line that set it up, else on the file read that turn, else counted as unattributed. The call's prompt and description pick the block it was written from (a template, or a paragraph) by the text they share; otherwise a `model:` line scores highest, and when the call sets a model, prose about the model ("Specify the model explicitly…") counts too. A template with a `prompt:` the call's prompt does not share is not evidence.
+  - Text: a `subagent dispatches` section. `--json`: `dispatches` (`rows`, `unattributed`, `ties`, and every call in `calls`).
+  - pprof: two new sample types, `dispatches` (one per call) and `subagent_tokens`, on `<family>.requested` › `<family>.ran on <id>` frames under the line (`inherit.requested (none: inherits session model)` when the call set no model), with the sample labels `requested_model`, `subagent_model` and `subagent_type`. The model frames are coloured by family in the flame graph (opus violet, sonnet blue, haiku green, inherit yellow, other orange); their stored names carry a colour key (`m181/opus.requested`) that the flame graph hides. When the dispatch's line is not the first line of its item, a `<line>: <text>` frame names it (`10: model: [MODEL — REQUIRED…`).
+- `profile --label KEY=VALUE` (repeatable, with `--pprof`): a string label on every sample of the file, so profiles stay apart once merged, and a key for `--pprof-split`. Keys aptitude sets itself (`origin`, `arm`, `model`, …) are refused. Two arms side by side, coloured by model: `go tool pprof -http=: -sample_index=dispatches -tagroot=variant A.pb.gz B.pb.gz` (printed after `--pprof` when the sessions have dispatches).
+- `profile --base <ref> --annotate[=text|md|svg]`: patch coverage for steering. The steering files changed since `<ref>`, as diff hunks, with the subagent dispatches and tool calls attributed to each line before (`--base-sessions`, attributed against `<ref>`'s text) and after (`--sessions`, against the working tree): `10× not set → opus`, `5× model: sonnet`, `12× Bash: git diff`. Added lines with nothing attributed are flagged untraced. A header gives dispatches that set a model before → after, changed blocks with anything attributed, dispatches and tool calls on changed lines, and dispatches on no line. `md` is a GitHub-rendered `diff` block with `# before` / `! after` lines; `svg` a self-contained figure; `--json` the same content as JSON.
+
+### Fixed
+- `profile` with session logs charged every session's `tokens` for the profiled repo's current text, not the text the session read, so sessions run against another version of a skill paid for lines they never saw (two arms run on two versions and profiled against one checkout came out equal). Each time a steering file's text entered context (load, invocation, read), the session is now charged for the version it had, from the log (or git, as for the findings): a line added since costs it nothing, a line it saw that was changed or removed since counts under `(removed since)` beneath its nearest surviving heading. Only a version with unknown text is charged as the working tree's; the text header, `--json` (`charged_text`) and the pprof comment count those.
+
+### Fixed
+- A fenced block that quotes a fence of its own indented four or more columns (a prompt template with a ```` ```bash ```` block in its prompt) no longer ends at the inner delimiter: a closing delimiter is indented at most 3 columns past the opening one. The rest of such a template was read as prose, and its last delimiter opened a fence to the end of the file.
+
 ## 0.7.1
 
 ### Fixed

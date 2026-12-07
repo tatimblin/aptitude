@@ -23,7 +23,10 @@
 //!   `slash:<meta uuid>` (input `{skill, args}`, outcome success) plus its injected body;
 //! - prompts (main log): user lines that are neither tool results nor meta;
 //! - compaction (main log): a `system` line with `subtype == "compact_boundary"`, or (older
-//!   logs) an `isCompactSummary` user line.
+//!   logs) an `isCompactSummary` user line;
+//! - which call started a subagent: `toolUseId` of its `.meta.json`, else the main log's
+//!   result line of an `Agent`/`Task` call whose `toolUseResult.agentId` names it; its
+//!   parent subagent: `parentAgentId` ([`Trace::dispatch_spend`]).
 //!
 //! A line repeated with the same `uuid` is read once, except that its tool calls are kept,
 //! marked [`Call::repeat`] (as is a tool_use repeated with the same id), and its message
@@ -37,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{text_hash, Api, Call, DecidedBy, Event, Load, LoadHow, Outcome, TokenCounts, Trace, TraceMeta};
+use super::{text_hash, Api, Call, DecidedBy, Event, Load, LoadHow, Outcome, Subagent, TokenCounts, Trace, TraceMeta};
 use crate::parser::{AgentRef, ToolOutcome};
 
 /// One subagent log of a session (`<session>/subagents/agent-<id>.jsonl`).
@@ -49,6 +52,14 @@ pub struct SubagentLog {
     pub agent_type: Option<String>,
     /// `spawnDepth` from its `.meta.json` (1 without one).
     pub depth: Option<u32>,
+    /// `toolUseId` from its `.meta.json`: the `Agent`/`Task` call that started it (in its
+    /// parent's log). Missing for some.
+    pub tool_use_id: Option<String>,
+    /// `parentAgentId` from its `.meta.json`: the subagent that started it (depth >= 2).
+    pub parent_id: Option<String>,
+    /// `model` from its `.meta.json`: the requested alias (`sonnet`), or the inherited model
+    /// id when the call set none.
+    pub model: Option<String>,
     /// The JSONL text.
     pub text: String,
 }
@@ -61,6 +72,14 @@ pub fn decode_claude(main: &str, subagents: Option<&[SubagentLog]>) -> Trace {
     d.trace.meta = TraceMeta { agent: "claude", subagents_dir: subagents.is_some(), ..Default::default() };
     d.file(main, 0, None, "");
     for (i, sub) in subagents.unwrap_or_default().iter().enumerate() {
+        d.trace.subagents.push(Subagent {
+            id: sub.id.clone(),
+            file: i + 1,
+            depth: sub.depth.unwrap_or(1),
+            tool_use_id: sub.tool_use_id.clone(),
+            parent_id: sub.parent_id.clone(),
+            model: sub.model.clone(),
+        });
         let agent = AgentRef {
             agent_type: sub.agent_type.clone().unwrap_or_else(|| "unknown".to_string()),
             id: sub.id.clone(),
@@ -90,7 +109,15 @@ pub fn read_claude(path: &Path, settle: Duration) -> anyhow::Result<Trace> {
         match std::fs::read_to_string(&f.jsonl) {
             Ok(text) => {
                 let meta = f.meta.unwrap_or_default();
-                logs.push(SubagentLog { id: f.id, agent_type: meta.agent_type, depth: meta.spawn_depth, text });
+                logs.push(SubagentLog {
+                    id: f.id,
+                    agent_type: meta.agent_type,
+                    depth: meta.spawn_depth,
+                    tool_use_id: meta.tool_use_id,
+                    parent_id: meta.parent_agent_id,
+                    model: meta.model,
+                    text,
+                });
             }
             Err(e) => unreadable.push(format!("Failed to parse subagent log {}: {e}", f.jsonl.display())),
         }
@@ -121,6 +148,9 @@ struct SubagentMeta {
     spawn_depth: Option<u32>,
     request_shape: Option<String>,
     finished: Option<bool>,
+    tool_use_id: Option<String>,
+    parent_agent_id: Option<String>,
+    model: Option<String>,
 }
 
 impl SubagentMeta {
@@ -374,6 +404,12 @@ impl Decoder {
                 continue;
             }
             let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else { continue };
+            // An Agent/Task call's result names the subagent it started.
+            if main {
+                if let Some(agent) = o.pointer("/toolUseResult/agentId").and_then(Value::as_str) {
+                    self.trace.agent_results.entry(agent.to_string()).or_insert_with(|| id.to_string());
+                }
+            }
             let status = if denied {
                 ToolOutcome::Denied
             } else if b.get("is_error").and_then(Value::as_bool) == Some(true) {

@@ -4,6 +4,7 @@ exit: 0
 profile of <TMP>/project: 11 sessions (0 yours, 11 aptitude runs via ledger)
 Measured columns are counts from session logs.
 Tokens are estimates (chars / steering.chars_per_token).
+Steering text entering context: 9 entries, each charged as the version the session had: 0 another version than the working tree's, 0 of unknown text charged as the working tree's.
 
 findings (11 sessions: 0 yours, 11 runs)
   failed calls by steering line (8 failed calls in all; each on one line, a compound command on its first part's):

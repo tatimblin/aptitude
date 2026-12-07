@@ -343,6 +343,27 @@ fn parse_simple(simple: &str) -> Option<(String, Option<String>, Vec<String>)> {
     Some((word, sub.map(|s| s.to_string()), flags))
 }
 
+/// A short name for one part of a command, never its arguments: the script it runs plus its
+/// subcommand (`local_routine.py add`, [`crate::command::Script::shape`]), else the command
+/// word plus its subcommand (`npm test`, `git status`, `grep`). What `profile --annotate`
+/// groups a line's tool calls by.
+pub fn part_shape(part: &str) -> String {
+    const INTERPRETERS: [&str; 9] = ["python", "python3", "node", "bash", "sh", "zsh", "ruby", "perl", "uv"];
+    let script = crate::command::Script::parse(part).shape();
+    let script = script.trim_end_matches(", variable set");
+    match parse_simple(part) {
+        // A script run directly or by an interpreter; never a script named as an argument
+        // (`git show HEAD -- bank/ledger.py`).
+        Some((word, _, _)) if script.contains('.') && (word.contains('.') || INTERPRETERS.contains(&word.as_str())) => {
+            script.to_string()
+        }
+        Some((word, Some(sub), _)) => format!("{word} {sub}"),
+        Some((word, None, _)) => word,
+        None if script.is_empty() => crate::fmt::truncate_chars(part.trim(), 24),
+        None => script.to_string(),
+    }
+}
+
 /// `(command word, subcommand, --flags)` of each simple command in doc text (heredoc
 /// bodies are data, never commands).
 fn doc_commands(text: &str) -> Vec<(String, Option<String>, Vec<String>)> {
@@ -545,6 +566,19 @@ mod tests {
 
     fn lines_of(p: &Prescription) -> Vec<u32> {
         p.lines().into_iter().map(|(_, l)| l).collect()
+    }
+
+    #[test]
+    fn part_shapes_keep_the_command_and_its_subcommand() {
+        let s = part_shape;
+        assert_eq!(s("npm test -- --watch"), "npm test");
+        assert_eq!(s("git log --oneline -5"), "git log");
+        assert_eq!(s("grep -rn foo src/"), "grep");
+        assert_eq!(s("python3 scripts/local_routine.py add --at 1"), "local_routine.py add");
+        assert_eq!(s("./scripts/ab.sh t.yaml 5"), "ab.sh");
+        assert_eq!(s("git show e180035 -- bank/ledger.py"), "git show");
+        assert_eq!(s("/usr/bin/make check"), "make check");
+        assert_eq!(s("cd src"), "cd");
     }
 
     #[test]

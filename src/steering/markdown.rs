@@ -483,9 +483,12 @@ impl<'a> Parser<'a> {
     fn fence(&mut self, i: usize, out: &mut Vec<Fence>) -> usize {
         let (c, run, lang) = fence_open(self.lines[i]).expect("fence");
         out.push(Fence::Delim);
+        // A closing delimiter is indented at most 3 columns past the opening one: a deeper
+        // one is the fence's text (a template that quotes a fence of its own).
+        let max_indent = indent(self.lines[i]) + 3;
         let mut j = i + 1;
         while j < self.lines.len() {
-            if fence_close(self.lines[j], c, run) {
+            if indent(self.lines[j]) <= max_indent && fence_close(self.lines[j], c, run) {
                 out.push(Fence::Delim);
                 self.fences.push(Fenced { lang, open: (i + 1) as u32, last: j as u32 });
                 return j;
@@ -960,5 +963,10 @@ mod tests {
         // A fence indented four spaces at top level is an indented paragraph, not a fence.
         let ix = LineIndex::markdown("    ```bash\n    make\n    ```\n");
         assert!(ix.fences.is_empty() && !ix.is_shell(1));
+        // A template quoting a fence of its own, indented four or more: the inner delimiters
+        // are the template's text; the fence ends at the outer one.
+        let ix = LineIndex::markdown("```text\nprompt: |\n    ```bash\n    git diff\n    ```\n    more\n```\nafter\n");
+        assert_eq!(ix.fences.iter().map(|f| (f.open, f.last)).collect::<Vec<_>>(), [(1, 6)]);
+        assert_eq!(ix.kinds[5..], [Code, Code, Prose]);
     }
 }

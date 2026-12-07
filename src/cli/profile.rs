@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::profile::collect::{self, Sources};
 use crate::profile::measure::{self, Context};
 use crate::profile::findings::{self, Findings};
-use crate::profile::render::{self, HotLines};
+use crate::profile::render::{self, ChargedText, HotLines};
 use crate::profile::session::Session;
-use crate::profile::{attrib, attrib::Labels, collect::Gathered, pprof, Profile};
+use crate::profile::{annotate, attrib, attrib::Labels, collect::Gathered, pprof, Profile};
 use std::collections::BTreeMap;
 use crate::steering;
 
@@ -35,7 +35,7 @@ pub struct ProfileArgs {
     #[arg(long)]
     pub files: bool,
 
-    /// Print the profile summary as JSON
+    /// Print the profile summary as JSON (with --annotate: the annotation as JSON)
     #[arg(long)]
     pub json: bool,
 
@@ -61,9 +61,33 @@ pub struct ProfileArgs {
     pub pprof_base: Option<String>,
 
     /// With --pprof: also write one profile per value of this session label
-    /// (origin, test, arm, model, steering_hash) as `<stem>.<label>-<value>.pb.gz`
+    /// (origin, test, arm, model, steering_hash, or a --label key) as
+    /// `<stem>.<label>-<value>.pb.gz`
     #[arg(long, value_name = "LABEL", requires = "pprof")]
     pub pprof_split: Option<String>,
+
+    /// With --pprof: a string label on every sample (repeatable), e.g. `--label variant=before`;
+    /// tell two profiles apart once merged (`go tool pprof -tagroot=variant A.pb.gz B.pb.gz`).
+    /// Keys aptitude sets itself (origin, test, arm, model, ...) are refused
+    #[arg(long = "label", value_name = "KEY=VALUE", requires = "pprof")]
+    pub labels: Vec<String>,
+
+    /// Annotate the steering diff since --base REF with what the agent did on each line:
+    /// the subagent dispatches and tool calls of the --base-sessions (attributed against
+    /// REF's text) beside those of the --sessions (against the working tree), as text, md (a
+    /// GitHub `diff` block) or svg (a figure); with --json, as JSON; written to stdout
+    #[arg(long, value_name = "FORMAT", num_args = 0..=1, require_equals = true, default_missing_value = "text",
+          value_parser = ["text", "md", "svg"], requires = "base", conflicts_with = "files")]
+    pub annotate: Option<String>,
+
+    /// With --annotate: the git ref the steering changed from (the diff's old side)
+    #[arg(long, value_name = "REF", requires = "annotate")]
+    pub base: Option<String>,
+
+    /// With --annotate: session files (glob) that ran on the --base steering (the "before"
+    /// column); --sessions (or the default logs) are the "after" column
+    #[arg(long, value_name = "GLOB", requires = "annotate")]
+    pub base_sessions: Option<String>,
 
     /// Claude Code projects dir (default: ~/.claude/projects)
     #[arg(long, hide = true)]
@@ -115,23 +139,69 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     }
     let ledger = crate::ledger::read(&root);
     let ctx = Context { root: &root, model: &model, skills: &skills, ledger: &ledger };
+    if let (Some(format), Some(rev)) = (&args.annotate, &args.base) {
+        anyhow::ensure!(
+            !args.json || format == "text",
+            "--annotate={format} --json: --json prints the annotation as JSON; drop ={format}"
+        );
+        let before = match (&args.base_sessions, &projects) {
+            (Some(glob), Some(projects)) => {
+                let src = Sources {
+                    projects: projects.clone(),
+                    user: true,
+                    runs: false,
+                    sessions_glob: Some(glob.clone()),
+                    since,
+                    chars_per_token: scfg.chars_per_token,
+                };
+                collect::gather(&root, &src).0
+            }
+            _ => vec![],
+        };
+        let a = annotation(&ctx, &scfg, rev, &before, &sessions)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&a.json())?);
+            return Ok(0);
+        }
+        print!(
+            "{}",
+            match format.as_str() {
+                "md" => a.md(),
+                "svg" => a.svg(),
+                _ => a.text(),
+            }
+        );
+        return Ok(0);
+    }
     let profile = measure::measure(&ctx, &sessions, gathered);
     // Attribution onto steering lines (only when sessions were read): the findings, and the
     // share of tool calls traced to a line.
     let attribution = (!sessions.is_empty()).then(|| attrib::attribute(&ctx, &sessions));
     let hot = attribution.as_ref().map(HotLines::of);
+    let charged = attribution.as_ref().map(ChargedText::of);
     let found: Option<Findings> = attribution.as_ref().map(|a| findings::build(&ctx, &profile, a));
     if let Some(out) = &args.pprof {
-        write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), found.as_ref(), scfg.chars_per_token, &scfg, out)?;
+        let comment = match &charged {
+            Some(c) => format!("{}; steering text entering context: {}", pprof::comment(&profile, hot.as_ref()), c.summary()),
+            None => pprof::comment(&profile, hot.as_ref()),
+        };
+        write_pprof(args, &ctx, &sessions, &profile, &comment, found.as_ref(), scfg.chars_per_token, &scfg, out)?;
     }
+    let dispatches = attribution.as_ref().and_then(|a| render::Dispatches::of(a, &root, &skills));
     if args.json {
         let mut v = serde_json::to_value(&profile)?;
         if let Some(obj) = v.as_object_mut() {
             if let Some(h) = &hot {
                 obj.insert("hot_lines".into(), serde_json::to_value(h)?);
             }
+            if let Some(c) = &charged {
+                obj.insert("charged_text".into(), serde_json::to_value(c)?);
+            }
             if let Some(f) = &found {
                 obj.insert("findings".into(), serde_json::to_value(f)?);
+            }
+            if let Some(d) = &dispatches {
+                obj.insert("dispatches".into(), serde_json::to_value(d)?);
             }
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -141,20 +211,99 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         }
         print!("{}", render::files(&profile, &model));
     } else {
-        print!("{}", render::text(&profile, found.as_ref()));
+        print!("{}", render::text_charged(&profile, found.as_ref(), charged.as_ref()));
+        if let Some(d) = &dispatches {
+            print!("{}", d.text());
+        }
     }
     Ok(0)
 }
 
-/// The sessions grouped by their labels, each measured and attributed. No sessions: one
-/// unlabeled static group.
-fn groups(ctx: &Context, sessions: &[Session], overall: &Profile) -> Vec<pprof::Group> {
+/// `--annotate`: the steering files changed since `rev`, with `before` attributed against
+/// `rev`'s tree (extracted to a temp dir, as `lint --base` does) and `after` against the
+/// working tree.
+fn annotation(
+    ctx: &Context,
+    scfg: &steering::SteeringConfig,
+    rev: &str,
+    before: &[Session],
+    after: &[Session],
+) -> anyhow::Result<annotate::Annotation> {
+    let (tree, base_model) = crate::lint::diff::build_base(ctx.root, rev, scfg)?;
+    let base_skills = steering::discover::skills(&tree.root).unwrap_or_default();
+    let base_ctx = Context { root: &tree.root, model: &base_model, skills: &base_skills, ledger: &[] };
+    let steering: std::collections::BTreeSet<PathBuf> =
+        ctx.model.sources.iter().chain(&base_model.sources).map(|s| s.path.clone()).collect();
+    let files: Vec<annotate::FileDiff> = crate::lint::diff::changed_files(ctx.root, rev)?
+        .into_iter()
+        .filter(|p| steering.contains(p))
+        .map(|p| annotate::FileDiff {
+            old: std::fs::read_to_string(tree.root.join(&p)).unwrap_or_default(),
+            new: std::fs::read_to_string(ctx.root.join(&p)).unwrap_or_default(),
+            path: p.to_string_lossy().into_owned(),
+        })
+        .collect();
+    let arm = |cx: &Context, ss: &[Session]| {
+        let a = if ss.is_empty() { Default::default() } else { attrib::attribute(cx, ss) };
+        annotate::ArmInput::of(a, ss.len(), annotate::in_context(cx, ss))
+    };
+    let short = &tree.sha[..tree.sha.len().min(7)];
+    Ok(annotate::annotate(&format!("{rev} ({short})"), &files, &arm(&base_ctx, before), &arm(ctx, after)))
+}
+
+/// Label keys `--label` may not set: the group labels and the sample labels aptitude sets.
+const RESERVED_LABELS: [&str; 11] = [
+    "origin",
+    "test",
+    "arm",
+    "model",
+    "steering_hash",
+    "agent",
+    "requested_model",
+    "subagent_model",
+    "subagent_type",
+    "n",
+    "n_as_is",
+];
+
+/// The `--label key=value` pairs. Keys are letters, digits, `_` and `-`, not a key aptitude
+/// sets itself ([`RESERVED_LABELS`]: `arm` is already `as_is` / `without_context` / … on runs).
+pub fn parse_labels(raw: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for r in raw {
+        let Some((k, v)) = r.split_once('=') else {
+            anyhow::bail!("--label {r}: expected KEY=VALUE");
+        };
+        let (k, v) = (k.trim(), v.trim());
+        anyhow::ensure!(
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "--label {r}: the key must be letters, digits, `_` or `-`"
+        );
+        anyhow::ensure!(!v.is_empty(), "--label {r}: empty value");
+        anyhow::ensure!(
+            !RESERVED_LABELS.contains(&k),
+            "--label {k}: aptitude sets `{k}` itself; pick another key (e.g. --label variant={v})"
+        );
+        anyhow::ensure!(out.insert(k.to_string(), v.to_string()).is_none(), "--label {k}: given twice");
+    }
+    Ok(out)
+}
+
+/// The sessions grouped by their labels (plus the `--label` pairs), each measured and
+/// attributed. No sessions: one static group, labeled only by `extra`.
+fn groups(ctx: &Context, sessions: &[Session], overall: &Profile, extra: &BTreeMap<String, String>) -> Vec<pprof::Group> {
     if sessions.is_empty() {
-        return vec![pprof::Group::unlabeled(overall.clone())];
+        let mut g = pprof::Group::unlabeled(overall.clone());
+        if !extra.is_empty() {
+            g.labels = Some(Labels { extra: extra.clone(), ..Default::default() });
+        }
+        return vec![g];
     }
     let mut by: BTreeMap<Labels, Vec<Session>> = BTreeMap::new();
     for s in sessions {
-        by.entry(Labels::of(s)).or_default().push(s.clone());
+        let mut l = Labels::of(s);
+        l.extra = extra.clone();
+        by.entry(l).or_default().push(s.clone());
     }
     let mut installed_summary = overall.gathered.installed.clone();
     by.into_iter()
@@ -178,18 +327,27 @@ fn write_pprof(
     ctx: &Context,
     sessions: &[Session],
     profile: &Profile,
-    hot: Option<&HotLines>,
+    comment: &str,
     found: Option<&Findings>,
     cpt: f64,
     scfg: &steering::SteeringConfig,
     out: &Path,
 ) -> anyhow::Result<()> {
     let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
-    let gs = groups(ctx, sessions, profile);
-    std::fs::write(out, pprof::bytes_groups(&gs, &inp, &pprof::comment(profile, hot))?)?;
+    let extra = parse_labels(&args.labels)?;
+    let gs = groups(ctx, sessions, profile, &extra);
+    std::fs::write(out, pprof::bytes_groups(&gs, &inp, comment)?)?;
     let o = out.display();
     eprintln!("wrote {o}; from the repo root:");
     eprintln!("  go tool pprof -http=: {o}");
+    if gs.iter().any(|g| !g.attrib.dispatch_calls.is_empty()) {
+        // The behavior view: dispatches per line, coloured by model; with --label, two arms
+        // side by side.
+        match extra.keys().next() {
+            Some(k) => eprintln!("  go tool pprof -http=: -sample_index=dispatches -tagroot={k} {o} OTHER.pb.gz"),
+            None => eprintln!("  go tool pprof -http=: -sample_index=dispatches {o}"),
+        }
+    }
     let none = Findings::default();
     eprintln!("  {}", findings::pprof_hint(found.unwrap_or(&none), out));
 
@@ -244,6 +402,19 @@ fn split_diffs(key: &str, written: &[(String, PathBuf)]) -> Vec<(PathBuf, PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_parse_and_refuse_reserved_keys() {
+        let p = |v: &[&str]| parse_labels(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let ok = p(&["variant=A: dev", "run-id=7"]).unwrap();
+        assert_eq!(ok.get("variant").map(String::as_str), Some("A: dev"));
+        assert_eq!(ok.get("run-id").map(String::as_str), Some("7"));
+        for bad in ["arm=A", "model=x", "variant", "=x", "v=", "a b=c"] {
+            assert!(p(&[bad]).is_err(), "{bad}");
+        }
+        assert!(p(&["v=1", "v=2"]).is_err(), "twice");
+        assert!(p(&["arm=x"]).unwrap_err().to_string().contains("variant=x"), "suggests another key");
+    }
 
     #[test]
     fn split_diffs_pair_arms_with_as_is_never_trigger() {

@@ -6,8 +6,14 @@
 //! - reads: `Read` (with `offset`/`limit`), Bash `cat` / `head` / `sed -n 'A,Bp'` of a
 //!   steering file (the same, residency included), and `Grep` content hits, per line read;
 //! - residency: how many API calls each loaded file sat through after it entered context;
+//! - held: the version of a file the session had each time its text entered context (load,
+//!   invocation, read), what pprof's `tokens` charge ([`crate::attribute::store::Held`]);
 //! - edges: which reference line led to a skill file being opened
 //!   ([`crate::attribute::Attributor::edge`]);
+//! - dispatches: each main-log `Agent`/`Task` call on the skill line that set it up
+//!   ([`crate::attribute::Attributor::dispatch`]), else on the one skill file the main agent
+//!   read in that turn (a file-level `(dispatch)` spot), with the models it asked for and ran
+//!   on and the tokens its subagent spent ([`crate::trace::Trace::dispatch_spend`]);
 //! - calls: per line, the failed calls (denied, errored) and the permission prompts the
 //!   user answered with an approval (`decided_by` `user_*`), with the sessions, commands and
 //!   reasons behind them: what `profile`'s findings list. One call is one entry, on its
@@ -26,11 +32,12 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::measure::{is_build_artifact, Context, PathMap};
-use super::session::{Call, Session};
+use super::session::{Call, Dispatch, Session};
 use crate::attribute::paths::{bash_reads, line_range};
-use crate::attribute::store::Place;
+use crate::attribute::store::{Held, Place};
 use crate::attribute::versions::Via;
-use crate::attribute::{Attributor, InContext, Line, TextStore};
+use crate::attribute::{Attributor, InContext, Line, Match, TextStore};
+use crate::ledger::Usage;
 use crate::parser::ToolOutcome;
 use crate::steering::shell::AskKind;
 use crate::steering::SourceKind;
@@ -49,6 +56,10 @@ pub struct Labels {
     pub model: Option<String>,
     /// Steering hash, for runs.
     pub steering_hash: Option<String>,
+    /// `profile --label key=value`: the same on every group (e.g. `variant=A` to tell two
+    /// profiles apart once merged).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 impl Labels {
@@ -65,6 +76,7 @@ impl Labels {
             arm: s.arm.clone(),
             model: s.model.clone(),
             steering_hash: s.steering_hash.clone(),
+            extra: Default::default(),
         }
     }
 }
@@ -181,6 +193,138 @@ impl CallTally {
     }
 }
 
+/// Where a subagent dispatch landed in a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchAt {
+    /// A current line (1-based).
+    Line(u32),
+    /// A line of another version, off the current lines.
+    Off(OffLine),
+    /// No line matched; the file is the one skill file the main agent read in that turn.
+    File,
+}
+
+/// The requested model of a dispatch that set none.
+pub const INHERIT: &str = "(inherit)";
+/// The actual model of a dispatch with no subagent log tied to it.
+pub const NO_LOG: &str = "(no subagent log)";
+
+/// What dispatches that ran on one model spent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ModelSpend {
+    /// Dispatches.
+    pub dispatches: u64,
+    /// Raw tokens (every kind summed).
+    pub tokens: u64,
+    /// By kind.
+    pub usage: Usage,
+    /// API calls.
+    pub api_calls: u64,
+}
+
+impl ModelSpend {
+    fn add(&mut self, u: &Usage, api_calls: u64) {
+        self.dispatches += 1;
+        self.tokens += u.total();
+        self.usage.input += u.input;
+        self.usage.cache_read += u.cache_read;
+        self.usage.cache_write_5m += u.cache_write_5m;
+        self.usage.cache_write_1h += u.cache_write_1h;
+        self.usage.output += u.output;
+        self.api_calls += api_calls;
+    }
+}
+
+/// Subagent dispatches that landed on one spot (or on none).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchTally {
+    /// Dispatches.
+    pub calls: u64,
+    /// Sessions (log paths) with at least one.
+    pub sessions: BTreeSet<PathBuf>,
+    /// By requested model (the call's `model`; [`INHERIT`] when unset).
+    pub requested: BTreeMap<String, u64>,
+    /// By the model the subagent ran on ([`NO_LOG`] without a subagent log).
+    pub actual: BTreeMap<String, ModelSpend>,
+    /// `(requested model, actual model, subagent_type)` → (dispatches, raw tokens): the
+    /// pprof samples.
+    #[serde(skip)]
+    pub samples: BTreeMap<(String, String, String), (u64, u64)>,
+}
+
+impl DispatchTally {
+    fn add(&mut self, s: &Session, d: &Dispatch) {
+        self.calls += 1;
+        self.sessions.insert(s.path.clone());
+        let requested = d.model.clone().unwrap_or_else(|| INHERIT.into());
+        *self.requested.entry(requested.clone()).or_default() += 1;
+        let actual = d.actual();
+        let (u, n) = d.spend.as_ref().map_or((Usage::default(), 0), |sp| (sp.usage, sp.api_calls));
+        self.actual.entry(actual.clone()).or_default().add(&u, n);
+        let e = self.samples.entry((requested, actual, d.subagent_type.clone().unwrap_or_default())).or_default();
+        e.0 += 1;
+        e.1 += u.total();
+    }
+}
+
+impl Dispatch {
+    /// The model its subagent ran on, or [`NO_LOG`].
+    pub fn actual(&self) -> String {
+        self.spend.as_ref().and_then(|sp| sp.model.clone()).unwrap_or_else(|| NO_LOG.into())
+    }
+}
+
+/// One dispatch, where it landed: what `profile --json` lists per call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchCall {
+    /// The session's log.
+    pub session: PathBuf,
+    /// tool_use id.
+    pub id: String,
+    /// The call's `subagent_type`.
+    pub subagent_type: Option<String>,
+    /// The call's `description`.
+    pub description: Option<String>,
+    /// The call's `model`, or [`INHERIT`].
+    pub requested: String,
+    /// The model its subagent ran on, or [`NO_LOG`].
+    pub actual: String,
+    /// Raw tokens of its subagent (and the subagents that one started).
+    pub tokens: u64,
+    /// By kind.
+    pub usage: Usage,
+    /// API calls.
+    pub api_calls: u64,
+    /// Subagent logs rolled in.
+    pub agents: u32,
+    /// `(repo-relative path, spot)`, when it landed.
+    pub at: Option<(String, DispatchAt)>,
+    /// Lines tied for it (it landed nowhere).
+    pub tied: bool,
+}
+
+/// One tool call on a current steering line (a hot line): what `profile --annotate` lists
+/// per line. A call whose parts land on several lines has one entry per line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CallHit {
+    /// The session's log.
+    pub session: PathBuf,
+    /// tool_use id.
+    pub id: String,
+    /// Canonical tool name (`Bash`, `Read`, ...).
+    pub tool: String,
+    /// What it ran, short: a Bash part's command and subcommand (`npm test`,
+    /// [`crate::attribute::command::part_shape`]), a path tool's repo-relative target.
+    pub shape: String,
+    /// Made by a subagent.
+    pub subagent: bool,
+    /// Repo-relative steering path.
+    pub path: String,
+    /// 1-based current line.
+    pub line: u32,
+}
+
 /// How long a loaded file stayed in context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Residency {
@@ -190,6 +334,40 @@ pub struct Residency {
     /// next compaction, inclusive), priced in input-token equivalents: the first call writes
     /// the cache (1.25), each later call reads it (0.1).
     pub weighted: u64,
+}
+
+/// How a steering file's text entered a session's context: what `profile --pprof`'s
+/// `tokens` multiply by (loads, invocations, opens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Entry {
+    /// Loaded as memory (CLAUDE.md, rules, ...).
+    Load,
+    /// A skill's SKILL.md body, injected on invocation.
+    Invoke,
+    /// Read (`Read`, Bash `cat` / `head` / `sed -n`).
+    Read,
+}
+
+/// The versions of one file the sessions had each time its text entered context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldTally {
+    /// Each distinct version held, and how many times.
+    pub versions: Vec<(Held, u64)>,
+}
+
+impl HeldTally {
+    fn add(&mut self, h: Held) {
+        match self.versions.iter_mut().find(|(v, _)| *v == h) {
+            Some((_, n)) => *n += 1,
+            None => self.versions.push((h, 1)),
+        }
+    }
+
+    /// Times counted.
+    pub fn total(&self) -> u64 {
+        self.versions.iter().map(|(_, n)| n).sum()
+    }
 }
 
 /// Everything attributed from a set of sessions.
@@ -218,6 +396,23 @@ pub struct Attribution {
     pub failed_calls: u64,
     /// Calls the user approved at a permission prompt, attributed or not.
     pub prompted_calls: u64,
+    /// `(repo-relative path, spot)` → main-log subagent dispatches that landed there.
+    pub dispatches: BTreeMap<(String, DispatchAt), DispatchTally>,
+    /// Dispatches that landed nowhere (no line matched, or lines tied).
+    pub dispatches_unattributed: DispatchTally,
+    /// Of those, the dispatches where two or more lines tied.
+    pub dispatch_ties: u64,
+    /// Every main-log dispatch, in session then log order.
+    pub dispatch_calls: Vec<DispatchCall>,
+    /// Every tool call that landed on a current line, per line, in session then log order.
+    pub call_hits: Vec<CallHit>,
+    /// `(repo-relative path, how it entered context)` → the versions the sessions had then:
+    /// `tokens` charges a session for the text it had, not the working tree's.
+    #[serde(skip)]
+    pub held: BTreeMap<(String, Entry), HeldTally>,
+    /// `(session, path)` whose text entered context in a version of unknown text (no logged
+    /// copy, no commit with its hash): charged on the working tree's text.
+    pub on_current: BTreeSet<(PathBuf, String)>,
 }
 
 
@@ -293,6 +488,16 @@ impl<'a> Profiler<'a> {
         Some(if removed { format!("{what} {place}") } else { format!("{what} {place} (lint: needs-approval)") })
     }
 
+    /// Version `v`'s text entered the context of session `s` (`how`): charge it.
+    fn charge(&self, out: &mut Attribution, s: &Session, v: usize, how: Entry) {
+        let key = self.attr.store.docs[v].key.clone();
+        let held = self.attr.store.held(v);
+        if held == Held::Unknown {
+            out.on_current.insert((s.path.clone(), key.clone()));
+        }
+        out.held.entry((key, how)).or_default().add(held);
+    }
+
     /// A read of `range` of version `i` (absolute path `target`) by `c` that ran: reads on
     /// its lines; for a skill file, the edge that led to it, residency, and context.
     #[allow(clippy::too_many_arguments)]
@@ -313,6 +518,9 @@ impl<'a> Profiler<'a> {
         }
         if !matches!(doc.kind, SourceKind::Skill | SourceKind::SkillFile) {
             return;
+        }
+        if !c.subagent {
+            cx.last_read = Some(i);
         }
         if let Some((a, cur)) = self.attr.edge(cx, i, &form(&self.map, target, s)) {
             *out.edges.entry((self.attr.store.docs[a].key.clone(), cur, doc.key.clone())).or_insert(0) += 1;
@@ -388,6 +596,9 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
     }
     loads.sort_by(|a, b| a.0.cmp(&b.0));
     let mut next_load = 0;
+    // Skill files (doc versions) the main agent read in the current turn.
+    let mut turn_reads: Vec<usize> = Vec::new();
+    let mut next_prompt = 0;
     let agent = |c: &Call| if c.subagent { "subagent" } else { "main" };
     let abs = |p: &str| match cwd {
         Some(cwd) if !p.starts_with('/') => format!("{}/{}", cwd.trim_end_matches('/'), p),
@@ -397,8 +608,18 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
     for c in &s.calls {
         while next_load < loads.len() && loads[next_load].0 <= c.ts {
             let (_, i, hash) = loads[next_load];
-            p.attr.load(&mut cx, i, hash, &s.texts);
+            let v = p.attr.load(&mut cx, i, hash, &s.texts);
+            p.charge(out, s, v, Entry::Load);
             next_load += 1;
+        }
+        while next_prompt < s.prompts.len() && s.prompts[next_prompt] <= c.ts {
+            turn_reads.clear();
+            next_prompt += 1;
+        }
+        if !c.subagent && matches!(c.name.as_str(), "Agent" | "Task") {
+            if let Some(d) = s.dispatches.iter().find(|d| d.id == c.id) {
+                dispatch(p, &cx, &turn_reads, s, d, &c.input, out);
+            }
         }
         let failed = matches!(c.outcome, Some(ToolOutcome::Denied) | Some(ToolOutcome::Error));
         let prompted = c.decided_by.is_some_and(|d| d.is_user_approval());
@@ -412,6 +633,29 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
             if hot_now.is_empty() {
                 out.unattributed += 1;
                 out.ties += u64::from(m.tied());
+            }
+            let first = out.call_hits.len();
+            for part in &m.parts {
+                let Match::One((a, l)) = part.found else { continue };
+                let Place::Line(line, _) = p.attr.store.place(a, l) else { continue };
+                let shape = if c.name == "Bash" {
+                    crate::attribute::command::part_shape(&part.part)
+                } else {
+                    form(&p.map, &part.part, s)
+                };
+                let path = &p.attr.store.docs[a].key;
+                if out.call_hits[first..].iter().any(|h| h.line == line && &h.path == path && h.shape == shape) {
+                    continue;
+                }
+                out.call_hits.push(CallHit {
+                    session: s.path.clone(),
+                    id: c.id.clone(),
+                    tool: c.name.clone(),
+                    shape,
+                    subagent: c.subagent,
+                    path: path.clone(),
+                    line,
+                });
             }
         }
         for &(a, l) in &hot_now {
@@ -456,8 +700,12 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                         // The read shows the version on disk: logged text first.
                         let shown = c.read_text.and_then(|(start, h)| s.texts.get(&h).map(|t| (start, t.as_str())));
                         let i = p.attr.read_view(&mut cx, base, shown, s.start());
+                        p.charge(out, s, i, Entry::Read);
                         let range = read_range(c, p.attr.store.docs[i].idx.lines.len());
                         p.read(&mut cx, out, s, c, i, range, &t);
+                        if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
+                            turn_reads.push(i);
+                        }
                     }
                 }
             } else if c.name == "Bash" {
@@ -466,8 +714,12 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                     let t = abs(&path);
                     if let Some(base) = p.source_of(&t, s) {
                         let i = p.attr.view_of(&mut cx, base, s.start());
+                        p.charge(out, s, i, Entry::Read);
                         let range = line_range(off, lim, p.attr.store.docs[i].idx.lines.len());
                         p.read(&mut cx, out, s, c, i, range, &t);
+                        if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
+                            turn_reads.push(i);
+                        }
                     }
                 }
             }
@@ -495,6 +747,7 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                     }
                     None => p.attr.view_of(&mut cx, base, s.start()),
                 };
+                p.charge(out, s, v, Entry::Invoke);
                 if !c.subagent {
                     let doc = &p.attr.store.docs[base];
                     add_residency(out, &doc.key, u64::from(doc.tokens), calls_resident(s, &c.ts));
@@ -503,6 +756,72 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
             }
         }
     }
+    // Loads after the last call still entered context.
+    for &(_, i, hash) in &loads[next_load..] {
+        let v = p.attr.load(&mut cx, i, hash, &s.texts);
+        p.charge(out, s, v, Entry::Load);
+    }
+}
+
+/// Dispatch `d` of session `s` (`cx`: the docs in context at it; `turn_reads`: the skill
+/// files the main agent read in its turn; `input`: the call's input): on its line
+/// ([`Attributor::dispatch`]), else on the one skill file read in the turn, else
+/// unattributed.
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    p: &Profiler,
+    cx: &InContext,
+    turn_reads: &[usize],
+    s: &Session,
+    d: &Dispatch,
+    input: &Value,
+    out: &mut Attribution,
+) {
+    let store = &p.attr.store;
+    let m = p.attr.dispatch(cx, input);
+    let at = match &m {
+        Match::One((a, l)) => Some((
+            store.docs[*a].key.clone(),
+            match store.place(*a, *l) {
+                Place::Line(cur, _) => DispatchAt::Line(cur),
+                Place::Removed { heading, .. } => DispatchAt::Off(OffLine::Removed(heading.map(|h| h.0))),
+                Place::Older => DispatchAt::Off(OffLine::Older),
+            },
+        )),
+        Match::None => {
+            let mut keys: Vec<&str> = turn_reads.iter().map(|&i| store.docs[i].key.as_str()).collect();
+            keys.sort();
+            keys.dedup();
+            match keys[..] {
+                [one] => Some((one.to_string(), DispatchAt::File)),
+                _ => None,
+            }
+        }
+        Match::Tie(_) => None,
+    };
+    let tied = matches!(m, Match::Tie(_));
+    match &at {
+        Some(k) => out.dispatches.entry(k.clone()).or_default().add(s, d),
+        None => {
+            out.dispatches_unattributed.add(s, d);
+            out.dispatch_ties += u64::from(tied);
+        }
+    }
+    let (usage, api_calls, agents) = d.spend.as_ref().map_or((Usage::default(), 0, 0), |sp| (sp.usage, sp.api_calls, sp.agents));
+    out.dispatch_calls.push(DispatchCall {
+        session: s.path.clone(),
+        id: d.id.clone(),
+        subagent_type: d.subagent_type.clone(),
+        description: d.description.clone(),
+        requested: d.model.clone().unwrap_or_else(|| INHERIT.into()),
+        actual: d.actual(),
+        tokens: usage.total(),
+        usage,
+        api_calls,
+        agents,
+        at,
+        tied,
+    });
 }
 
 /// Where a line landed, as a findings row's [`Spot`], and how its version was known.
@@ -610,8 +929,141 @@ mod tests {
             self.push(json!({"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}));
         }
         fn session(&self) -> Session {
-            Session::from_trace(&crate::trace::decode_claude(&self.lines.join("\n"), Some(&[])), Path::new("s.jsonl"), Origin::Run, 4.0)
+            self.session_with(&[])
         }
+        fn session_with(&self, subs: &[crate::trace::SubagentLog]) -> Session {
+            let t = crate::trace::decode_claude(&self.lines.join("\n"), Some(subs));
+            Session::from_trace(&t, Path::new("s.jsonl"), Origin::Run, 4.0)
+        }
+    }
+
+    /// A subagent log started by main-log call `call`: one API call on `model` with `input`
+    /// uncached and 1 output token.
+    fn subagent(id: &str, call: &str, model: &str, input: u64) -> crate::trace::SubagentLog {
+        let line = json!({"type":"assistant","message":{"id":format!("msg-{id}"),"model":model,"usage":{"input_tokens":input,"output_tokens":1}}});
+        crate::trace::SubagentLog { id: id.into(), tool_use_id: Some(call.into()), text: format!("{line}\n"), ..Default::default() }
+    }
+
+    const DISPATCH_SKILL: &str = "---\nname: foo\ndescription: reviews\n---\n# Foo\n\nDispatch a `general-purpose` subagent with [t.md](t.md).\n";
+    /// Line 4: the dispatch header, 5: `description:`, 6: `model:`.
+    const TEMPLATE: &str = "# T\n\n```\nSubagent (general-purpose):\n  description: \"Review\"\n  model: [MODEL]\n```\n";
+
+    fn dispatch_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        repo_with(&[("skills/foo/SKILL.md", DISPATCH_SKILL), ("skills/foo/t.md", TEMPLATE), ("skills/foo/plain.md", "# Plain\n\nReview it.\n")])
+    }
+
+    #[test]
+    fn a_dispatch_lands_on_the_template_line_that_set_it_up() {
+        let (_d, root) = dispatch_repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        l.call("r1", "Read", json!({"file_path":format!("{r}/skills/foo/t.md")}), "ok", "");
+        // With a model: the `model:` line. Without: the header and SKILL.md tie on
+        // `general-purpose`; the template, read last, wins.
+        l.call("a1", "Agent", json!({"subagent_type":"general-purpose","model":"sonnet","prompt":"p"}), "ok", "done");
+        l.call("a2", "Agent", json!({"subagent_type":"general-purpose","prompt":"p"}), "ok", "done");
+        let subs = [subagent("x1", "a1", "claude-sonnet-5-5", 100), subagent("x2", "a2", "claude-opus-5-5", 300)];
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session_with(&subs)]));
+        let t = "skills/foo/t.md".to_string();
+        let b = &a.dispatches[&(t.clone(), DispatchAt::Line(6))];
+        assert_eq!((b.calls, &b.requested), (1, &BTreeMap::from([("sonnet".to_string(), 1)])));
+        assert_eq!(b.actual["claude-sonnet-5-5"].tokens, 101);
+        assert_eq!(
+            b.samples,
+            BTreeMap::from([(("sonnet".to_string(), "claude-sonnet-5-5".to_string(), "general-purpose".to_string()), (1, 101))])
+        );
+        let a_like = &a.dispatches[&(t, DispatchAt::Line(4))];
+        assert_eq!((a_like.requested.keys().next().unwrap().as_str(), a_like.actual["claude-opus-5-5"].tokens), (INHERIT, 301));
+        assert_eq!((a.dispatch_calls.len(), a.dispatches_unattributed.calls), (2, 0));
+    }
+
+    #[test]
+    fn a_dispatch_no_line_names_lands_on_the_one_file_read_in_its_turn_or_nowhere() {
+        let (_d, root) = dispatch_repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        l.call("r1", "Read", json!({"file_path":format!("{r}/skills/foo/plain.md")}), "ok", "");
+        l.call("a1", "Agent", json!({"prompt":"p"}), "ok", "done");
+        // A new turn: no skill file read in it.
+        l.prompt("again");
+        l.call("a2", "Agent", json!({"prompt":"p"}), "ok", "done");
+        // No subagent log for a2.
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session_with(&[subagent("x1", "a1", "claude-opus-5-5", 9)])]));
+        let f = &a.dispatches[&("skills/foo/plain.md".to_string(), DispatchAt::File)];
+        assert_eq!((f.calls, f.actual["claude-opus-5-5"].tokens), (1, 10));
+        let u = &a.dispatches_unattributed;
+        assert_eq!((u.calls, a.dispatch_ties, u.actual[NO_LOG].tokens), (1, 0, 0));
+        let calls: Vec<(&str, bool)> = a.dispatch_calls.iter().map(|c| (c.id.as_str(), c.at.is_some())).collect();
+        assert_eq!(calls, [("a1", true), ("a2", false)]);
+    }
+
+    /// Where each dispatch of `a` landed, in call order: `path:line`, `path` (file), `-`.
+    fn placed(a: &Attribution) -> Vec<String> {
+        a.dispatch_calls
+            .iter()
+            .map(|c| match &c.at {
+                Some((p, DispatchAt::Line(l))) => format!("{p}:{l}"),
+                Some((p, _)) => p.clone(),
+                None => "-".into(),
+            })
+            .collect()
+    }
+
+    /// Lines 7: the heading, 10-11: the dispatch lines, 14-16: a paragraph on the model (16
+    /// names haiku).
+    const PARALLEL_SKILL: &str = "---\nname: foo\ndescription: parallel\n---\n# Foo\n\n### Dispatch in Parallel\n\n```text\nSubagent (general-purpose): \"Fix a\"\nSubagent (general-purpose): \"Fix b\"\n```\n\nSpecify the model explicitly on each dispatch: an omitted model\ninherits the session's model.\nChoose per the Model Selection section; haiku for one-file fixes.\n";
+
+    #[test]
+    fn a_dispatch_that_sets_a_model_lands_on_the_prose_about_the_model() {
+        let (_d, root) = repo_with(&[("skills/foo/SKILL.md", PARALLEL_SKILL)]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        // The paragraph's line naming the call's model family; else the one that talks about
+        // the model most; without a model the dispatch lines tie, and their heading takes it.
+        l.call("a1", "Agent", json!({"subagent_type":"general-purpose","model":"haiku","prompt":"p"}), "ok", "done");
+        l.call("a2", "Agent", json!({"subagent_type":"general-purpose","model":"sonnet","prompt":"p"}), "ok", "done");
+        l.call("a3", "Agent", json!({"subagent_type":"general-purpose","prompt":"p"}), "ok", "done");
+        // No subagent_type, and no skill file read in this turn: the model is the evidence.
+        l.prompt("again");
+        l.call("a4", "Agent", json!({"model":"claude-haiku-5-5","prompt":"p"}), "ok", "done");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        let s = "skills/foo/SKILL.md";
+        assert_eq!(placed(&a), [format!("{s}:16"), format!("{s}:14"), format!("{s}:7"), format!("{s}:16")]);
+    }
+
+    /// Lines 6: `model:`, 7: `prompt:`, 8-9: the prompt text.
+    const REVIEW_TEMPLATE: &str = "# T\n\n```text\nSubagent (general-purpose):\n  description: \"Review\"\n  model: [MODEL]\n  prompt: |\n    You are a Senior Code Reviewer. Review the work against its plan\n    and report every issue you find with file and line.\n```\n";
+    /// Lines 3-4: the instruction for a fix dispatch.
+    const FIX_STEP: &str = "# Fix\n\nIf the final review returns findings, dispatch one fix subagent\nwith the complete findings list, not one fixer per finding.\n";
+
+    #[test]
+    fn a_dispatch_lands_in_the_block_its_prompt_was_written_from() {
+        let (_d, root) = repo_with(&[
+            ("skills/foo/SKILL.md", "---\nname: foo\ndescription: d\n---\n# Foo\n\nReview with [t.md](t.md), fix per [fix.md](fix.md).\n"),
+            ("skills/foo/t.md", REVIEW_TEMPLATE),
+            ("skills/foo/fix.md", FIX_STEP),
+        ]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        l.call("r1", "Read", json!({"file_path":format!("{r}/skills/foo/fix.md")}), "ok", "");
+        l.call("r2", "Read", json!({"file_path":format!("{r}/skills/foo/t.md")}), "ok", "");
+        // The template's prompt, filled in: on its `model:` line.
+        let review = "You are a Senior Code Reviewer. Review the work against its plan and report every issue you find with file and line. Range: abc..def";
+        l.call("a1", "Agent", json!({"subagent_type":"general-purpose","model":"opus","prompt":review}), "ok", "done");
+        // A fix wave written from fix.md: on its line sharing the most, not on the latest
+        // `model:` line.
+        let fix = "The final review returns findings; fix them all. Here is the complete findings list, not one fixer per finding: 1. x 2. y";
+        l.call("a2", "Agent", json!({"subagent_type":"general-purpose","model":"sonnet","prompt":fix}), "ok", "done");
+        // A long prompt that shares nothing: the template it did not use is no evidence.
+        let other = "Rename every helper in the utils module to snake case, update all of their callers across the package, and run the whole test suite before you report back to me.";
+        l.call("a3", "Agent", json!({"model":"sonnet","prompt":other}), "ok", "done");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        assert_eq!(placed(&a), ["skills/foo/t.md:6", "skills/foo/fix.md:4", "-"]);
+        assert_eq!(a.dispatch_ties, 0);
     }
 
     fn hits(a: &Attribution, path: &str, line: u32) -> LineHits {
@@ -763,6 +1215,55 @@ mod tests {
         assert_eq!((hits(&a, f, 1).reads, hits(&a, f, 2).reads, hits(&a, f, 4).reads), (1, 1, 1));
         assert_eq!((hits(&a, f, 3).reads, hits(&a, f, 5).reads), (0, 0), "lines the session never saw");
         assert_eq!(a.off_lines[&(f.to_string(), OffLine::Removed(Some(1)), "main".into())].reads, 1);
+    }
+
+    #[test]
+    fn a_session_is_charged_for_the_version_it_read() {
+        // Since the session's read: a line added (4), one removed, one edited (6).
+        let (_d, root) = repo_with(&[
+            ("skills/foo/SKILL.md", "---\nname: foo\ndescription: d\n---\n# Foo\n\nRead `references/a.md`.\n"),
+            ("skills/foo/references/a.md", "# A\n\nkept one\nadded line\nkept two\nedited NEW\n"),
+        ]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        let path = format!("{r}/skills/foo/references/a.md");
+        let shown = "     1→# A\n     2→\n     3→kept one\n     4→removed line\n     5→kept two\n     6→edited OLD\n";
+        l.call("r1", "Read", json!({ "file_path": path }), "ok", shown);
+        // A second session read the working tree's text.
+        let mut l2 = Log::new(&r);
+        l2.invoke("s1", &format!("{r}/skills/foo"), "");
+        let now = "     1→# A\n     2→\n     3→kept one\n     4→added line\n     5→kept two\n     6→edited NEW\n";
+        l2.call("r1", "Read", json!({ "file_path": path }), "ok", now);
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session(), l2.session()]));
+        let t = &a.held[&("skills/foo/references/a.md".to_string(), Entry::Read)];
+        let old = Held::Mapped {
+            lines: [1, 2, 3, 5].into_iter().collect(),
+            removed: vec![(Some(1), "removed line".into()), (Some(1), "edited OLD".into())],
+        };
+        assert_eq!(t.versions, [(old, 1), (Held::Current, 1)]);
+        assert!(a.held.contains_key(&("skills/foo/SKILL.md".to_string(), Entry::Invoke)));
+        assert!(a.on_current.is_empty(), "every version was known");
+        let c = crate::profile::render::ChargedText::of(&a);
+        assert_eq!((c.entries, c.other_version, c.on_current), (4, 1, 0));
+    }
+
+    #[test]
+    fn a_version_of_unknown_text_is_charged_on_the_current_text_and_said_so() {
+        let (_d, root) = repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.startup(&format!("{r}/CLAUDE.md"), "an older CLAUDE.md\n");
+        l.prompt("go");
+        let mut s = l.session();
+        // The log names a hash whose text it does not hold, and no commit has it.
+        s.texts.clear();
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[s.clone()]));
+        assert_eq!(a.held[&("CLAUDE.md".to_string(), Entry::Load)].versions, [(Held::Unknown, 1)]);
+        assert_eq!(a.on_current.iter().map(|(_, f)| f.as_str()).collect::<Vec<_>>(), ["CLAUDE.md"]);
+        let c = crate::profile::render::ChargedText::of(&a);
+        assert_eq!((c.entries, c.on_current, c.on_current_sessions), (1, 1, 1));
+        assert!(c.summary().ends_with("1 of unknown text charged as the working tree's (1 session: CLAUDE.md)"), "{}", c.summary());
     }
 
     fn git(root: &Path, args: &[&str]) {

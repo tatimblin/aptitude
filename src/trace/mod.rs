@@ -43,6 +43,43 @@ pub struct Trace {
     /// included, in log order: what [`Trace::seen_context`] hashes, as ledger v1/v2 readers
     /// always have.
     pub skill_base_texts: Vec<String>,
+    /// The subagent logs, in decode order (empty without a `subagents/` directory).
+    pub subagents: Vec<Subagent>,
+    /// Main-log `Agent`/`Task` results: subagent id (`toolUseResult.agentId`) → tool_use id.
+    pub agent_results: HashMap<String, String>,
+}
+
+/// One subagent log of the session, as its `.meta.json` describes it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Subagent {
+    /// The subagent id (`agent-<id>.jsonl`).
+    pub id: String,
+    /// Its log's index ([`Call::file`], [`Api::file`]).
+    pub file: usize,
+    /// `spawnDepth` (1 without one).
+    pub depth: u32,
+    /// `toolUseId`: the call that started it, if the meta says.
+    pub tool_use_id: Option<String>,
+    /// `parentAgentId`: the subagent that started it (depth >= 2).
+    pub parent_id: Option<String>,
+    /// The meta's `model`: the requested alias, or the inherited model id.
+    pub model: Option<String>,
+}
+
+/// What a main-log `Agent`/`Task` call spent: its subagent's API calls, with the subagents
+/// that one started rolled in ([`Trace::dispatch_spend`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Spend {
+    /// The model the subagent ran on: the first `message.model` of its own log that is not a
+    /// placeholder (`<synthetic>`), else its meta's `model`.
+    pub model: Option<String>,
+    /// Token usage, once per message and log file; messages a log repeats from its parent's
+    /// log and `<synthetic>` messages left out.
+    pub usage: crate::ledger::Usage,
+    /// API calls counted.
+    pub api_calls: u64,
+    /// Subagents rolled in: 1, plus the subagents it started.
+    pub agents: u32,
 }
 
 /// About the session as a whole.

@@ -192,6 +192,25 @@ session logs (2.1.332-2.1.334; 150 denials other than `no-rule-match`). `lint`'s
   (2 logged, `mkdir -p`/`cp -R` after `cd`), `semantics` (1, `export X=$(pwd)`),
   `cd-git-compound` (1).
 
+## 9. Subagent logs and dispatches (2.1.332, from logs, 2026-12-06)
+
+Fixture: `subagents/22222222-…` (a1: `toolUseId`; a2: nested, `parentAgentId: a1`; a3: no
+`toolUseId`, launched by a slash command, tied to no call).
+
+- Each subagent writes `<session>/subagents/agent-<id>.jsonl` plus `agent-<id>.meta.json`:
+  `agentType`, `description`, `spawnDepth`, `requestShape`, `finished`, usually `toolUseId`
+  (the `Agent`/`Task` tool_use id in its parent's log), `parentAgentId` at depth >= 2, and
+  `model`: the requested alias as given (`sonnet`, `opus`, `haiku`), or the inherited full id
+  (`claude-opus-5-5`) when the call set no `model`. Some carry `pickedEffortModel`.
+- The parent's result line for the call has `toolUseResult.agentId` (the subagent id),
+  `resolvedModel`, `totalTokens` and `usage` (the last message's usage only, not a total).
+- The model a subagent ran on is its own assistant lines' `message.model` (full id, e.g.
+  `claude-sonnet-5-5` for `model: sonnet`); an unset `model` runs on the session's model.
+- Usage is per `message.id` as in the main log; in 40+ real sessions (superpowers PR #2400
+  evals) no subagent log repeated a parent message and every message's lines carried the same
+  usage. aptitude still skips parent repeats and `<synthetic>` messages
+  (`Trace::dispatch_spend`).
+
 ## Implications for implementers
 
 - The skill trigger detector should match a `tool_use` with `name=="Skill"` on `input.skill`

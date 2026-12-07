@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::parser::{DecidedBy, ToolOutcome};
 use crate::steering::cost::tokens;
-use crate::trace::{Event, Trace};
+use crate::trace::{Event, Spend, Trace};
 
 pub use crate::trace::{text_hash, LoadHow};
 
@@ -85,6 +85,25 @@ pub struct Call {
     pub read_text: Option<(u32, u64)>,
 }
 
+/// One main-log `Agent`/`Task` call: a subagent dispatch, with what it asked for and what
+/// its subagent spent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dispatch {
+    /// tool_use id.
+    pub id: String,
+    /// Timestamp of the call.
+    pub ts: String,
+    /// The `model` input (`sonnet`, `claude-haiku-5-5`); `None`: inherits the session's.
+    pub model: Option<String>,
+    /// The `subagent_type` input.
+    pub subagent_type: Option<String>,
+    /// The `description` input.
+    pub description: Option<String>,
+    /// What its subagent spent ([`crate::trace::Trace::dispatch_spend`]); `None`: no
+    /// subagent log is tied to the call.
+    pub spend: Option<Spend>,
+}
+
 /// The facts of one session.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -114,6 +133,9 @@ pub struct Session {
     pub base_dirs: HashMap<String, String>,
     /// [`text_hash`] of the injected SKILL.md body ([`injected_body`]), by Skill tool_use id.
     pub injected_hash: HashMap<String, u64>,
+    /// The main log's `Agent`/`Task` calls (subagent dispatches), in log order. Subagents'
+    /// own dispatches roll into these ([`Dispatch::spend`]).
+    pub dispatches: Vec<Dispatch>,
     /// Timestamps of the main session's API calls (assistant messages, deduplicated by
     /// `message.id`, first line's timestamp), sorted. Subagent API calls are not included.
     pub api_calls: Vec<String>,
@@ -205,6 +227,7 @@ impl Session {
             injected: HashMap::new(),
             base_dirs: HashMap::new(),
             injected_hash: HashMap::new(),
+            dispatches: Vec::new(),
             altered: false,
             api_calls: Vec::new(),
             compactions: Vec::new(),
@@ -214,9 +237,21 @@ impl Session {
             texts: trace.texts.clone(),
         };
         let mut summaries = Vec::new();
+        let mut spend = trace.dispatch_spend();
         for e in &trace.events {
             match e {
                 Event::Call(c) if !c.repeat => {
+                    if c.file == 0 && !c.sidechain && matches!(c.tool.as_str(), "Agent" | "Task") {
+                        let str_of = |k: &str| c.input.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(String::from);
+                        s.dispatches.push(Dispatch {
+                            id: c.id.clone(),
+                            ts: c.ts.clone(),
+                            model: str_of("model"),
+                            subagent_type: str_of("subagent_type"),
+                            description: str_of("description"),
+                            spend: spend.remove(&c.id),
+                        });
+                    }
                     let o = c.outcome.as_ref();
                     s.calls.push(Call {
                         id: c.id.clone(),

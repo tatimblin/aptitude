@@ -92,6 +92,8 @@ pub struct InContext {
     pub view: HashMap<usize, usize>,
     /// Per skill dir: the most recent line a call was attributed to.
     pub hot: HashMap<PathBuf, Line>,
+    /// The doc version a read of the session last showed (a skill file, SKILL.md, ...).
+    pub last_read: Option<usize>,
 }
 
 impl InContext {
@@ -261,6 +263,141 @@ impl Attributor {
         matches!(name, "Glob" | "Grep").then(Prescription::default)
     }
 
+    /// A subagent dispatch (an `Agent`/`Task` call's `input`) against the lines of the
+    /// in-context skill docs (SKILL.md and skill files) of `cx`.
+    ///
+    /// The call's text (`prompt` and `description`) first: the blocks of those docs (a
+    /// fenced block, or a paragraph) are scored by the word trigrams they share with it. The
+    /// unique best block, when it shares at least [`USED_BLOCK`], is the one the dispatch
+    /// was written from, and the dispatch lands in it: on its best line by the line scores
+    /// below, else on its line sharing the most trigrams (the first of equals).
+    ///
+    /// Otherwise each line scores: 4 when it sets `model:` and the call sets a model, 2 when
+    /// it names the call's `subagent_type`, 1 for `Task tool` / `Agent tool`, 1 for
+    /// `description:` (frontmatter excluded); and, when the call sets a model, a prose
+    /// paragraph that talks about the model (the word `model`) scores 3 on its line that
+    /// does most (4 when it names the call's model or its family: `opus`, `sonnet`,
+    /// `haiku`). A fenced template that spells out a `prompt:` scores nothing when the call
+    /// has a prompt of its own ([`PROMPT_WORDS`] words or more) that it does not share
+    /// (the template was not used). The unique best line wins; a tie goes to the doc the
+    /// session read last ([`InContext::last_read`]) when exactly one of its lines is tied,
+    /// else, when the tied lines are all in one doc, to the deepest heading enclosing them
+    /// all; otherwise it stays a tie.
+    pub fn dispatch(&self, cx: &InContext, input: &Value) -> Match<Line> {
+        let str_of = |k: &str| input.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let model = str_of("model").map(str::to_lowercase);
+        let family = model.as_deref().and_then(|m| ["opus", "sonnet", "haiku"].into_iter().find(|f| m.contains(f)));
+        let ty = str_of("subagent_type");
+        let prompt = str_of("prompt").unwrap_or("");
+        let call_grams = trigrams(&format!("{prompt}\n{}", str_of("description").unwrap_or("")));
+        let own_prompt = words(prompt).len() >= PROMPT_WORDS;
+
+        let base = |line: &str| {
+            let t = line.trim_start();
+            let mut score = 0;
+            if model.is_some() && t.starts_with("model:") {
+                score += 4;
+            }
+            if ty.is_some_and(|ty| line.contains(ty)) {
+                score += 2;
+            }
+            if line.contains("Task tool") || line.contains("Agent tool") {
+                score += 1;
+            }
+            if t.starts_with("description:") {
+                score += 1;
+            }
+            score
+        };
+        // A prose line about the model: (score, mentions).
+        let about_model = |line: &str| {
+            let lower = line.to_lowercase();
+            let ws = words(&lower);
+            let mentions = ws.iter().filter(|w| *w == "model" || *w == "models").count();
+            let named = family.is_some_and(|f| ws.iter().any(|w| w == f)) || model.as_deref().is_some_and(|m| lower.contains(m));
+            match (mentions, named) {
+                (0, false) => (0, 0),
+                (n, named) => (3 + u32::from(named), n + usize::from(named)),
+            }
+        };
+
+        // Blocks of the in-context skill docs, with the trigrams each shares with the call.
+        let mut blocks: Vec<(usize, Block, usize)> = Vec::new();
+        for &a in &cx.active {
+            let doc = &self.store.docs[a];
+            if !matches!(doc.kind, SourceKind::Skill | SourceKind::SkillFile) {
+                continue;
+            }
+            for b in text_blocks(&doc.idx) {
+                let shared = if call_grams.is_empty() {
+                    0
+                } else {
+                    trigrams(&doc.idx.lines[b.lines.clone()].join("\n")).intersection(&call_grams).count()
+                };
+                blocks.push((a, b, shared));
+            }
+        }
+
+        // The block the dispatch was written from.
+        let text = || blocks.iter().filter(|b| b.1.kind != BlockKind::Heading);
+        let best = text().map(|b| b.2).max().unwrap_or(0);
+        if best >= USED_BLOCK && text().filter(|b| b.2 == best).count() == 1 {
+            let (a, b, _) = text().find(|b| b.2 == best).expect("the best block");
+            let lines = &self.store.docs[*a].idx.lines;
+            // (base score, shared trigrams, earlier line first).
+            let pick = b
+                .lines
+                .clone()
+                .map(|i| {
+                    let line = &lines[i];
+                    let shared = trigrams(line).intersection(&call_grams).count();
+                    (base(line), shared, std::cmp::Reverse(i))
+                })
+                .max()
+                .expect("a block has lines");
+            return Match::One((*a, pick.2 .0 as u32 + 1));
+        }
+
+        let mut cands: Vec<(u32, Line)> = Vec::new();
+        for (a, b, _) in &blocks {
+            let lines = &self.store.docs[*a].idx.lines;
+            if b.kind == BlockKind::Code && own_prompt && b.lines.clone().any(|i| lines[i].trim_start().starts_with("prompt:")) {
+                continue;
+            }
+            for i in b.lines.clone() {
+                let score = base(&lines[i]);
+                if score > 0 {
+                    cands.push((score, (*a, i as u32 + 1)));
+                }
+            }
+            if b.kind == BlockKind::Prose && model.is_some() {
+                // The paragraph's line that talks about the model most (the first of equals).
+                let best = b
+                    .lines
+                    .clone()
+                    .map(|i| (about_model(&lines[i]), std::cmp::Reverse(i)))
+                    .max()
+                    .filter(|((score, _), _)| *score > 0);
+                if let Some(((score, _), std::cmp::Reverse(i))) = best {
+                    cands.push((score, (*a, i as u32 + 1)));
+                }
+            }
+        }
+        match unique_best(cands) {
+            Match::Tie(v) => {
+                let last: Vec<Line> = v.iter().copied().filter(|l| Some(l.0) == cx.last_read).collect();
+                if let [one] = last[..] {
+                    return Match::One(one);
+                }
+                match paths::common_heading(|a| &self.store.docs[a].idx, &v) {
+                    Some(h) => Match::One(h),
+                    None => Match::Tie(v),
+                }
+            }
+            m => m,
+        }
+    }
+
     /// The `needs-approval` finding that predicted Bash command `cmd` (`reason`: the denial
     /// text and code) landing on `lines` ([`ask::predicted_ask`] per doc, in line order):
     /// the line the finding is on (for a variable, where it is set), and the finding.
@@ -307,6 +444,71 @@ impl Attributor {
         };
         self.store.current(a, l).map(|c| (a, c))
     }
+}
+
+/// Shared word trigrams that make a block the one a dispatch was written from.
+pub const USED_BLOCK: usize = 5;
+/// Words a dispatch's prompt needs before a template it shares nothing with is ruled out.
+pub const PROMPT_WORDS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    /// A fenced block, delimiters included.
+    Code,
+    /// A paragraph: consecutive non-blank prose lines.
+    Prose,
+    /// One heading line.
+    Heading,
+}
+
+/// A block of a doc's body: its 0-based lines.
+#[derive(Debug, Clone)]
+struct Block {
+    kind: BlockKind,
+    lines: std::ops::Range<usize>,
+}
+
+/// The blocks of a doc after its frontmatter: fenced blocks, paragraphs and headings. Blank
+/// lines are in none.
+fn text_blocks(idx: &LineIndex) -> Vec<Block> {
+    let kind = |i: usize| {
+        if idx.is_heading(i) {
+            Some(BlockKind::Heading)
+        } else if idx.is_code(i) {
+            Some(BlockKind::Code)
+        } else if idx.lines[i].trim().is_empty() {
+            None
+        } else {
+            Some(BlockKind::Prose)
+        }
+    };
+    let mut out: Vec<Block> = Vec::new();
+    for i in frontmatter_end(&idx.lines)..idx.lines.len() {
+        let Some(k) = kind(i) else { continue };
+        match out.last_mut() {
+            Some(b) if b.kind == k && k != BlockKind::Heading && b.lines.end == i => b.lines.end = i + 1,
+            _ => out.push(Block { kind: k, lines: i..i + 1 }),
+        }
+    }
+    out
+}
+
+/// Lower-cased alphanumeric words.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The distinct word trigrams of `text`.
+fn trigrams(text: &str) -> std::collections::HashSet<String> {
+    words(text).windows(3).map(|w| w.join(" ")).collect()
+}
+
+/// The index of the first line after a leading YAML frontmatter block (0 without one).
+fn frontmatter_end(lines: &[String]) -> usize {
+    if lines.first().map(|l| l.trim_end()) != Some("---") {
+        return 0;
+    }
+    lines.iter().skip(1).position(|l| l.trim_end() == "---").map_or(0, |i| i + 2)
 }
 
 /// The target path of a path tool, absolute (relative paths against `cwd`).

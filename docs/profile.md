@@ -140,6 +140,21 @@ the rest are ties (two or more lines matched equally) or no match. How many were
 in `--json` (`hot_lines`) and in the pprof comment, e.g. `hot lines: 62 of 112 tool calls
 traced to a steering line (15 ties, 35 no match)`.
 
+Tokens charge each session for the text it had, not the working tree's: each time a steering
+file's text entered a session's context (a load, a skill invocation, a read), the version it
+had is found as for the findings (see Older versions above), and pprof's `tokens` count that
+version's lines. A line unchanged since counts on its current line; a line added since costs
+that session nothing; a line changed or deleted since counts on a `(removed since)` frame
+under its nearest surviving heading, with the old line as its leaf (its tokens estimated
+from its text). Only a version whose text is unknown (no logged copy, no commit with its
+hash) is charged as the working tree's. The text report's header, `--json` (`charged_text`:
+`{entries, other_version, on_current, on_current_sessions, on_current_files}`) and the pprof
+comment say how many entries were charged as another version and how many fell back to the
+working tree's text, e.g. `25 entries, each charged as the version the session had: 15
+another version than the working tree's, 0 of unknown text charged as the working tree's`.
+So two arms run on two versions of a skill and profiled against one checkout differ in
+`tokens` exactly by the lines that differ.
+
 `--files` lists every steering file (`path kind load tokens items`), plus a `used` column
 with logs: `loaded in N/M sessions`, `invoked N times` (SKILL.md) or `opened in N/M
 invocations` (skill files). With logs, all findings come first.
@@ -172,6 +187,129 @@ skills. An invocation counts when its "Base directory for this skill:" path
 Paths under a cached copy are mapped back to the repo skill, so its skill-file table fills
 in. Only skill invocations and skill-file opens are kept, in aggregate; no prompt text is
 read into the report, and projects are named only with `--show-projects`.
+
+## Annotated steering diff (`--annotate`)
+
+Patch coverage for steering: the diff of a steering PR, with what the agent did on each line
+before and after the change. For a reviewer of a steering change.
+
+```
+aptitude profile [path] --base <ref> --annotate[=text|md|svg] \
+    [--base-sessions '<before glob>'] [--sessions '<after glob>']
+```
+
+- `--base <ref>`: the diff's old side. Files are the steering sources (either side's model)
+  changed since `<ref>`: committed, staged, unstaged and untracked, as `lint --base` reads
+  them. `<ref>`'s tree is extracted to a temp dir (the working tree is never touched).
+- `--base-sessions`: sessions that ran on `<ref>`'s steering (the **before** column),
+  attributed against `<ref>`'s tree. Without it the column is empty.
+- `--sessions` (or the repo's default logs, like the rest of `profile`): sessions on the
+  working tree's steering (the **after** column), attributed against the working tree.
+- Output goes to stdout: `text` (the default), `md`, `svg`, or JSON with `--json`
+  (`--annotate --json`; `--annotate=md --json` is an error). Not with `--files`.
+
+Each changed hunk shows with 2 lines of context, plus every unchanged line something landed
+on in either arm; the lines between collapse to `⋮ N unchanged lines`. Each line carries
+what was attributed to it in each arm:
+
+- the [subagent dispatches](#subagent-dispatches), grouped as `N× <requested> → <model
+  family it ran on>`: `10× not set → opus` (the call set no model), `5× model: sonnet` (it
+  set one and ran on it), `model: sonnet → opus` (it set one and ran on another);
+- the tool calls traced to the line (its hot-line hits, main agent and subagents), grouped
+  by tool and short shape: `12× Bash: git diff` (a Bash part's command and subcommand, or
+  the script it runs: `ab.sh`, `local_routine.py add`), `2× Read: skills/x/t.md` (a path
+  tool's repo-relative target). A compound command counts once per line its parts land on.
+
+Dispatches come first, then tool calls, most first. The before column is numbered by the
+old text, the after column by the new.
+
+An added line with dispatches or tool calls is a hit; the other added lines of that block
+show `↑ same block`. A block whose added lines have nothing attributed after is
+**untraced**: no dispatch or tool call was placed on it. That is not "ineffective": a call
+lands on the one line that best names it (a `model:` line, the `subagent_type`, the
+command), and a paragraph of prose can work through another line. Dispatches that landed on
+no line go in a note under the file when their session had only that changed file in
+context, else under the whole annotation, as do dispatches on files outside the diff. Tool
+calls on no line are not noted (most calls name no steering line).
+
+The header: sessions, dispatches and tool calls traced to a steering line (anywhere in the
+repo) per arm; dispatches that set a model (before → after, of all dispatches); changed
+blocks with anything attributed after (blocks with added text); after-dispatches and after
+tool calls on changed lines (a call counted once however many changed lines it hit); and
+dispatches on no line per arm. Per file: sessions with it in context (loaded, invoked or
+opened) per arm.
+
+```
+steering diff HEAD (d4b6d3b) → working tree · 15 sessions before, 15 after · subagent dispatches: 25 before, 25 after · tool calls on a steering line: 41 before, 39 after
+dispatches that set a model: 0/25 before → 25/25 after
+changed blocks with anything attributed after: 1 of 2 · on changed lines after: 10/25 dispatches, 0/39 tool calls
+dispatches on no line: 0 before, 3 after
+
+skills/requesting-code-review/code-reviewer.md   in context: before 10/15 sessions, after 10/15
+before              after                              old  new
+10× not set → opus  .                                    8    8   Subagent (general-purpose):
+.                   .                                    9    9     description: "Review code changes"
+.                   5× model: opus, 5× model: sonnet         10 +   model: [MODEL — REQUIRED: choose per ...
+.                   ↑ same block                             11 +          Model Selection; an omitted model ...
+                                                                  ⋮ 17 unchanged lines
+9× Bash: git diff   12× Bash: git diff                  29   32       git diff --stat [BASE_SHA]..[HEAD_SHA]
+```
+
+`md` is the same as a fenced `diff` block per file (GitHub colours it), with annotation
+lines under the line they belong to: `# before: …` and `! after: …`, and one
+`! after: untraced — …` after an untraced block. The fence is longer than any backtick run
+in the file. `svg` is a self-contained figure (no scripts, no fonts fetched): before and
+after chips per line. Dispatch chips: colour = the model family it ran on (opus `#6a4ce2`,
+sonnet `#257de0`, haiku `#008a17`), solid when the call set a model, dashed outline when it
+did not. Tool-call chips: grey outline, square corners; at most 3 per cell, then `+N more`
+(text, md and JSON list them all). A gutter bar per line (green: added line with something
+attributed, amber: untraced, grey: unchanged line with something attributed); header
+figures and a legend. All four forms are deterministic.
+
+### JSON
+
+`--annotate --json` prints the same content:
+
+```json
+{
+  "base": "HEAD (d4b6d3b)",
+  "summary": {
+    "sessions": {"before": 15, "after": 15},
+    "dispatches": {"before": 25, "after": 25},
+    "dispatches_set_model": {"before": 0, "after": 25},
+    "dispatches_on_no_line": {"before": 0, "after": 3},
+    "tool_calls_on_steering": {"before": 41, "after": 39},
+    "changed_blocks": 2,
+    "changed_blocks_hit": 1,
+    "after_on_changed_lines": {"dispatches": 10, "tool_calls": 0}
+  },
+  "files": [{
+    "path": "skills/requesting-code-review/code-reviewer.md",
+    "in_context": {"before": 10, "after": 10},
+    "lines": [
+      {"kind": "context", "old": 8, "new": 8, "text": "Subagent (general-purpose):", "mark": "attributed",
+       "before": {"dispatches": [{"n": 10, "requested": null, "ran": "opus", "label": "not set → opus"}], "tool_calls": []},
+       "after": {"dispatches": [], "tool_calls": []}},
+      {"kind": "added", "old": null, "new": 10, "text": "  model: [MODEL — REQUIRED: …", "mark": "hit",
+       "before": {"dispatches": [], "tool_calls": []},
+       "after": {"dispatches": [{"n": 5, "requested": "opus", "ran": "opus", "label": "model: opus"}, …], "tool_calls": []}},
+      {"kind": "gap", "lines": 17},
+      {"kind": "context", "old": 29, "new": 32, "text": "    git diff --stat [BASE_SHA]..[HEAD_SHA]", "mark": "attributed",
+       "before": {"dispatches": [], "tool_calls": [{"n": 9, "tool": "Bash", "shape": "git diff", "label": "Bash: git diff"}]},
+       "after": {"dispatches": [], "tool_calls": [{"n": 12, "tool": "Bash", "shape": "git diff", "label": "Bash: git diff"}]}}
+    ],
+    "notes": []
+  }],
+  "notes": [{"arm": "after", "what": "on CLAUDE.md:2, outside the diff", "dispatches": […]}]
+}
+```
+
+A line's `kind` is `added`, `removed`, `context` or `gap` (`lines`: unchanged lines
+skipped); `old` / `new` are null on the side a line is absent from. `mark` is `hit` (added,
+something attributed after), `same_block`, `untraced`, `attributed` (an unchanged or
+removed line with something in either arm) or null. `requested` is null when the call set
+no model; `ran` is the model family (`no log` without a subagent log). `in_context` is null
+for an arm with no sessions.
 
 ## pprof
 
@@ -254,7 +392,7 @@ unused ones are zero.
 
 | type | unit | meaning |
 |---|---|---|
-| `tokens` (default) | tokens | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1. |
+| `tokens` (default) | tokens | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Each time counts the lines of the version the session had (see Tables, after the hot lines): a line added since not at all, a line removed since under `(removed since)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1. |
 | `invocations` | count | Skill calls, on the `skill:<name>` frame. |
 | `opens` | count | invocations whose turn opened the file, on the file frame (split across reference frames, see above). |
 | `loads` | count | times a `loaded` file entered context, SKILL.md was injected, or the listing was shown. |
@@ -265,8 +403,13 @@ unused ones are zero.
 | `prompts` | count | of the traced calls, those the user approved at a permission prompt (`decided_by` `user_once`, `user_session`, `user_permanent`). |
 | `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
 | `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
+| `subagent_tokens` | tokens | raw tokens (every kind summed, no price weights) the subagent of a main-session `Agent`/`Task` call spent, with the subagents it started rolled in; on a `<family>.ran on <id>` leaf under the line that set the dispatch up (see Subagent dispatches). `tokens` never includes them. |
+| `dispatches` | count | main-session `Agent`/`Task` calls, 1 each, on the same frames as `subagent_tokens`: what the agent did, whatever the subagent spent. |
 
 `actions`/`denials`/`errors`/`reads`/`prompts` carry a string label `agent` (`main` or `subagent`).
+`subagent_tokens` and `dispatches` carry `requested_model` (the call's `model`, `(inherit)`
+when unset), `subagent_model` (the model the subagent ran on) and, when the call set one,
+`subagent_type`; they are sample labels, not group labels (not in `--pprof-split`).
 A call is attributed only when one line is its unique best match; the rest are counted, not
 placed.
 
@@ -278,12 +421,93 @@ when no session group used the file.
 `effect` 0 means "tested, no change", and `-top` hides zero values. To list every tested
 item, 0 included, with its runs: `go tool pprof -traces -sample_index=effect -tagfocus=n=1: profile.pb.gz`.
 
+### Subagent dispatches
+
+Each `Agent`/`Task` call of the main session is a dispatch. Its spend is its subagent's API
+calls (`<session>/subagents/agent-<id>.jsonl`, tied to the call by the meta's `toolUseId`,
+else by the main log's result line naming `toolUseResult.agentId`), once per message, with
+subagents it started (`parentAgentId`, any depth) rolled in; messages a log repeats from its
+parent's log and `<synthetic>` messages are left out. The model is the first real
+`message.model` of the subagent's own log. Subagents' own dispatches are never separate rows.
+
+A dispatch lands on the line of an in-context skill doc (SKILL.md, or a skill file once read)
+that set it up. The call's text comes first: each block of those docs (a fenced block or a
+paragraph) is scored by the word trigrams it shares with the call's `prompt` and
+`description`. When one block shares the most, and at least 5, the dispatch was written from
+it and lands there: on its best line by the scores below (a template's `model:` line), else on
+its line that shares the most text. So a review dispatch whose prompt is the reviewer
+template lands in that template, and a fix wave written from a "dispatch one fix subagent"
+paragraph lands on that paragraph, not on the latest `model:` line in context.
+
+Otherwise each line scores 4 for `model:` when the call sets a model, 2 for naming the call's
+`subagent_type`, 1 for `Task tool` / `Agent tool`, 1 for `description:` (frontmatter
+excluded). When the call sets a model, a paragraph about the model (the word `model`) scores
+3 on its line that says it most, 4 when that line names the call's model or its family
+(`opus`, `sonnet`, `haiku`): prose guidance such as "Specify the model explicitly on each
+dispatch" is where a dispatch that sets a model came from, even without a `subagent_type`. A
+fenced template that spells out a `prompt:` scores nothing when the call has a prompt of its
+own (20 words or more) that does not share its text: that template was not used. The unique
+best line wins; a tie goes to the doc the main agent read last when one of its lines is tied,
+else (all tied lines in one doc) to the heading enclosing them all. With no match it lands on
+the file (`(dispatch)` frame) when the main agent read exactly one skill file in that turn;
+otherwise it is unattributed. The stack ends in
+the model the call asked for › the model its subagent ran on, at the line. When the line is
+not the one its item is named by (items are named by their first line), a `<line>: <text>`
+frame under the item names it:
+
+```
+skill:requesting-code-review › SKILL.md › … › → code-reviewer.md › code-reviewer.md › … › Subagent (general-purpose): › 10: model: [MODEL — REQUIRED: choose per subagent-driv… › sonnet.requested › sonnet.ran on claude-sonnet-5-5
+(unattributed dispatch) › inherit.requested (none: inherits session model) › opus.ran on claude-opus-5-5
+```
+
+The model frames are coloured by model family in the flame graph: opus violet, sonnet blue,
+haiku green, `inherit` (the call set no model) yellow, anything else orange; every other
+frame is pink. pprof colours a box by a hash of the "package" part of its name, so these
+names carry a colour key: stored as `m181/opus.requested`, `m48/sonnet.ran on <id>`,
+`m44/haiku.…`, `m87/inherit.…`, `m11/other.…`. The flame graph hides the `m<N>/` part; `-top`,
+`-traces` and `-list` show it. The requested frame is `<family>.requested`, plus the model
+when the call named more than the family (`haiku.requested claude-haiku-5-5`). To filter,
+use the sample labels (`-tagfocus=requested_model=haiku`) or a regexp
+(`-focus='haiku\.requested'`).
+
+**Behavior view, before and after a steering change.** Profile each arm's sessions with a
+`--label` that names it, then open both files at once: pprof merges them, and `-tagroot`
+puts each arm under its own root frame, side by side.
+
+```
+aptitude profile ~/repos/skills-before --sessions 'before/*.jsonl' --label 'variant=A: before' --pprof A.pb.gz
+aptitude profile ~/repos/skills-after  --sessions 'after/*.jsonl'  --label 'variant=B: after'  --pprof B.pb.gz
+go tool pprof -http=: -sample_index=dispatches -tagroot=variant A.pb.gz B.pb.gz
+```
+
+With dispatches in the sessions, `--pprof` prints this command.
+
+```
+go tool pprof -http=: -sample_index=dispatches profile.pb.gz        # what was asked for, what ran
+go tool pprof -http=: -sample_index=subagent_tokens profile.pb.gz
+go tool pprof -top -lines -sample_index=subagent_tokens profile.pb.gz   # which line, which model
+go tool pprof -http=: -sample_index=subagent_tokens -tagroot=subagent_model profile.pb.gz
+```
+
+The text report lists them in a `subagent dispatches` section (skill, `file:line`, requested
+model, `(inherit)` when unset, the model it ran on, subagent tokens), and `--json` as
+`dispatches`: `rows` (per spot and model), `unattributed`, `ties`, and `calls` (every
+dispatch with its session, tool_use id, `requested`, `actual`, `tokens`, `usage` by kind,
+`api_calls`, `agents` and `at`).
+
 ### Labels
 
 Sessions are grouped by their labels, and each group's samples carry them as pprof string
 labels: `origin` (`user`, `run`, `installed`), and for runs `test`, `arm` (`as_is`,
 `without_context`, `variant`, `trigger`), `model` and `steering_hash`. The static view has no
 labels. `effect` samples carry `origin=run` and `test`.
+
+`--label KEY=VALUE` (repeatable) adds a string label to every sample of the file, the
+unlabeled ones (markers, `effect`, the static view) included: use it to tell profiles apart
+once merged (`go tool pprof A.pb.gz B.pb.gz`). `--pprof-split` accepts its keys. Keys are
+letters, digits, `_` and `-`. Keys aptitude sets itself are refused: `origin`, `test`, `arm`,
+`model`, `steering_hash`, `agent`, `requested_model`, `subagent_model`, `subagent_type`, `n`,
+`n_as_is`. (`arm` already holds `as_is` / `without_context` / … on runs; use `variant`, say.)
 
 ```
 go tool pprof -tags profile.pb.gz                          # every label and its values

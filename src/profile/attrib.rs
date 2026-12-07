@@ -6,6 +6,8 @@
 //! - reads: `Read` (with `offset`/`limit`), Bash `cat` / `head` / `sed -n 'A,Bp'` of a
 //!   steering file (the same, residency included), and `Grep` content hits, per line read;
 //! - residency: how many API calls each loaded file sat through after it entered context;
+//! - held: the version of a file the session had each time its text entered context (load,
+//!   invocation, read), what pprof's `tokens` charge ([`crate::attribute::store::Held`]);
 //! - edges: which reference line led to a skill file being opened
 //!   ([`crate::attribute::Attributor::edge`]);
 //! - dispatches: each main-log `Agent`/`Task` call on the skill line that set it up
@@ -32,7 +34,7 @@ use serde_json::Value;
 use super::measure::{is_build_artifact, Context, PathMap};
 use super::session::{Call, Dispatch, Session};
 use crate::attribute::paths::{bash_reads, line_range};
-use crate::attribute::store::Place;
+use crate::attribute::store::{Held, Place};
 use crate::attribute::versions::Via;
 use crate::attribute::{Attributor, InContext, Line, Match, TextStore};
 use crate::ledger::Usage;
@@ -334,6 +336,40 @@ pub struct Residency {
     pub weighted: u64,
 }
 
+/// How a steering file's text entered a session's context: what `profile --pprof`'s
+/// `tokens` multiply by (loads, invocations, opens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Entry {
+    /// Loaded as memory (CLAUDE.md, rules, ...).
+    Load,
+    /// A skill's SKILL.md body, injected on invocation.
+    Invoke,
+    /// Read (`Read`, Bash `cat` / `head` / `sed -n`).
+    Read,
+}
+
+/// The versions of one file the sessions had each time its text entered context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldTally {
+    /// Each distinct version held, and how many times.
+    pub versions: Vec<(Held, u64)>,
+}
+
+impl HeldTally {
+    fn add(&mut self, h: Held) {
+        match self.versions.iter_mut().find(|(v, _)| *v == h) {
+            Some((_, n)) => *n += 1,
+            None => self.versions.push((h, 1)),
+        }
+    }
+
+    /// Times counted.
+    pub fn total(&self) -> u64 {
+        self.versions.iter().map(|(_, n)| n).sum()
+    }
+}
+
 /// Everything attributed from a set of sessions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Attribution {
@@ -370,6 +406,13 @@ pub struct Attribution {
     pub dispatch_calls: Vec<DispatchCall>,
     /// Every tool call that landed on a current line, per line, in session then log order.
     pub call_hits: Vec<CallHit>,
+    /// `(repo-relative path, how it entered context)` → the versions the sessions had then:
+    /// `tokens` charges a session for the text it had, not the working tree's.
+    #[serde(skip)]
+    pub held: BTreeMap<(String, Entry), HeldTally>,
+    /// `(session, path)` whose text entered context in a version of unknown text (no logged
+    /// copy, no commit with its hash): charged on the working tree's text.
+    pub on_current: BTreeSet<(PathBuf, String)>,
 }
 
 
@@ -443,6 +486,16 @@ impl<'a> Profiler<'a> {
         let removed = matches!(self.attr.store.place(a, at), Place::Removed { .. } | Place::Older);
         let what = if ask.kind == AskKind::AssignedVariable { "variable set at" } else { "needs-approval at" };
         Some(if removed { format!("{what} {place}") } else { format!("{what} {place} (lint: needs-approval)") })
+    }
+
+    /// Version `v`'s text entered the context of session `s` (`how`): charge it.
+    fn charge(&self, out: &mut Attribution, s: &Session, v: usize, how: Entry) {
+        let key = self.attr.store.docs[v].key.clone();
+        let held = self.attr.store.held(v);
+        if held == Held::Unknown {
+            out.on_current.insert((s.path.clone(), key.clone()));
+        }
+        out.held.entry((key, how)).or_default().add(held);
     }
 
     /// A read of `range` of version `i` (absolute path `target`) by `c` that ran: reads on
@@ -555,7 +608,8 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
     for c in &s.calls {
         while next_load < loads.len() && loads[next_load].0 <= c.ts {
             let (_, i, hash) = loads[next_load];
-            p.attr.load(&mut cx, i, hash, &s.texts);
+            let v = p.attr.load(&mut cx, i, hash, &s.texts);
+            p.charge(out, s, v, Entry::Load);
             next_load += 1;
         }
         while next_prompt < s.prompts.len() && s.prompts[next_prompt] <= c.ts {
@@ -646,6 +700,7 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                         // The read shows the version on disk: logged text first.
                         let shown = c.read_text.and_then(|(start, h)| s.texts.get(&h).map(|t| (start, t.as_str())));
                         let i = p.attr.read_view(&mut cx, base, shown, s.start());
+                        p.charge(out, s, i, Entry::Read);
                         let range = read_range(c, p.attr.store.docs[i].idx.lines.len());
                         p.read(&mut cx, out, s, c, i, range, &t);
                         if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
@@ -659,6 +714,7 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                     let t = abs(&path);
                     if let Some(base) = p.source_of(&t, s) {
                         let i = p.attr.view_of(&mut cx, base, s.start());
+                        p.charge(out, s, i, Entry::Read);
                         let range = line_range(off, lim, p.attr.store.docs[i].idx.lines.len());
                         p.read(&mut cx, out, s, c, i, range, &t);
                         if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
@@ -691,6 +747,7 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                     }
                     None => p.attr.view_of(&mut cx, base, s.start()),
                 };
+                p.charge(out, s, v, Entry::Invoke);
                 if !c.subagent {
                     let doc = &p.attr.store.docs[base];
                     add_residency(out, &doc.key, u64::from(doc.tokens), calls_resident(s, &c.ts));
@@ -698,6 +755,11 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                 cx.activate(v);
             }
         }
+    }
+    // Loads after the last call still entered context.
+    for &(_, i, hash) in &loads[next_load..] {
+        let v = p.attr.load(&mut cx, i, hash, &s.texts);
+        p.charge(out, s, v, Entry::Load);
     }
 }
 
@@ -1077,6 +1139,55 @@ mod tests {
         assert_eq!((hits(&a, f, 1).reads, hits(&a, f, 2).reads, hits(&a, f, 4).reads), (1, 1, 1));
         assert_eq!((hits(&a, f, 3).reads, hits(&a, f, 5).reads), (0, 0), "lines the session never saw");
         assert_eq!(a.off_lines[&(f.to_string(), OffLine::Removed(Some(1)), "main".into())].reads, 1);
+    }
+
+    #[test]
+    fn a_session_is_charged_for_the_version_it_read() {
+        // Since the session's read: a line added (4), one removed, one edited (6).
+        let (_d, root) = repo_with(&[
+            ("skills/foo/SKILL.md", "---\nname: foo\ndescription: d\n---\n# Foo\n\nRead `references/a.md`.\n"),
+            ("skills/foo/references/a.md", "# A\n\nkept one\nadded line\nkept two\nedited NEW\n"),
+        ]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        let path = format!("{r}/skills/foo/references/a.md");
+        let shown = "     1→# A\n     2→\n     3→kept one\n     4→removed line\n     5→kept two\n     6→edited OLD\n";
+        l.call("r1", "Read", json!({ "file_path": path }), "ok", shown);
+        // A second session read the working tree's text.
+        let mut l2 = Log::new(&r);
+        l2.invoke("s1", &format!("{r}/skills/foo"), "");
+        let now = "     1→# A\n     2→\n     3→kept one\n     4→added line\n     5→kept two\n     6→edited NEW\n";
+        l2.call("r1", "Read", json!({ "file_path": path }), "ok", now);
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session(), l2.session()]));
+        let t = &a.held[&("skills/foo/references/a.md".to_string(), Entry::Read)];
+        let old = Held::Mapped {
+            lines: [1, 2, 3, 5].into_iter().collect(),
+            removed: vec![(Some(1), "removed line".into()), (Some(1), "edited OLD".into())],
+        };
+        assert_eq!(t.versions, [(old, 1), (Held::Current, 1)]);
+        assert!(a.held.contains_key(&("skills/foo/SKILL.md".to_string(), Entry::Invoke)));
+        assert!(a.on_current.is_empty(), "every version was known");
+        let c = crate::profile::render::ChargedText::of(&a);
+        assert_eq!((c.entries, c.other_version, c.on_current), (4, 1, 0));
+    }
+
+    #[test]
+    fn a_version_of_unknown_text_is_charged_on_the_current_text_and_said_so() {
+        let (_d, root) = repo();
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.startup(&format!("{r}/CLAUDE.md"), "an older CLAUDE.md\n");
+        l.prompt("go");
+        let mut s = l.session();
+        // The log names a hash whose text it does not hold, and no commit has it.
+        s.texts.clear();
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[s.clone()]));
+        assert_eq!(a.held[&("CLAUDE.md".to_string(), Entry::Load)].versions, [(Held::Unknown, 1)]);
+        assert_eq!(a.on_current.iter().map(|(_, f)| f.as_str()).collect::<Vec<_>>(), ["CLAUDE.md"]);
+        let c = crate::profile::render::ChargedText::of(&a);
+        assert_eq!((c.entries, c.on_current, c.on_current_sessions), (1, 1, 1));
+        assert!(c.summary().ends_with("1 of unknown text charged as the working tree's (1 session: CLAUDE.md)"), "{}", c.summary());
     }
 
     fn git(root: &Path, args: &[&str]) {

@@ -50,6 +50,65 @@ fn counts(m: &BTreeMap<String, usize>) -> String {
     v.iter().map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ")
 }
 
+/// Which text `tokens` charged the sessions for: the version each had when a steering
+/// file's text entered its context, the working tree's only when that version's text is
+/// unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ChargedText {
+    /// Times a repo steering file's text entered a session's context (loads, skill
+    /// invocations, reads).
+    pub entries: u64,
+    /// Of those, a version other than the working tree's: charged for its own lines.
+    pub other_version: u64,
+    /// Of those, a version of unknown text (no logged copy, no commit with its hash):
+    /// charged on the working tree's text.
+    pub on_current: u64,
+    /// Sessions with at least one of those.
+    pub on_current_sessions: usize,
+    /// The files of those.
+    pub on_current_files: Vec<String>,
+}
+
+impl ChargedText {
+    /// The counts of `a`.
+    pub fn of(a: &Attribution) -> Self {
+        use crate::attribute::store::Held;
+        let mut c = ChargedText::default();
+        for t in a.held.values() {
+            for (h, n) in &t.versions {
+                c.entries += n;
+                match h {
+                    Held::Current => {}
+                    Held::Unknown => c.on_current += n,
+                    Held::Mapped { .. } => c.other_version += n,
+                }
+            }
+        }
+        c.on_current_sessions = a.on_current.iter().map(|(s, _)| s).collect::<std::collections::BTreeSet<_>>().len();
+        let files: std::collections::BTreeSet<&String> = a.on_current.iter().map(|(_, f)| f).collect();
+        c.on_current_files = files.into_iter().cloned().collect();
+        c
+    }
+
+    /// `412 entries, each charged as the version the session had: 37 another version than
+    /// the working tree's, 2 of unknown text charged as the working tree's (1 session: x.md)`.
+    pub fn summary(&self) -> String {
+        let mut o = format!(
+            "{} entries, each charged as the version the session had: {} another version than the working tree's, {} of unknown text charged as the working tree's",
+            self.entries, self.other_version, self.on_current
+        );
+        if self.on_current > 0 {
+            o.push_str(&format!(
+                " ({} {}: {})",
+                self.on_current_sessions,
+                if self.on_current_sessions == 1 { "session" } else { "sessions" },
+                self.on_current_files.join(", ")
+            ));
+        }
+        o
+    }
+}
+
 /// How many of the considered tool calls were traced to one steering line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct HotLines {
@@ -200,8 +259,16 @@ const NAME_UNOPENED: usize = 5;
 /// The default text report: the header, the findings (top [`super::findings::TOP`] of each
 /// list) when sessions were read, then the tables.
 pub fn text(p: &Profile, findings: Option<&super::findings::Findings>) -> String {
+    text_charged(p, findings, None)
+}
+
+/// [`text`], with the header saying which text the tokens charged ([`ChargedText`]).
+pub fn text_charged(p: &Profile, findings: Option<&super::findings::Findings>, charged: Option<&ChargedText>) -> String {
     let measured = p.sessions.total > 0;
     let mut o = header(p);
+    if let Some(c) = charged.filter(|_| measured) {
+        o.push_str(&format!("Steering text entering context: {}.\n", c.summary()));
+    }
     if let Some(f) = findings.filter(|_| measured) {
         o.push('\n');
         o.push_str(&super::findings::text(f, p, Some(super::findings::TOP)));

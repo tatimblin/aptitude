@@ -8,7 +8,7 @@
 //! line diff: an unchanged line lands on its current line, a changed or deleted one is
 //! [`Place::Removed`], and a version with no known text is [`Place::Older`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::paths::Refs;
@@ -44,6 +44,30 @@ pub enum Place {
     Removed { heading: Option<(u32, String)>, text: String, via: Via },
     /// A version with unknown text.
     Older,
+}
+
+/// What a session that has one version of a doc holds of it: what `profile` charges its
+/// tokens for ([`TextStore::held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// The working tree's text.
+    Current,
+    /// A version whose text is unknown: charged as the working tree's.
+    Unknown,
+    /// Another version: the current lines it has unchanged (the lines before a slice it
+    /// says nothing of included), and its lines changed or removed since, as `(current line
+    /// of the nearest surviving enclosing heading, the old line trimmed)`.
+    Mapped { lines: BTreeSet<u32>, removed: Vec<(Option<u32>, String)> },
+}
+
+impl Held {
+    /// Whether current line `l` is in the text held.
+    pub fn has(&self, l: u32) -> bool {
+        match self {
+            Held::Current | Held::Unknown => true,
+            Held::Mapped { lines, .. } => lines.contains(&l),
+        }
+    }
 }
 
 /// One steering doc (one version of it).
@@ -351,6 +375,28 @@ impl TextStore {
                 }
             }
         }
+    }
+
+    /// What a session with version `a` holds of the doc ([`Held`]): the working tree's
+    /// lines a line of `a` is unchanged as, and `a`'s lines changed or removed since. A line
+    /// the working tree added is not held. A slice (a ranged read, a SKILL.md body) holds the
+    /// lines before it as the working tree's: it says nothing of them.
+    pub fn held(&self, a: usize) -> Held {
+        let Version::Mapped { known, .. } = &self.docs[a].version else {
+            return if matches!(self.docs[a].version, Version::Unknown) { Held::Unknown } else { Held::Current };
+        };
+        let mut lines: BTreeSet<u32> = (1..*known.start()).collect();
+        let mut removed = Vec::new();
+        for l in known.clone() {
+            match self.place(a, l) {
+                Place::Line(c, _) => {
+                    lines.insert(c);
+                }
+                Place::Removed { heading, text, .. } if !text.is_empty() => removed.push((heading.map(|h| h.0), text)),
+                _ => {}
+            }
+        }
+        Held::Mapped { lines, removed }
     }
 
     /// Line `l` of version `a` in the working tree: `Some(current line)`, None when changed

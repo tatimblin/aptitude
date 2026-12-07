@@ -266,10 +266,12 @@ unused ones are zero.
 | `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
 | `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
 | `subagent_tokens` | tokens | raw tokens (every kind summed, no price weights) the subagent of a main-session `Agent`/`Task` call spent, with the subagents it started rolled in; on a `subagent model:<id>` leaf under the line that set the dispatch up (see Subagent dispatches). `tokens` never includes them. |
+| `dispatches` | count | main-session `Agent`/`Task` calls, 1 each, on the same frames as `subagent_tokens`: what the agent did, whatever the subagent spent. |
 
 `actions`/`denials`/`errors`/`reads`/`prompts` carry a string label `agent` (`main` or `subagent`).
-`subagent_tokens` carries `subagent_model` (the model the subagent ran on) and, when the call
-set one, `subagent_type`; they are sample labels, not group labels (not in `--pprof-split`).
+`subagent_tokens` and `dispatches` carry `requested_model` (the call's `model`, `(inherit)`
+when unset), `subagent_model` (the model the subagent ran on) and, when the call set one,
+`subagent_type`; they are sample labels, not group labels (not in `--pprof-split`).
 A call is attributed only when one line is its unique best match; the rest are counted, not
 placed.
 
@@ -296,15 +298,16 @@ call's `subagent_type`, 1 for `Task tool` / `Agent tool`, 1 for `description:` (
 excluded). The unique best line wins; a tie goes to the doc the main agent read last when one
 of its lines is tied, else (all tied lines in one doc) to the heading enclosing them all.
 With no match it lands on the file (`(dispatch)` frame) when the main agent read exactly one
-skill file in that turn; otherwise it is unattributed. The stack ends in a
-`subagent model:<id>` leaf at the line:
+skill file in that turn; otherwise it is unattributed. The stack ends in
+`requested model:<model or (inherit)>` › `subagent model:<id>` at the line:
 
 ```
-skill:requesting-code-review › SKILL.md › … › → code-reviewer.md › code-reviewer.md › … › Subagent (general-purpose): › subagent model:claude-sonnet-5-5
-(unattributed dispatch) › subagent model:claude-opus-5-5
+skill:requesting-code-review › SKILL.md › … › → code-reviewer.md › code-reviewer.md › … › Subagent (general-purpose): › requested model:sonnet › subagent model:claude-sonnet-5-5
+(unattributed dispatch) › requested model:(inherit) › subagent model:claude-opus-5-5
 ```
 
 ```
+go tool pprof -http=: -sample_index=dispatches profile.pb.gz        # what was asked for, what ran
 go tool pprof -http=: -sample_index=subagent_tokens profile.pb.gz
 go tool pprof -top -lines -sample_index=subagent_tokens profile.pb.gz   # which line, which model
 go tool pprof -http=: -sample_index=subagent_tokens -tagroot=subagent_model profile.pb.gz

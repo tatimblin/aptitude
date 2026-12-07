@@ -5,7 +5,7 @@
 ### Added
 - `profile` with session logs now follows subagent dispatches. Each main-session `Agent`/`Task` call is linked to its subagent's log (by the meta's `toolUseId`, else by `toolUseResult.agentId`), with the subagents it started rolled in. For each dispatch it reports the model requested (`(inherit)` when unset), the model the subagent actually ran on, and the tokens it spent. A dispatch is placed on the skill line that set it up (a `model:` line scores highest), else on the file read that turn, else counted as unattributed.
   - Text: a `subagent dispatches` section. `--json`: `dispatches` (`rows`, `unattributed`, `ties`, and every call in `calls`).
-  - pprof: a new sample type `subagent_tokens`, with a `subagent model:<id>` leaf under the line and the sample labels `subagent_model` and `subagent_type`. `go tool pprof -diff_base` between two arms shows which models a steering change moved dispatches to.
+  - pprof: two new sample types, `dispatches` (one per call) and `subagent_tokens`, on `requested model:<model or (inherit)>` › `subagent model:<id>` frames under the line, with the sample labels `requested_model`, `subagent_model` and `subagent_type`. Two arms' flame graphs with `-sample_index=dispatches` show which model a steering change made the agent ask for.
 
 ## 0.7.1
 

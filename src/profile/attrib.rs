@@ -240,20 +240,24 @@ pub struct DispatchTally {
     pub requested: BTreeMap<String, u64>,
     /// By the model the subagent ran on ([`NO_LOG`] without a subagent log).
     pub actual: BTreeMap<String, ModelSpend>,
-    /// `(actual model, subagent_type)` → raw tokens: the pprof samples.
+    /// `(requested model, actual model, subagent_type)` → (dispatches, raw tokens): the
+    /// pprof samples.
     #[serde(skip)]
-    pub samples: BTreeMap<(String, String), u64>,
+    pub samples: BTreeMap<(String, String, String), (u64, u64)>,
 }
 
 impl DispatchTally {
     fn add(&mut self, s: &Session, d: &Dispatch) {
         self.calls += 1;
         self.sessions.insert(s.path.clone());
-        *self.requested.entry(d.model.clone().unwrap_or_else(|| INHERIT.into())).or_default() += 1;
+        let requested = d.model.clone().unwrap_or_else(|| INHERIT.into());
+        *self.requested.entry(requested.clone()).or_default() += 1;
         let actual = d.actual();
         let (u, n) = d.spend.as_ref().map_or((Usage::default(), 0), |sp| (sp.usage, sp.api_calls));
         self.actual.entry(actual.clone()).or_default().add(&u, n);
-        *self.samples.entry((actual, d.subagent_type.clone().unwrap_or_default())).or_default() += u.total();
+        let e = self.samples.entry((requested, actual, d.subagent_type.clone().unwrap_or_default())).or_default();
+        e.0 += 1;
+        e.1 += u.total();
     }
 }
 
@@ -843,7 +847,10 @@ mod tests {
         let b = &a.dispatches[&(t.clone(), DispatchAt::Line(6))];
         assert_eq!((b.calls, &b.requested), (1, &BTreeMap::from([("sonnet".to_string(), 1)])));
         assert_eq!(b.actual["claude-sonnet-5-5"].tokens, 101);
-        assert_eq!(b.samples, BTreeMap::from([(("claude-sonnet-5-5".to_string(), "general-purpose".to_string()), 101)]));
+        assert_eq!(
+            b.samples,
+            BTreeMap::from([(("sonnet".to_string(), "claude-sonnet-5-5".to_string(), "general-purpose".to_string()), (1, 101))])
+        );
         let a_like = &a.dispatches[&(t, DispatchAt::Line(4))];
         assert_eq!((a_like.requested.keys().next().unwrap().as_str(), a_like.actual["claude-opus-5-5"].tokens), (INHERIT, 301));
         assert_eq!((a.dispatch_calls.len(), a.dispatches_unattributed.calls), (2, 0));

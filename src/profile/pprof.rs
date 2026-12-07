@@ -21,14 +21,15 @@
 //! Sample types (every sample carries all of them; unused ones are zero): see
 //! [`SAMPLE_TYPES`] and `docs/profile.md`. Samples carry string labels for the session
 //! group they come from (`origin`, `test`, `arm`, `model`, `steering_hash`), `agent` on hot
-//! lines, `subagent_model` / `subagent_type` on `subagent_tokens`, and `n` / `n_as_is` (num)
+//! lines, `requested_model` / `subagent_model` / `subagent_type` on `dispatches` and
+//! `subagent_tokens`, and `n` / `n_as_is` (num)
 //! on `effect`.
 //!
-//! A subagent dispatch (`Agent`/`Task` call of the main session) hangs a leaf
-//! `subagent model:<id>` (the model its subagent ran on) under the line that set it up, or
-//! under `<file>` › `(dispatch)` when it landed on a file but no line; dispatches that landed
-//! nowhere under `(unattributed dispatch)`. Its value is `subagent_tokens`; `tokens` is
-//! untouched.
+//! A subagent dispatch (`Agent`/`Task` call of the main session) hangs
+//! `requested model:<model or (inherit)>` › `subagent model:<id>` (the model its subagent
+//! ran on) under the line that set it up, or under `<file>` › `(dispatch)` when it landed on
+//! a file but no line; dispatches that landed nowhere under `(unattributed dispatch)`. Its
+//! values are `dispatches` (1 per call) and `subagent_tokens`; `tokens` is untouched.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -65,8 +66,10 @@ pub const WEIGHTED_COST: usize = 9;
 pub const EFFECT: usize = 10;
 /// `subagent_tokens`: raw tokens the subagents of the dispatches set up on a line spent.
 pub const SUBAGENT_TOKENS: usize = 11;
+/// `dispatches`: main-session `Agent`/`Task` calls set up on a line.
+pub const DISPATCHES: usize = 12;
 /// Number of sample types.
-pub const N: usize = 12;
+pub const N: usize = 13;
 
 /// `(type, unit)` of each sample value, by index.
 pub const SAMPLE_TYPES: [(&str, &str); N] = [
@@ -82,6 +85,7 @@ pub const SAMPLE_TYPES: [(&str, &str); N] = [
     ("weighted_cost", "tokens"),
     ("effect", "percent"),
     ("subagent_tokens", "tokens"),
+    ("dispatches", "count"),
 ];
 
 /// Group label keys, in the order they are attached (and the values of `--pprof-split`).
@@ -520,8 +524,9 @@ struct Extras {
     /// Hits from other versions on no current line.
     off: Vec<(OffLine, String, LineHits)>,
     weighted: i64,
-    /// Subagent dispatches: (spot, actual model, subagent_type, raw tokens).
-    dispatches: Vec<(DispatchAt, String, String, u64)>,
+    /// Subagent dispatches: (spot, (requested model, actual model, subagent_type),
+    /// (calls, raw tokens)).
+    dispatches: Vec<(DispatchAt, DispatchKey, (u64, u64))>,
 }
 
 /// Frame of hits on lines removed since the session's version, under their heading.
@@ -538,13 +543,34 @@ pub fn subagent_frame(model: &str) -> String {
     format!("subagent model:{model}")
 }
 
-/// One `subagent_tokens` sample: `tokens` on `stack` › `subagent model:<model>`.
-fn dispatch_sample(b: &mut Builder, stack: &[u64], file: &str, line: i64, model: &str, ty: &str, tokens: u64) {
+/// The frame above it: the model the call asked for (`(inherit)` when it set none).
+pub fn requested_frame(model: &str) -> String {
+    format!("requested model:{model}")
+}
+
+/// `(requested model, actual model, subagent_type)` of a dispatch sample.
+type DispatchKey = (String, String, String);
+
+/// What one sample of dispatches carries.
+struct DispatchSample<'a> {
+    requested: &'a str,
+    model: &'a str,
+    ty: &'a str,
+    calls: u64,
+    tokens: u64,
+}
+
+/// One dispatch sample: `dispatches` and `subagent_tokens` on
+/// `stack` › `requested model:<requested>` › `subagent model:<model>`.
+fn dispatch_sample(b: &mut Builder, stack: &[u64], file: &str, line: i64, d: &DispatchSample) {
     let mut s = stack.to_vec();
-    s.push(b.frame(&subagent_frame(model), file, line, line));
+    s.push(b.frame(&requested_frame(d.requested), file, line, line));
+    s.push(b.frame(&subagent_frame(d.model), file, line, line));
     let mut v = [0; N];
-    v[SUBAGENT_TOKENS] = tokens as i64;
-    let mut strs = vec![("subagent_model", model)];
+    v[SUBAGENT_TOKENS] = d.tokens as i64;
+    v[DISPATCHES] = d.calls as i64;
+    let ty = d.ty;
+    let mut strs = vec![("requested_model", d.requested), ("subagent_model", d.model)];
     if !ty.is_empty() {
         strs.push(("subagent_type", ty));
     }
@@ -584,7 +610,7 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
         (s, agent, h)
     });
     let all: Vec<_> = hits.into_iter().chain(off.collect::<Vec<_>>()).collect();
-    for (at, model, ty, tokens) in &ex.dispatches {
+    for (at, (requested, model, ty), (calls, tokens)) in &ex.dispatches {
         let (s, line) = match at {
             DispatchAt::Line(l) => (lay.stack_at(b, parent, *l), i64::from(*l)),
             DispatchAt::Off(OffLine::Removed(Some(head))) => {
@@ -600,7 +626,8 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
                 ([parent, &[lay.file_frame(b, 1), b.frame(DISPATCH_FRAME, &lay.filename, 1, 1)]].concat(), 1)
             }
         };
-        dispatch_sample(b, &s, &lay.filename, line, model, ty, *tokens);
+        let d = DispatchSample { requested, model, ty, calls: *calls, tokens: *tokens };
+        dispatch_sample(b, &s, &lay.filename, line, &d);
     }
     for (s, agent, h) in all {
         let mut v = [0; N];
@@ -737,8 +764,8 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
     }
     for ((path, at), t) in &a.dispatches {
         let e = out.entry(path.clone()).or_default();
-        for ((model, ty), tokens) in &t.samples {
-            e.dispatches.push((*at, model.clone(), ty.clone(), *tokens));
+        for (k, v) in &t.samples {
+            e.dispatches.push((*at, k.clone(), *v));
         }
     }
     out
@@ -931,8 +958,9 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
     // Dispatches that landed on no file.
     if !g.attrib.dispatches_unattributed.samples.is_empty() {
         let root = b.frame(UNATTRIBUTED_DISPATCH, "", 0, 0);
-        for ((model, ty), tokens) in &g.attrib.dispatches_unattributed.samples {
-            dispatch_sample(b, &[root], "", 0, model, ty, *tokens);
+        for ((requested, model, ty), (calls, tokens)) in &g.attrib.dispatches_unattributed.samples {
+            let d = DispatchSample { requested, model, ty, calls: *calls, tokens: *tokens };
+            dispatch_sample(b, &[root], "", 0, &d);
         }
     }
 
@@ -1408,7 +1436,7 @@ mod tests {
         let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
         let g = Group { labels: Some(labels("as_is")), profile: p, attrib };
         let (types, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
-        assert_eq!(&types[4..], ["actions", "denials", "errors", "reads", "prompts", "weighted_cost", "effect", "subagent_tokens"]);
+        assert_eq!(&types[4..], ["actions", "denials", "errors", "reads", "prompts", "weighted_cost", "effect", "subagent_tokens", "dispatches"]);
         let a = s.iter().find(|x| x.1[ACTIONS] > 0).unwrap();
         assert_eq!(names(a), ["skill:foo", "skills/foo/SKILL.md", "# Foo", "## Run", "Run `scripts/run.py` first."]);
         assert_eq!(a.0.last().unwrap().2, 13);
@@ -1447,15 +1475,15 @@ mod tests {
     fn dispatches_hang_a_subagent_model_leaf_under_their_line() {
         use crate::profile::attrib::{DispatchAt, DispatchTally};
         let f = fx();
-        let tally = |samples: &[(&str, &str, u64)]| DispatchTally {
-            samples: samples.iter().map(|(m, t, n)| ((m.to_string(), t.to_string()), *n)).collect(),
+        let tally = |samples: &[(&str, &str, &str, u64)]| DispatchTally {
+            samples: samples.iter().map(|(r, m, t, n)| ((r.to_string(), m.to_string(), t.to_string()), (1, *n))).collect(),
             ..Default::default()
         };
         let mut attrib = Attribution::default();
         let md = "skills/foo/SKILL.md".to_string();
-        attrib.dispatches.insert((md.clone(), DispatchAt::Line(13)), tally(&[("claude-sonnet-5-5", "general-purpose", 500)]));
-        attrib.dispatches.insert(("skills/foo/references/a.md".into(), DispatchAt::File), tally(&[("claude-opus-5-5", "", 70)]));
-        attrib.dispatches_unattributed = tally(&[("claude-haiku-5-5", "", 9)]);
+        attrib.dispatches.insert((md.clone(), DispatchAt::Line(13)), tally(&[("sonnet", "claude-sonnet-5-5", "general-purpose", 500)]));
+        attrib.dispatches.insert(("skills/foo/references/a.md".into(), DispatchAt::File), tally(&[("(inherit)", "claude-opus-5-5", "", 70)]));
+        attrib.dispatches_unattributed = tally(&[("haiku", "claude-haiku-5-5", "", 9)]);
         let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
         let plain = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib: Attribution::default() };
         let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib };
@@ -1463,18 +1491,20 @@ mod tests {
         let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         assert_eq!(total(&s, TOKENS), total(&before, TOKENS), "tokens are untouched");
         assert_eq!(total(&s, SUBAGENT_TOKENS), 579);
+        assert_eq!(total(&s, DISPATCHES), 3, "one per call");
         let at = |n: i64| s.iter().find(|x| x.1[SUBAGENT_TOKENS] == n).unwrap();
         let line = at(500);
-        assert_eq!(names(line), ["skill:foo", md.as_str(), "# Foo", "## Run", "Run `scripts/run.py` first.", "subagent model:claude-sonnet-5-5"]);
+        assert_eq!(names(line), ["skill:foo", md.as_str(), "# Foo", "## Run", "Run `scripts/run.py` first.", "requested model:sonnet", "subagent model:claude-sonnet-5-5"]);
         assert_eq!(line.0.last().unwrap().2, 13);
         assert!(line.2.iter().any(|l| l.0 == "subagent_model" && l.1 == "claude-sonnet-5-5"));
+        assert!(line.2.iter().any(|l| l.0 == "requested_model" && l.1 == "sonnet"));
         assert!(line.2.iter().any(|l| l.0 == "subagent_type" && l.1 == "general-purpose"));
         assert!(line.2.iter().any(|l| l.0 == "arm" && l.1 == "as_is"), "group labels too");
         let file = at(70);
         assert_eq!(names(file).last().copied(), Some("subagent model:claude-opus-5-5"));
-        assert_eq!(names(file)[names(file).len() - 3..][..2], ["skills/foo/references/a.md", DISPATCH_FRAME]);
+        assert_eq!(names(file)[names(file).len() - 4..][..3], ["skills/foo/references/a.md", DISPATCH_FRAME, "requested model:(inherit)"]);
         assert!(!file.2.iter().any(|l| l.0 == "subagent_type"), "no type: no label");
-        assert_eq!(names(at(9)), [UNATTRIBUTED_DISPATCH, "subagent model:claude-haiku-5-5"]);
+        assert_eq!(names(at(9)), [UNATTRIBUTED_DISPATCH, "requested model:haiku", "subagent model:claude-haiku-5-5"]);
         assert!(!LABEL_KEYS.contains(&"subagent_model"), "not a group label");
     }
 

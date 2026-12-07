@@ -541,7 +541,7 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
         }
         if !c.subagent && matches!(c.name.as_str(), "Agent" | "Task") {
             if let Some(d) = s.dispatches.iter().find(|d| d.id == c.id) {
-                dispatch(p, &cx, &turn_reads, s, d, out);
+                dispatch(p, &cx, &turn_reads, s, d, &c.input, out);
             }
         }
         let failed = matches!(c.outcome, Some(ToolOutcome::Denied) | Some(ToolOutcome::Error));
@@ -656,12 +656,21 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
 }
 
 /// Dispatch `d` of session `s` (`cx`: the docs in context at it; `turn_reads`: the skill
-/// files the main agent read in its turn): on its line ([`Attributor::dispatch`]), else on
-/// the one skill file read in the turn, else unattributed.
-fn dispatch(p: &Profiler, cx: &InContext, turn_reads: &[usize], s: &Session, d: &Dispatch, out: &mut Attribution) {
+/// files the main agent read in its turn; `input`: the call's input): on its line
+/// ([`Attributor::dispatch`]), else on the one skill file read in the turn, else
+/// unattributed.
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    p: &Profiler,
+    cx: &InContext,
+    turn_reads: &[usize],
+    s: &Session,
+    d: &Dispatch,
+    input: &Value,
+    out: &mut Attribution,
+) {
     let store = &p.attr.store;
-    let input = serde_json::json!({ "model": d.model, "subagent_type": d.subagent_type });
-    let m = p.attr.dispatch(cx, &input);
+    let m = p.attr.dispatch(cx, input);
     let at = match &m {
         Match::One((a, l)) => Some((
             store.docs[*a].key.clone(),
@@ -880,6 +889,73 @@ mod tests {
         assert_eq!((u.calls, a.dispatch_ties, u.actual[NO_LOG].tokens), (1, 0, 0));
         let calls: Vec<(&str, bool)> = a.dispatch_calls.iter().map(|c| (c.id.as_str(), c.at.is_some())).collect();
         assert_eq!(calls, [("a1", true), ("a2", false)]);
+    }
+
+    /// Where each dispatch of `a` landed, in call order: `path:line`, `path` (file), `-`.
+    fn placed(a: &Attribution) -> Vec<String> {
+        a.dispatch_calls
+            .iter()
+            .map(|c| match &c.at {
+                Some((p, DispatchAt::Line(l))) => format!("{p}:{l}"),
+                Some((p, _)) => p.clone(),
+                None => "-".into(),
+            })
+            .collect()
+    }
+
+    /// Lines 7: the heading, 10-11: the dispatch lines, 14-16: a paragraph on the model (16
+    /// names haiku).
+    const PARALLEL_SKILL: &str = "---\nname: foo\ndescription: parallel\n---\n# Foo\n\n### Dispatch in Parallel\n\n```text\nSubagent (general-purpose): \"Fix a\"\nSubagent (general-purpose): \"Fix b\"\n```\n\nSpecify the model explicitly on each dispatch: an omitted model\ninherits the session's model.\nChoose per the Model Selection section; haiku for one-file fixes.\n";
+
+    #[test]
+    fn a_dispatch_that_sets_a_model_lands_on_the_prose_about_the_model() {
+        let (_d, root) = repo_with(&[("skills/foo/SKILL.md", PARALLEL_SKILL)]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        // The paragraph's line naming the call's model family; else the one that talks about
+        // the model most; without a model the dispatch lines tie, and their heading takes it.
+        l.call("a1", "Agent", json!({"subagent_type":"general-purpose","model":"haiku","prompt":"p"}), "ok", "done");
+        l.call("a2", "Agent", json!({"subagent_type":"general-purpose","model":"sonnet","prompt":"p"}), "ok", "done");
+        l.call("a3", "Agent", json!({"subagent_type":"general-purpose","prompt":"p"}), "ok", "done");
+        // No subagent_type, and no skill file read in this turn: the model is the evidence.
+        l.prompt("again");
+        l.call("a4", "Agent", json!({"model":"claude-haiku-5-5","prompt":"p"}), "ok", "done");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        let s = "skills/foo/SKILL.md";
+        assert_eq!(placed(&a), [format!("{s}:16"), format!("{s}:14"), format!("{s}:7"), format!("{s}:16")]);
+    }
+
+    /// Lines 6: `model:`, 7: `prompt:`, 8-9: the prompt text.
+    const REVIEW_TEMPLATE: &str = "# T\n\n```text\nSubagent (general-purpose):\n  description: \"Review\"\n  model: [MODEL]\n  prompt: |\n    You are a Senior Code Reviewer. Review the work against its plan\n    and report every issue you find with file and line.\n```\n";
+    /// Lines 3-4: the instruction for a fix dispatch.
+    const FIX_STEP: &str = "# Fix\n\nIf the final review returns findings, dispatch one fix subagent\nwith the complete findings list, not one fixer per finding.\n";
+
+    #[test]
+    fn a_dispatch_lands_in_the_block_its_prompt_was_written_from() {
+        let (_d, root) = repo_with(&[
+            ("skills/foo/SKILL.md", "---\nname: foo\ndescription: d\n---\n# Foo\n\nReview with [t.md](t.md), fix per [fix.md](fix.md).\n"),
+            ("skills/foo/t.md", REVIEW_TEMPLATE),
+            ("skills/foo/fix.md", FIX_STEP),
+        ]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        l.call("r1", "Read", json!({"file_path":format!("{r}/skills/foo/fix.md")}), "ok", "");
+        l.call("r2", "Read", json!({"file_path":format!("{r}/skills/foo/t.md")}), "ok", "");
+        // The template's prompt, filled in: on its `model:` line.
+        let review = "You are a Senior Code Reviewer. Review the work against its plan and report every issue you find with file and line. Range: abc..def";
+        l.call("a1", "Agent", json!({"subagent_type":"general-purpose","model":"opus","prompt":review}), "ok", "done");
+        // A fix wave written from fix.md: on its line sharing the most, not on the latest
+        // `model:` line.
+        let fix = "The final review returns findings; fix them all. Here is the complete findings list, not one fixer per finding: 1. x 2. y";
+        l.call("a2", "Agent", json!({"subagent_type":"general-purpose","model":"sonnet","prompt":fix}), "ok", "done");
+        // A long prompt that shares nothing: the template it did not use is no evidence.
+        let other = "Rename every helper in the utils module to snake case, update all of their callers across the package, and run the whole test suite before you report back to me.";
+        l.call("a3", "Agent", json!({"model":"sonnet","prompt":other}), "ok", "done");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        assert_eq!(placed(&a), ["skills/foo/t.md:6", "skills/foo/fix.md:4", "-"]);
+        assert_eq!(a.dispatch_ties, 0);
     }
 
     fn hits(a: &Attribution, path: &str, line: u32) -> LineHits {

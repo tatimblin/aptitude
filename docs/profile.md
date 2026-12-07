@@ -431,12 +431,26 @@ parent's log and `<synthetic>` messages are left out. The model is the first rea
 `message.model` of the subagent's own log. Subagents' own dispatches are never separate rows.
 
 A dispatch lands on the line of an in-context skill doc (SKILL.md, or a skill file once read)
-that set it up: a line scores 4 for `model:` when the call sets a model, 2 for naming the
-call's `subagent_type`, 1 for `Task tool` / `Agent tool`, 1 for `description:` (frontmatter
-excluded). The unique best line wins; a tie goes to the doc the main agent read last when one
-of its lines is tied, else (all tied lines in one doc) to the heading enclosing them all.
-With no match it lands on the file (`(dispatch)` frame) when the main agent read exactly one
-skill file in that turn; otherwise it is unattributed. The stack ends in
+that set it up. The call's text comes first: each block of those docs (a fenced block or a
+paragraph) is scored by the word trigrams it shares with the call's `prompt` and
+`description`. When one block shares the most, and at least 5, the dispatch was written from
+it and lands there: on its best line by the scores below (a template's `model:` line), else on
+its line that shares the most text. So a review dispatch whose prompt is the reviewer
+template lands in that template, and a fix wave written from a "dispatch one fix subagent"
+paragraph lands on that paragraph, not on the latest `model:` line in context.
+
+Otherwise each line scores 4 for `model:` when the call sets a model, 2 for naming the call's
+`subagent_type`, 1 for `Task tool` / `Agent tool`, 1 for `description:` (frontmatter
+excluded). When the call sets a model, a paragraph about the model (the word `model`) scores
+3 on its line that says it most, 4 when that line names the call's model or its family
+(`opus`, `sonnet`, `haiku`): prose guidance such as "Specify the model explicitly on each
+dispatch" is where a dispatch that sets a model came from, even without a `subagent_type`. A
+fenced template that spells out a `prompt:` scores nothing when the call has a prompt of its
+own (20 words or more) that does not share its text: that template was not used. The unique
+best line wins; a tie goes to the doc the main agent read last when one of its lines is tied,
+else (all tied lines in one doc) to the heading enclosing them all. With no match it lands on
+the file (`(dispatch)` frame) when the main agent read exactly one skill file in that turn;
+otherwise it is unattributed. The stack ends in
 the model the call asked for › the model its subagent ran on, at the line. When the line is
 not the one its item is named by (items are named by their first line), a `<line>: <text>`
 frame under the item names it:

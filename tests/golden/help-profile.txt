@@ -9,15 +9,18 @@ Arguments:
   [PATH]  Repo root (default: the enclosing git repo, else the current directory)
 
 Options:
-      --sessions <GLOB>      Read these session files (glob) instead of the repo's Claude Code project dirs
-      --runs                 Only aptitude runs (ledger, or the fallback scan)
-      --since <DURATION>     Only logs modified within this long (e.g. 14d, 12h, 2w)
-      --files                List every steering file (path, kind, load, tokens, items, and use when measured), after the full findings
-      --json                 Print the profile summary as JSON
-      --installed            Also scan every other project's session logs for invocations of this repo's skills (installed or symlinked): skill invocations and skill-file opens only, counted in aggregate; no prompt text is kept or printed
-      --show-projects        With --installed: name the projects
-      --pprof <FILE>         Also write a pprof profile (gzipped protobuf) to this file: skill › file › headings › item stacks; open with `go tool pprof -http=: FILE` from the repo root
-      --pprof-base <REF>     With --pprof: also write the static profile of the steering at git REF (`<stem>.base.pb.gz`) and of the working tree (`<stem>.static.pb.gz`), for `go tool pprof -diff_base`
-      --pprof-split <LABEL>  With --pprof: also write one profile per value of this session label (origin, test, arm, model, steering_hash, or a --label key) as `<stem>.<label>-<value>.pb.gz`
-      --label <KEY=VALUE>    With --pprof: a string label on every sample (repeatable), e.g. `--label variant=before`; tell two profiles apart once merged (`go tool pprof -tagroot=variant A.pb.gz B.pb.gz`). Keys aptitude sets itself (origin, test, arm, model, ...) are refused
-  -h, --help                 Print help
+      --sessions <GLOB>       Read these session files (glob) instead of the repo's Claude Code project dirs
+      --runs                  Only aptitude runs (ledger, or the fallback scan)
+      --since <DURATION>      Only logs modified within this long (e.g. 14d, 12h, 2w)
+      --files                 List every steering file (path, kind, load, tokens, items, and use when measured), after the full findings
+      --json                  Print the profile summary as JSON
+      --installed             Also scan every other project's session logs for invocations of this repo's skills (installed or symlinked): skill invocations and skill-file opens only, counted in aggregate; no prompt text is kept or printed
+      --show-projects         With --installed: name the projects
+      --pprof <FILE>          Also write a pprof profile (gzipped protobuf) to this file: skill › file › headings › item stacks; open with `go tool pprof -http=: FILE` from the repo root
+      --pprof-base <REF>      With --pprof: also write the static profile of the steering at git REF (`<stem>.base.pb.gz`) and of the working tree (`<stem>.static.pb.gz`), for `go tool pprof -diff_base`
+      --pprof-split <LABEL>   With --pprof: also write one profile per value of this session label (origin, test, arm, model, steering_hash, or a --label key) as `<stem>.<label>-<value>.pb.gz`
+      --label <KEY=VALUE>     With --pprof: a string label on every sample (repeatable), e.g. `--label variant=before`; tell two profiles apart once merged (`go tool pprof -tagroot=variant A.pb.gz B.pb.gz`). Keys aptitude sets itself (origin, test, arm, model, ...) are refused
+      --annotate[=<FORMAT>]   Annotate the steering diff since --base REF with what the agent did on each line: the subagent dispatches of the --base-sessions (attributed against REF's text) beside those of the --sessions (against the working tree), as text, md (a GitHub `diff` block) or svg (a figure); written to stdout [possible values: text, md, svg]
+      --base <REF>            With --annotate: the git ref the steering changed from (the diff's old side)
+      --base-sessions <GLOB>  With --annotate: session files (glob) that ran on the --base steering (the "before" column); --sessions (or the default logs) are the "after" column
+  -h, --help                  Print help

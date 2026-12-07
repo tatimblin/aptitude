@@ -91,6 +91,13 @@ exit: 0
     "ties": 0,
     "no_match": 7
   },
+  "charged_text": {
+    "entries": 9,
+    "other_version": 0,
+    "on_current": 0,
+    "on_current_sessions": 0,
+    "on_current_files": []
+  },
   "findings": {
     "sessions": 11,
     "failed_calls": 8,

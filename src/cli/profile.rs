@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::profile::collect::{self, Sources};
 use crate::profile::measure::{self, Context};
 use crate::profile::findings::{self, Findings};
-use crate::profile::render::{self, HotLines};
+use crate::profile::render::{self, ChargedText, HotLines};
 use crate::profile::session::Session;
 use crate::profile::{annotate, attrib, attrib::Labels, collect::Gathered, pprof, Profile};
 use std::collections::BTreeMap;
@@ -170,9 +170,14 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     // share of tool calls traced to a line.
     let attribution = (!sessions.is_empty()).then(|| attrib::attribute(&ctx, &sessions));
     let hot = attribution.as_ref().map(HotLines::of);
+    let charged = attribution.as_ref().map(ChargedText::of);
     let found: Option<Findings> = attribution.as_ref().map(|a| findings::build(&ctx, &profile, a));
     if let Some(out) = &args.pprof {
-        write_pprof(args, &ctx, &sessions, &profile, hot.as_ref(), found.as_ref(), scfg.chars_per_token, &scfg, out)?;
+        let comment = match &charged {
+            Some(c) => format!("{}; steering text entering context: {}", pprof::comment(&profile, hot.as_ref()), c.summary()),
+            None => pprof::comment(&profile, hot.as_ref()),
+        };
+        write_pprof(args, &ctx, &sessions, &profile, &comment, found.as_ref(), scfg.chars_per_token, &scfg, out)?;
     }
     let dispatches = attribution.as_ref().and_then(|a| render::Dispatches::of(a, &root, &skills));
     if args.json {
@@ -180,6 +185,9 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         if let Some(obj) = v.as_object_mut() {
             if let Some(h) = &hot {
                 obj.insert("hot_lines".into(), serde_json::to_value(h)?);
+            }
+            if let Some(c) = &charged {
+                obj.insert("charged_text".into(), serde_json::to_value(c)?);
             }
             if let Some(f) = &found {
                 obj.insert("findings".into(), serde_json::to_value(f)?);
@@ -195,7 +203,7 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
         }
         print!("{}", render::files(&profile, &model));
     } else {
-        print!("{}", render::text(&profile, found.as_ref()));
+        print!("{}", render::text_charged(&profile, found.as_ref(), charged.as_ref()));
         if let Some(d) = &dispatches {
             print!("{}", d.text());
         }
@@ -312,7 +320,7 @@ fn write_pprof(
     ctx: &Context,
     sessions: &[Session],
     profile: &Profile,
-    hot: Option<&HotLines>,
+    comment: &str,
     found: Option<&Findings>,
     cpt: f64,
     scfg: &steering::SteeringConfig,
@@ -321,7 +329,7 @@ fn write_pprof(
     let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
     let extra = parse_labels(&args.labels)?;
     let gs = groups(ctx, sessions, profile, &extra);
-    std::fs::write(out, pprof::bytes_groups(&gs, &inp, &pprof::comment(profile, hot))?)?;
+    std::fs::write(out, pprof::bytes_groups(&gs, &inp, comment)?)?;
     let o = out.display();
     eprintln!("wrote {o}; from the repo root:");
     eprintln!("  go tool pprof -http=: {o}");

@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::attrib::{Attribution, DispatchAt, Labels, LineHits, OffLine};
+use super::attrib::{Attribution, DispatchAt, Entry, HeldTally, Labels, LineHits, OffLine};
+use crate::attribute::store::Held;
 use super::measure::{is_build_artifact, Profile};
 use super::render::HotLines;
 use crate::ledger::{Arm, RunRecord};
@@ -573,6 +574,20 @@ struct Extras {
     /// Subagent dispatches: (spot, (requested model, actual model, subagent_type),
     /// (calls, raw tokens)).
     dispatches: Vec<(DispatchAt, DispatchKey, (u64, u64))>,
+    /// By how the text entered context, the versions the sessions had.
+    held: BTreeMap<Entry, HeldTally>,
+}
+
+/// `mult` times a file's text entered context, split over the versions the sessions had
+/// then (`tally`): `(held, times)`. With no version recorded, all as the working tree's.
+fn charge_parts(mult: i64, tally: Option<&HeldTally>) -> Vec<(Held, i64)> {
+    match tally.filter(|t| t.total() > 0) {
+        None => vec![(Held::Current, mult)],
+        Some(t) => {
+            let w: Vec<i64> = t.versions.iter().map(|(_, n)| *n as i64).collect();
+            t.versions.iter().zip(apportion(mult, &w)).map(|((h, _), m)| (h.clone(), m)).collect()
+        }
+    }
 }
 
 /// Frame of hits on lines removed since the session's version, under their heading.
@@ -670,14 +685,36 @@ fn dispatch_sample(b: &mut Builder, stack: &[u64], file: &str, line: i64, d: &Di
     b.add_values(&s, v, &strs, &[]);
 }
 
-/// Emit `lay` under `parent`: tokens × `mult` per line, residency spread by tokens, hot
-/// lines on their exact line.
-fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
+/// Emit `lay` under `parent`: per version the sessions had (`parts`, [`charge_parts`]),
+/// its lines' tokens × its times: a line it has unchanged on its current line, a line
+/// changed or removed since (tokens estimated from its text at `cpt`) under its nearest
+/// surviving heading's `(removed since)`, a line added since not at all. Residency spread by
+/// those tokens, hot lines on their exact line.
+fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, parts: &[(Held, i64)], ex: &Extras, cpt: f64) {
     let segs: Vec<(usize, u32, i64)> =
         lay.items.iter().enumerate().flat_map(|(i, it)| it.segs.iter().map(move |(l, t)| (i, *l, *t))).collect();
-    let weights: Vec<i64> = segs.iter().map(|s| s.2).collect();
+    let mut tok = vec![0i64; segs.len()];
+    let mut removed: BTreeMap<(Option<u32>, String), i64> = BTreeMap::new();
+    for (h, m) in parts {
+        for (k, (_, line, t)) in segs.iter().enumerate() {
+            if h.has(*line) {
+                tok[k] += t * m;
+            }
+        }
+        if let Held::Mapped { removed: r, .. } = h {
+            for (head, text) in r {
+                *removed.entry((*head, text.clone())).or_default() += i64::from(crate::steering::cost::tokens(text, cpt)) * m;
+            }
+        }
+    }
+    removed.retain(|_, t| *t > 0);
+    let mut weights: Vec<i64> = tok.iter().copied().chain(removed.values().copied()).collect();
+    if weights.iter().all(|w| *w <= 0) {
+        // Nothing charged (not loaded here): residency still spreads by the file's tokens.
+        weights = segs.iter().map(|s| s.2).chain(removed.values().map(|_| 0)).collect();
+    }
     let wc = apportion(ex.weighted, &weights);
-    for (k, (i, line, tok)) in segs.iter().enumerate() {
+    for (k, (i, line, _)) in segs.iter().enumerate() {
         let it = &lay.items[*i];
         let mut s = parent.to_vec();
         if it.chain.is_empty() {
@@ -687,8 +724,20 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
             s.extend(lay.item_frames(b, it, i64::from(*line)));
         }
         let mut v = [0; N];
-        v[TOKENS] = tok * mult;
+        v[TOKENS] = tok[k];
         v[WEIGHTED_COST] = wc[k];
+        b.add_values(&s, v, &[], &[]);
+    }
+    for (j, ((head, text), t)) in removed.iter().enumerate() {
+        let (mut s, line) = match head {
+            Some(h) => (lay.ref_parent(b, parent, *h), i64::from(*h)),
+            None => ([parent, &[lay.file_frame(b, 1)]].concat(), 1),
+        };
+        s.push(b.frame(REMOVED_FRAME, &lay.filename, line, line));
+        s.push(b.frame(&leaf_name(text), &lay.filename, line, line));
+        let mut v = [0; N];
+        v[TOKENS] = *t;
+        v[WEIGHTED_COST] = wc[segs.len() + j];
         b.add_values(&s, v, &[], &[]);
     }
     let hits = ex.hits.iter().map(|(line, agent, h)| (lay.stack_at(b, parent, *line), agent, h)).collect::<Vec<_>>();
@@ -864,6 +913,9 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
             e.dispatches.push((*at, k.clone(), *v));
         }
     }
+    for ((path, how), t) in &a.held {
+        out.entry(path.clone()).or_default().held.insert(*how, t.clone());
+    }
     out
 }
 
@@ -871,6 +923,7 @@ fn extras_of(a: &Attribution) -> BTreeMap<String, Extras> {
 fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
     let inp = st.inp;
     let model = inp.model;
+    let cpt = inp.cpt;
     let p = &g.profile;
     b.set_labels(&g.labels.as_ref().map(label_pairs).unwrap_or_default());
     let mut extras = extras_of(&g.attrib);
@@ -905,14 +958,14 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
         let ex = take(&md);
         if measured && invocations == 0 {
             st.markers.unused(&md, &[sf, ff], "(not invoked)");
-            emit(b, &[sf], &lay, 0, &ex);
+            emit(b, &[sf], &lay, &charge_parts(0, None), &ex, cpt);
         } else {
             st.markers.used(&md);
             let mult = if measured { invocations } else { 1 };
             if measured {
                 b.add(&[sf, ff], LOADS, mult);
             }
-            emit(b, &[sf], &lay, mult, &ex);
+            emit(b, &[sf], &lay, &charge_parts(mult, ex.held.get(&Entry::Invoke)), &ex, cpt);
         }
         let mut placed: HashMap<String, Vec<u64>> = HashMap::new();
         placed.insert(md.clone(), vec![sf]);
@@ -966,7 +1019,7 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
             if opens == 0 {
                 let ff = lay.file_frame(b, 1);
                 st.markers.unused(&path, &[sf, ff], "(not opened)");
-                emit(b, &[sf], &lay, 0, &ex);
+                emit(b, &[sf], &lay, &charge_parts(0, None), &ex, cpt);
                 placed.insert(path.clone(), vec![sf]);
                 st.remember(&path, &[sf]);
                 continue;
@@ -1001,7 +1054,8 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
                     b.add(&s, OPENS, o_parts[i]);
                 }
                 let none = Extras::default();
-                emit(b, &parent, &lay, m_parts[i], if i == primary { &ex } else { &none });
+                let parts = charge_parts(m_parts[i], ex.held.get(&Entry::Read));
+                emit(b, &parent, &lay, &parts, if i == primary { &ex } else { &none }, cpt);
                 if i == primary {
                     placed.insert(path.clone(), parent.clone());
                     st.remember(&path, &parent);
@@ -1040,7 +1094,7 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
         let loads = r.measured.as_ref().map_or(0, |m| m.loads as i64);
         if loads_measured && loads == 0 {
             st.markers.unused(&r.source, &[loaded, ff], "(not loaded)");
-            emit(b, &[loaded], &lay, 0, &ex);
+            emit(b, &[loaded], &lay, &charge_parts(0, None), &ex, cpt);
             continue;
         }
         st.markers.used(&r.source);
@@ -1048,7 +1102,7 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
         if loads_measured {
             b.add(&[loaded, ff], LOADS, mult);
         }
-        emit(b, &[loaded], &lay, mult, &ex);
+        emit(b, &[loaded], &lay, &charge_parts(mult, ex.held.get(&Entry::Load)), &ex, cpt);
     }
 
     // Dispatches that landed on no file.
@@ -1068,7 +1122,7 @@ fn emit_group(b: &mut Builder, st: &mut State, g: &Group) {
             let in_model = model.source(Path::new(&path)).is_some();
             let lay = st.layout(&path, if in_model { &path } else { "" }, 0);
             let parent = st.placed.get(&path).cloned().unwrap_or_else(|| vec![other]);
-            emit(b, &parent, &lay, 0, &ex);
+            emit(b, &parent, &lay, &charge_parts(0, None), &ex, cpt);
         }
     }
 }
@@ -1553,6 +1607,35 @@ mod tests {
         assert!(s.iter().filter(|x| x.1[WEIGHTED_COST] > 0).all(|x| x.0[1].0 == "CLAUDE.md"));
         assert!(!types.iter().any(|t| t == "token_calls"));
         assert_eq!(total(&s, ACTIONS), 3);
+    }
+
+    #[test]
+    fn tokens_charge_the_version_each_session_read() {
+        use crate::profile::attrib::{Entry, HeldTally};
+        let f = fx();
+        let a = "skills/foo/references/a.md";
+        // references/a.md is `# A`, ``, `line one of a`, `line two of a`. Two of the three
+        // opens read a version without line 4 (added since) and with a line removed since.
+        let old = Held::Mapped { lines: [1, 2, 3].into_iter().collect(), removed: vec![(Some(1), "gone line".into())] };
+        let mut attrib = Attribution::default();
+        attrib.held.insert((a.into(), Entry::Read), HeldTally { versions: vec![(old, 2), (Held::Current, 1)] });
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib };
+        let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
+        let at = |line: i64| -> i64 {
+            s.iter()
+                .filter(|x| x.0.last().is_some_and(|fr| fr.1 == a && fr.2 == line) && !names(x).contains(&REMOVED_FRAME))
+                .map(|x| x.1[TOKENS])
+                .sum()
+        };
+        let lay = layout(&f.model, a, a, 0, 4.0);
+        let seg = |line: u32| lay.items.iter().flat_map(|i| &i.segs).find(|(l, _)| *l == line).map_or(0, |(_, t)| *t);
+        assert!(seg(3) > 0 && seg(4) > 0);
+        assert_eq!((at(3), at(4)), (seg(3) * 3, seg(4)), "line 4 only for the open that had it");
+        let r = s.iter().find(|x| names(x).contains(&REMOVED_FRAME)).unwrap();
+        assert_eq!(names(r), ["skill:foo", a, "# A", REMOVED_FRAME, "gone line"]);
+        assert_eq!(r.0.last().unwrap().2, 1, "at its heading's line");
+        assert_eq!(r.1[TOKENS], 3 * 2, "`gone line`: 3 tokens at 4 chars per token, twice");
     }
 
     #[test]

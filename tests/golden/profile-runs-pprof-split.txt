@@ -4,6 +4,7 @@ exit: 0
 profile of <TMP>/project: 11 sessions (0 yours, 11 aptitude runs via ledger)
 Measured columns are counts from session logs.
 Tokens are estimates (chars / steering.chars_per_token).
+Steering text entering context: 9 entries, each charged as the version the session had: 0 another version than the working tree's, 0 of unknown text charged as the working tree's.
 
 findings (11 sessions: 0 yours, 11 runs)
   failed calls by steering line (8 failed calls in all; each on one line, a compound command on its first part's):
@@ -70,7 +71,7 @@ labels: arm=without_context, model=sonnet, origin=run, steering_hash=37e859d8, s
 === runs.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent, subagent_tokens/tokens, dispatches/count
 default sample type: tokens
-comment: aptitude <VERSION> profile: 11 sessions (0 user, 11 runs, 0 other projects); hot lines: 12 of 19 tool calls traced to a steering line (0 ties, 7 no match); tokens are estimates
+comment: aptitude <VERSION> profile: 11 sessions (0 user, 11 runs, 0 other projects); hot lines: 12 of 19 tool calls traced to a steering line (0 ties, 7 no match); tokens are estimates; steering text entering context: 9 entries, each charged as the version the session had: 0 another version than the working tree's, 0 of unknown text charged as the working tree's
 mapping: file aptitude-steering has_functions 1 has_filenames 1 has_line_numbers 1 has_inline_frames 1
 samples: 180
 sample 0:

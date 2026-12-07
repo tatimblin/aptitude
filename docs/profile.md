@@ -140,6 +140,21 @@ the rest are ties (two or more lines matched equally) or no match. How many were
 in `--json` (`hot_lines`) and in the pprof comment, e.g. `hot lines: 62 of 112 tool calls
 traced to a steering line (15 ties, 35 no match)`.
 
+Tokens charge each session for the text it had, not the working tree's: each time a steering
+file's text entered a session's context (a load, a skill invocation, a read), the version it
+had is found as for the findings (see Older versions above), and pprof's `tokens` count that
+version's lines. A line unchanged since counts on its current line; a line added since costs
+that session nothing; a line changed or deleted since counts on a `(removed since)` frame
+under its nearest surviving heading, with the old line as its leaf (its tokens estimated
+from its text). Only a version whose text is unknown (no logged copy, no commit with its
+hash) is charged as the working tree's. The text report's header, `--json` (`charged_text`:
+`{entries, other_version, on_current, on_current_sessions, on_current_files}`) and the pprof
+comment say how many entries were charged as another version and how many fell back to the
+working tree's text, e.g. `25 entries, each charged as the version the session had: 15
+another version than the working tree's, 0 of unknown text charged as the working tree's`.
+So two arms run on two versions of a skill and profiled against one checkout differ in
+`tokens` exactly by the lines that differ.
+
 `--files` lists every steering file (`path kind load tokens items`), plus a `used` column
 with logs: `loaded in N/M sessions`, `invoked N times` (SKILL.md) or `opened in N/M
 invocations` (skill files). With logs, all findings come first.
@@ -318,7 +333,7 @@ unused ones are zero.
 
 | type | unit | meaning |
 |---|---|---|
-| `tokens` (default) | tokens | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1. |
+| `tokens` (default) | tokens | item tokens × times the text entered context: loads for `loaded` files, invocations for SKILL.md, opens for other skill files (reads, not script executions), sessions listing the skill for `(listing)`. Each time counts the lines of the version the session had (see Tables, after the hot lines): a line added since not at all, a line removed since under `(removed since)`. Where nothing was measured (the static view; `loaded` files when only `--installed` sessions were read) the multiplier is 1. |
 | `invocations` | count | Skill calls, on the `skill:<name>` frame. |
 | `opens` | count | invocations whose turn opened the file, on the file frame (split across reference frames, see above). |
 | `loads` | count | times a `loaded` file entered context, SKILL.md was injected, or the listing was shown. |

@@ -61,9 +61,16 @@ pub struct ProfileArgs {
     pub pprof_base: Option<String>,
 
     /// With --pprof: also write one profile per value of this session label
-    /// (origin, test, arm, model, steering_hash) as `<stem>.<label>-<value>.pb.gz`
+    /// (origin, test, arm, model, steering_hash, or a --label key) as
+    /// `<stem>.<label>-<value>.pb.gz`
     #[arg(long, value_name = "LABEL", requires = "pprof")]
     pub pprof_split: Option<String>,
+
+    /// With --pprof: a string label on every sample (repeatable), e.g. `--label variant=before`;
+    /// tell two profiles apart once merged (`go tool pprof -tagroot=variant A.pb.gz B.pb.gz`).
+    /// Keys aptitude sets itself (origin, test, arm, model, ...) are refused
+    #[arg(long = "label", value_name = "KEY=VALUE", requires = "pprof")]
+    pub labels: Vec<String>,
 
     /// Claude Code projects dir (default: ~/.claude/projects)
     #[arg(long, hide = true)]
@@ -153,15 +160,59 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// The sessions grouped by their labels, each measured and attributed. No sessions: one
-/// unlabeled static group.
-fn groups(ctx: &Context, sessions: &[Session], overall: &Profile) -> Vec<pprof::Group> {
+/// Label keys `--label` may not set: the group labels and the sample labels aptitude sets.
+const RESERVED_LABELS: [&str; 11] = [
+    "origin",
+    "test",
+    "arm",
+    "model",
+    "steering_hash",
+    "agent",
+    "requested_model",
+    "subagent_model",
+    "subagent_type",
+    "n",
+    "n_as_is",
+];
+
+/// The `--label key=value` pairs. Keys are letters, digits, `_` and `-`, not a key aptitude
+/// sets itself ([`RESERVED_LABELS`]: `arm` is already `as_is` / `without_context` / … on runs).
+pub fn parse_labels(raw: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for r in raw {
+        let Some((k, v)) = r.split_once('=') else {
+            anyhow::bail!("--label {r}: expected KEY=VALUE");
+        };
+        let (k, v) = (k.trim(), v.trim());
+        anyhow::ensure!(
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "--label {r}: the key must be letters, digits, `_` or `-`"
+        );
+        anyhow::ensure!(!v.is_empty(), "--label {r}: empty value");
+        anyhow::ensure!(
+            !RESERVED_LABELS.contains(&k),
+            "--label {k}: aptitude sets `{k}` itself; pick another key (e.g. --label variant={v})"
+        );
+        anyhow::ensure!(out.insert(k.to_string(), v.to_string()).is_none(), "--label {k}: given twice");
+    }
+    Ok(out)
+}
+
+/// The sessions grouped by their labels (plus the `--label` pairs), each measured and
+/// attributed. No sessions: one static group, labeled only by `extra`.
+fn groups(ctx: &Context, sessions: &[Session], overall: &Profile, extra: &BTreeMap<String, String>) -> Vec<pprof::Group> {
     if sessions.is_empty() {
-        return vec![pprof::Group::unlabeled(overall.clone())];
+        let mut g = pprof::Group::unlabeled(overall.clone());
+        if !extra.is_empty() {
+            g.labels = Some(Labels { extra: extra.clone(), ..Default::default() });
+        }
+        return vec![g];
     }
     let mut by: BTreeMap<Labels, Vec<Session>> = BTreeMap::new();
     for s in sessions {
-        by.entry(Labels::of(s)).or_default().push(s.clone());
+        let mut l = Labels::of(s);
+        l.extra = extra.clone();
+        by.entry(l).or_default().push(s.clone());
     }
     let mut installed_summary = overall.gathered.installed.clone();
     by.into_iter()
@@ -192,11 +243,20 @@ fn write_pprof(
     out: &Path,
 ) -> anyhow::Result<()> {
     let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
-    let gs = groups(ctx, sessions, profile);
+    let extra = parse_labels(&args.labels)?;
+    let gs = groups(ctx, sessions, profile, &extra);
     std::fs::write(out, pprof::bytes_groups(&gs, &inp, &pprof::comment(profile, hot))?)?;
     let o = out.display();
     eprintln!("wrote {o}; from the repo root:");
     eprintln!("  go tool pprof -http=: {o}");
+    if gs.iter().any(|g| !g.attrib.dispatch_calls.is_empty()) {
+        // The behavior view: dispatches per line, coloured by model; with --label, two arms
+        // side by side.
+        match extra.keys().next() {
+            Some(k) => eprintln!("  go tool pprof -http=: -sample_index=dispatches -tagroot={k} {o} OTHER.pb.gz"),
+            None => eprintln!("  go tool pprof -http=: -sample_index=dispatches {o}"),
+        }
+    }
     let none = Findings::default();
     eprintln!("  {}", findings::pprof_hint(found.unwrap_or(&none), out));
 
@@ -251,6 +311,19 @@ fn split_diffs(key: &str, written: &[(String, PathBuf)]) -> Vec<(PathBuf, PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_parse_and_refuse_reserved_keys() {
+        let p = |v: &[&str]| parse_labels(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let ok = p(&["variant=A: dev", "run-id=7"]).unwrap();
+        assert_eq!(ok.get("variant").map(String::as_str), Some("A: dev"));
+        assert_eq!(ok.get("run-id").map(String::as_str), Some("7"));
+        for bad in ["arm=A", "model=x", "variant", "=x", "v=", "a b=c"] {
+            assert!(p(&[bad]).is_err(), "{bad}");
+        }
+        assert!(p(&["v=1", "v=2"]).is_err(), "twice");
+        assert!(p(&["arm=x"]).unwrap_err().to_string().contains("variant=x"), "suggests another key");
+    }
 
     #[test]
     fn split_diffs_pair_arms_with_as_is_never_trigger() {

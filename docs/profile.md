@@ -265,7 +265,7 @@ unused ones are zero.
 | `prompts` | count | of the traced calls, those the user approved at a permission prompt (`decided_by` `user_once`, `user_session`, `user_permanent`). |
 | `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
 | `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |
-| `subagent_tokens` | tokens | raw tokens (every kind summed, no price weights) the subagent of a main-session `Agent`/`Task` call spent, with the subagents it started rolled in; on a `subagent model:<id>` leaf under the line that set the dispatch up (see Subagent dispatches). `tokens` never includes them. |
+| `subagent_tokens` | tokens | raw tokens (every kind summed, no price weights) the subagent of a main-session `Agent`/`Task` call spent, with the subagents it started rolled in; on a `<family>.ran on <id>` leaf under the line that set the dispatch up (see Subagent dispatches). `tokens` never includes them. |
 | `dispatches` | count | main-session `Agent`/`Task` calls, 1 each, on the same frames as `subagent_tokens`: what the agent did, whatever the subagent spent. |
 
 `actions`/`denials`/`errors`/`reads`/`prompts` carry a string label `agent` (`main` or `subagent`).
@@ -299,12 +299,36 @@ excluded). The unique best line wins; a tie goes to the doc the main agent read 
 of its lines is tied, else (all tied lines in one doc) to the heading enclosing them all.
 With no match it lands on the file (`(dispatch)` frame) when the main agent read exactly one
 skill file in that turn; otherwise it is unattributed. The stack ends in
-`requested model:<model or (inherit)>` › `subagent model:<id>` at the line:
+the model the call asked for › the model its subagent ran on, at the line. When the line is
+not the one its item is named by (items are named by their first line), a `<line>: <text>`
+frame under the item names it:
 
 ```
-skill:requesting-code-review › SKILL.md › … › → code-reviewer.md › code-reviewer.md › … › Subagent (general-purpose): › requested model:sonnet › subagent model:claude-sonnet-5-5
-(unattributed dispatch) › requested model:(inherit) › subagent model:claude-opus-5-5
+skill:requesting-code-review › SKILL.md › … › → code-reviewer.md › code-reviewer.md › … › Subagent (general-purpose): › 10: model: [MODEL — REQUIRED: choose per subagent-driv… › sonnet.requested › sonnet.ran on claude-sonnet-5-5
+(unattributed dispatch) › inherit.requested (none: inherits session model) › opus.ran on claude-opus-5-5
 ```
+
+The model frames are coloured by model family in the flame graph: opus violet, sonnet blue,
+haiku green, `inherit` (the call set no model) yellow, anything else orange; every other
+frame is pink. pprof colours a box by a hash of the "package" part of its name, so these
+names carry a colour key: stored as `m181/opus.requested`, `m48/sonnet.ran on <id>`,
+`m44/haiku.…`, `m87/inherit.…`, `m11/other.…`. The flame graph hides the `m<N>/` part; `-top`,
+`-traces` and `-list` show it. The requested frame is `<family>.requested`, plus the model
+when the call named more than the family (`haiku.requested claude-haiku-5-5`). To filter,
+use the sample labels (`-tagfocus=requested_model=haiku`) or a regexp
+(`-focus='haiku\.requested'`).
+
+**Behavior view, before and after a steering change.** Profile each arm's sessions with a
+`--label` that names it, then open both files at once: pprof merges them, and `-tagroot`
+puts each arm under its own root frame, side by side.
+
+```
+aptitude profile ~/repos/skills-before --sessions 'before/*.jsonl' --label 'variant=A: before' --pprof A.pb.gz
+aptitude profile ~/repos/skills-after  --sessions 'after/*.jsonl'  --label 'variant=B: after'  --pprof B.pb.gz
+go tool pprof -http=: -sample_index=dispatches -tagroot=variant A.pb.gz B.pb.gz
+```
+
+With dispatches in the sessions, `--pprof` prints this command.
 
 ```
 go tool pprof -http=: -sample_index=dispatches profile.pb.gz        # what was asked for, what ran
@@ -325,6 +349,13 @@ Sessions are grouped by their labels, and each group's samples carry them as ppr
 labels: `origin` (`user`, `run`, `installed`), and for runs `test`, `arm` (`as_is`,
 `without_context`, `variant`, `trigger`), `model` and `steering_hash`. The static view has no
 labels. `effect` samples carry `origin=run` and `test`.
+
+`--label KEY=VALUE` (repeatable) adds a string label to every sample of the file, the
+unlabeled ones (markers, `effect`, the static view) included: use it to tell profiles apart
+once merged (`go tool pprof A.pb.gz B.pb.gz`). `--pprof-split` accepts its keys. Keys are
+letters, digits, `_` and `-`. Keys aptitude sets itself are refused: `origin`, `test`, `arm`,
+`model`, `steering_hash`, `agent`, `requested_model`, `subagent_model`, `subagent_type`, `n`,
+`n_as_is`. (`arm` already holds `as_is` / `without_context` / … on runs; use `variant`, say.)
 
 ```
 go tool pprof -tags profile.pb.gz                          # every label and its values

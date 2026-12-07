@@ -20,16 +20,18 @@
 //!
 //! Sample types (every sample carries all of them; unused ones are zero): see
 //! [`SAMPLE_TYPES`] and `docs/profile.md`. Samples carry string labels for the session
-//! group they come from (`origin`, `test`, `arm`, `model`, `steering_hash`), `agent` on hot
-//! lines, `requested_model` / `subagent_model` / `subagent_type` on `dispatches` and
-//! `subagent_tokens`, and `n` / `n_as_is` (num)
-//! on `effect`.
+//! group they come from (`origin`, `test`, `arm`, `model`, `steering_hash`, and the
+//! `--label` pairs, those on every sample), `agent` on hot lines, `requested_model` /
+//! `subagent_model` / `subagent_type` on `dispatches` and `subagent_tokens`, and `n` /
+//! `n_as_is` (num) on `effect`.
 //!
 //! A subagent dispatch (`Agent`/`Task` call of the main session) hangs
-//! `requested model:<model or (inherit)>` › `subagent model:<id>` (the model its subagent
-//! ran on) under the line that set it up, or under `<file>` › `(dispatch)` when it landed on
-//! a file but no line; dispatches that landed nowhere under `(unattributed dispatch)`. Its
-//! values are `dispatches` (1 per call) and `subagent_tokens`; `tokens` is untouched.
+//! [`requested_frame`] › [`subagent_frame`] (`<family>.requested` › `<family>.ran on <id>`,
+//! coloured by model family, see [`MODEL_COLOURS`]) under the line that set it up (with a
+//! `<line>: <text>` frame when that is not the line its item is named by), or under
+//! `<file>` › `(dispatch)` when it landed on a file but no line; dispatches that landed
+//! nowhere under `(unattributed dispatch)`. Its values are `dispatches` (1 per call) and
+//! `subagent_tokens`; `tokens` is untouched.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -108,6 +110,8 @@ pub struct Builder {
     loc_idx: HashMap<(u64, i64), u64>,
     samples: Vec<(Vec<u64>, [i64; N], Vec<Lab>)>,
     labels: Vec<Lab>,
+    /// `profile --label` pairs: on every sample, whatever [`Builder::set_labels`] sets.
+    extra: Vec<(String, String)>,
 }
 
 impl Builder {
@@ -131,8 +135,12 @@ impl Builder {
     /// The location of function (`name`, `filename`, `start_line`) at `line`. The name is
     /// stored [`shield`]ed; `filename` as is.
     pub fn frame(&mut self, name: &str, filename: &str, start_line: i64, line: i64) -> u64 {
-        let name = shield(name);
-        let name = name.as_str();
+        self.frame_raw(&shield(name), filename, start_line, line)
+    }
+
+    /// [`Builder::frame`] with `name` stored as given: for names built to carry a pprof
+    /// colour key ([`requested_frame`], [`subagent_frame`]).
+    pub fn frame_raw(&mut self, name: &str, filename: &str, start_line: i64, line: i64) -> u64 {
         let key = (name.to_string(), filename.to_string(), start_line);
         let fid = match self.fn_idx.get(&key) {
             Some(id) => *id,
@@ -153,9 +161,20 @@ impl Builder {
         id
     }
 
-    /// The string labels every following sample carries (until the next call).
+    /// The string labels every following sample carries (until the next call), plus the
+    /// [`Builder::set_extra`] pairs whose key `labels` does not set.
     pub fn set_labels(&mut self, labels: &[(&str, String)]) {
-        self.labels = labels.iter().map(|(k, v)| (self.s(k), self.s(v), 0, 0)).collect();
+        let extra: Vec<(String, String)> =
+            self.extra.iter().filter(|(k, _)| !labels.iter().any(|(l, _)| l == k)).cloned().collect();
+        let mut out: Vec<Lab> = labels.iter().map(|(k, v)| (self.s(k), self.s(v), 0, 0)).collect();
+        out.extend(extra.iter().map(|(k, v)| (self.s(k), self.s(v), 0, 0)));
+        self.labels = out;
+    }
+
+    /// Labels every sample carries from now on (`profile --label`), also the unlabeled ones.
+    pub fn set_extra(&mut self, extra: &[(String, String)]) {
+        self.extra = extra.to_vec();
+        self.set_labels(&[]);
     }
 
     /// Add `v` of sample type `idx` on `stack` (root first). Zero values are dropped.
@@ -373,6 +392,11 @@ pub fn leaf_name(text: &str) -> String {
     }
 }
 
+/// The frame of one line of a file: `<line>: <text>`, the text cut like [`leaf_name`].
+pub fn line_frame(line: u32, text: &str) -> String {
+    format!("{line}: {}", leaf_name(text))
+}
+
 /// Split `total` over `weights` (largest remainder): the parts sum to `total`. With no
 /// positive weight, everything goes to the first part.
 pub fn apportion(total: i64, weights: &[i64]) -> Vec<i64> {
@@ -416,6 +440,8 @@ struct FileItem {
     lines: (u32, u32),
     is_heading: bool,
     segs: Vec<(u32, i64)>,
+    /// The item's raw text (the file's, for a file without items), for line frames.
+    text: String,
 }
 
 /// A file as frames: its frame name and filename, and its items.
@@ -462,6 +488,25 @@ impl Layout {
         s
     }
 
+    /// [`Layout::stack_at`] plus, when `line` is not the line its item is named by, a
+    /// `<line>: <text>` frame: a dispatch's exact line (`10: model: [MODEL …`), not only the
+    /// item named by its first line.
+    fn stack_at_line(&self, b: &mut Builder, parent: &[u64], line: u32) -> Vec<u64> {
+        let mut s = self.stack_at(b, parent, line);
+        let it = self.item_at(line).or_else(|| self.items.iter().find(|i| i.chain.is_empty()));
+        let Some(it) = it else { return s };
+        let first = if it.chain.is_empty() { 1 } else { it.lines.0 };
+        let text = it.text.lines().nth((line - first) as usize).unwrap_or("");
+        // The item's own name already shows the line (its first line; a code block's first
+        // command, `$ `-prefixed in a shell block).
+        let bare = |t: &str| leaf_name(t.trim().trim_start_matches('$').trim_start());
+        let named = it.chain.last().is_some_and(|(name, _)| line == it.lines.0 || bare(name) == bare(text));
+        if !named {
+            s.push(b.frame(&line_frame(line, text), &self.filename, i64::from(line), i64::from(line)));
+        }
+        s
+    }
+
     /// The stack a reference on `line` hangs from: `parent` › file › the headings enclosing
     /// the line (the heading itself when the reference is in a heading).
     fn ref_parent(&self, b: &mut Builder, parent: &[u64], line: u32) -> Vec<u64> {
@@ -496,7 +541,7 @@ fn layout(model: &SteeringModel, path: &str, filename: &str, tokens: u32, cpt: f
         w.resize(span.max(1), 0);
         let parts = apportion(i64::from(it.tokens), &w);
         let segs = parts.into_iter().enumerate().map(|(i, t)| (it.lines.0 + i as u32, t)).collect();
-        items.push(FileItem { id: it.id.clone(), chain, lines: it.lines, is_heading, segs });
+        items.push(FileItem { id: it.id.clone(), chain, lines: it.lines, is_heading, segs, text: it.text.clone() });
     }
     if items.is_empty() {
         let text = if filename.is_empty() {
@@ -512,7 +557,8 @@ fn layout(model: &SteeringModel, path: &str, filename: &str, tokens: u32, cpt: f
             }
             _ => vec![(1, i64::from(tokens))],
         };
-        items.push(FileItem { id: String::new(), chain: vec![], lines: (1, u32::MAX), is_heading: false, segs });
+        let text = text.unwrap_or_default();
+        items.push(FileItem { id: String::new(), chain: vec![], lines: (1, u32::MAX), is_heading: false, segs, text });
     }
     Layout { name: path.to_string(), filename: filename.to_string(), items }
 }
@@ -538,14 +584,61 @@ pub const DISPATCH_FRAME: &str = "(dispatch)";
 /// Root frame of dispatches that landed nowhere.
 pub const UNATTRIBUTED_DISPATCH: &str = "(unattributed dispatch)";
 
-/// The leaf frame of a dispatch whose subagent ran on `model`.
-pub fn subagent_frame(model: &str) -> String {
-    format!("subagent model:{model}")
+/// pprof colour key prefix per model family. pprof's flame graph colours a box by the
+/// sha256 of its function's "package" (`^((.*/)?[\w\d_]+)(\.|::)([^/]*)$` on the name, group
+/// 1; `internal/report/package.go`, `stacks.go` `pickColor`, `html/stacks.js` `makeColor`:
+/// hue = (index + 1) × φ × 360°, index = first 4 bytes LE mod 2^20). Every other frame is
+/// [`shield`]ed, so has no package (one hue, ≈343°, pink). These prefixes were searched for
+/// hues apart from it and from each other: opus ≈265° violet, sonnet ≈206° blue, haiku ≈131°
+/// green, inherit ≈50° yellow, other ≈24° orange. pprof hides the `m<N>/` part in the boxes.
+pub const MODEL_COLOURS: [(&str, &str); 5] =
+    [("opus", "m181"), ("sonnet", "m48"), ("haiku", "m44"), ("inherit", "m87"), ("other", "m11")];
+
+/// The family of a model id or alias: `opus`, `sonnet`, `haiku`, `inherit` (the call set no
+/// model, [`super::attrib::INHERIT`]) or `other`.
+pub fn model_family(model: &str) -> &'static str {
+    let m = model.to_ascii_lowercase();
+    if m == super::attrib::INHERIT || m == "inherit" {
+        return "inherit";
+    }
+    ["opus", "sonnet", "haiku"].into_iter().find(|f| m.contains(f)).unwrap_or("other")
 }
 
-/// The frame above it: the model the call asked for (`(inherit)` when it set none).
+/// `m<N>/<family>.<rest>`: a frame name pprof colours by model family and shows as
+/// `<family>.<rest>` (`<rest>` alone in a narrow box). `<rest>` is [`shield`]ed, `/` too, so
+/// the package stays `m<N>/<family>`.
+fn model_frame(model: &str, rest: &str) -> String {
+    let fam = model_family(model);
+    let key = MODEL_COLOURS.iter().find(|(f, _)| *f == fam).map_or("m11", |(_, k)| k);
+    format!("{key}/{fam}.{}", shield(rest).replace('/', "\u{2215}"))
+}
+
+/// The leaf frame of a dispatch whose subagent ran on `model`: `<family>.ran on <model>`.
+pub fn subagent_frame(model: &str) -> String {
+    model_frame(model, &format!("ran on {model}"))
+}
+
+/// The frame above it, the model the call asked for: `<family>.requested`, plus the model
+/// when it is not the bare family alias; `inherit.requested (none: inherits session model)`
+/// when the call set none.
 pub fn requested_frame(model: &str) -> String {
-    format!("requested model:{model}")
+    let fam = model_family(model);
+    let rest = if fam == "inherit" {
+        "requested (none: inherits session model)".to_string()
+    } else if model.eq_ignore_ascii_case(fam) {
+        "requested".to_string()
+    } else {
+        format!("requested {model}")
+    };
+    model_frame(model, &rest)
+}
+
+/// What pprof shows of a model frame: the name without its `m<N>/` colour key.
+pub fn shown(name: &str) -> &str {
+    match name.split_once('/') {
+        Some((k, rest)) if MODEL_COLOURS.iter().any(|(_, c)| *c == k) => rest,
+        _ => name,
+    }
 }
 
 /// `(requested model, actual model, subagent_type)` of a dispatch sample.
@@ -564,8 +657,8 @@ struct DispatchSample<'a> {
 /// `stack` › `requested model:<requested>` › `subagent model:<model>`.
 fn dispatch_sample(b: &mut Builder, stack: &[u64], file: &str, line: i64, d: &DispatchSample) {
     let mut s = stack.to_vec();
-    s.push(b.frame(&requested_frame(d.requested), file, line, line));
-    s.push(b.frame(&subagent_frame(d.model), file, line, line));
+    s.push(b.frame_raw(&requested_frame(d.requested), file, line, line));
+    s.push(b.frame_raw(&subagent_frame(d.model), file, line, line));
     let mut v = [0; N];
     v[SUBAGENT_TOKENS] = d.tokens as i64;
     v[DISPATCHES] = d.calls as i64;
@@ -612,7 +705,7 @@ fn emit(b: &mut Builder, parent: &[u64], lay: &Layout, mult: i64, ex: &Extras) {
     let all: Vec<_> = hits.into_iter().chain(off.collect::<Vec<_>>()).collect();
     for (at, (requested, model, ty), (calls, tokens)) in &ex.dispatches {
         let (s, line) = match at {
-            DispatchAt::Line(l) => (lay.stack_at(b, parent, *l), i64::from(*l)),
+            DispatchAt::Line(l) => (lay.stack_at_line(b, parent, *l), i64::from(*l)),
             DispatchAt::Off(OffLine::Removed(Some(head))) => {
                 let mut s = lay.ref_parent(b, parent, *head);
                 s.push(b.frame(REMOVED_FRAME, &lay.filename, i64::from(*head), i64::from(*head)));
@@ -695,9 +788,12 @@ impl Group {
     }
 }
 
-/// `(key, value)` string labels of `l`, in [`LABEL_KEYS`] order; empty values skipped.
-pub fn label_pairs(l: &Labels) -> Vec<(&'static str, String)> {
-    LABEL_KEYS.iter().filter_map(|k| label_value(l, k).map(|v| (*k, v))).collect()
+/// `(key, value)` string labels of `l`, in [`LABEL_KEYS`] order, then its `--label` pairs;
+/// empty values skipped.
+pub fn label_pairs(l: &Labels) -> Vec<(&str, String)> {
+    let mut out: Vec<(&str, String)> = LABEL_KEYS.iter().filter_map(|k| label_value(l, k).map(|v| (*k, v))).collect();
+    out.extend(l.extra.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.as_str(), v.clone())));
+    out
 }
 
 /// The value of label `key` in `l`.
@@ -708,7 +804,7 @@ pub fn label_value(l: &Labels, key: &str) -> Option<String> {
         "arm" => l.arm.clone(),
         "model" => l.model.clone(),
         "steering_hash" => l.steering_hash.clone(),
-        _ => None,
+        k => l.extra.get(k).cloned(),
     };
     v.filter(|s| !s.is_empty())
 }
@@ -1084,6 +1180,12 @@ pub fn build_groups(groups: &[Group], inp: &Inputs) -> Builder {
         static_loaded_done: false,
         markers: Markers::default(),
     };
+    // `--label` pairs are the same on every group: put them on every sample, the unlabeled
+    // ones (markers, effect) included, so `-tagroot` / `-tagfocus` see the whole file.
+    if let Some(l) = groups.iter().find_map(|g| g.labels.as_ref()) {
+        let extra: Vec<(String, String)> = l.extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        b.set_extra(&extra);
+    }
     for g in groups {
         emit_group(&mut b, &mut st, g);
     }
@@ -1157,7 +1259,8 @@ fn file_safe(v: &str) -> String {
 /// Write one profile per value of group label `key` next to `out`
 /// (`<stem>.<key>-<value>.pb.gz`; groups without it: `none`). Effects are not split.
 pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
-    anyhow::ensure!(LABEL_KEYS.contains(&key), "--pprof-split: unknown label `{key}` (one of {})", LABEL_KEYS.join(", "));
+    let known = LABEL_KEYS.contains(&key) || groups.iter().any(|g| g.labels.as_ref().is_some_and(|l| l.extra.contains_key(key)));
+    anyhow::ensure!(known, "--pprof-split: unknown label `{key}` (one of {}, or a --label key)", LABEL_KEYS.join(", "));
     let mut by: BTreeMap<String, Vec<Group>> = BTreeMap::new();
     for g in groups {
         let v = g.labels.as_ref().and_then(|l| label_value(l, key)).unwrap_or_else(|| "none".into());
@@ -1483,6 +1586,7 @@ mod tests {
         let md = "skills/foo/SKILL.md".to_string();
         attrib.dispatches.insert((md.clone(), DispatchAt::Line(13)), tally(&[("sonnet", "claude-sonnet-5-5", "general-purpose", 500)]));
         attrib.dispatches.insert(("skills/foo/references/a.md".into(), DispatchAt::File), tally(&[("(inherit)", "claude-opus-5-5", "", 70)]));
+        attrib.dispatches.insert(("skills/foo/references/a.md".into(), DispatchAt::Line(4)), tally(&[("claude-haiku-5-5", "claude-haiku-5-5", "", 44)]));
         attrib.dispatches_unattributed = tally(&[("haiku", "claude-haiku-5-5", "", 9)]);
         let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
         let plain = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib: Attribution::default() };
@@ -1490,22 +1594,167 @@ mod tests {
         let (_, before) = decode(&bytes_groups(&[plain], &inp, "t").unwrap());
         let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         assert_eq!(total(&s, TOKENS), total(&before, TOKENS), "tokens are untouched");
-        assert_eq!(total(&s, SUBAGENT_TOKENS), 579);
-        assert_eq!(total(&s, DISPATCHES), 3, "one per call");
+        assert_eq!(total(&s, SUBAGENT_TOKENS), 623);
+        assert_eq!(total(&s, DISPATCHES), 4, "one per call");
         let at = |n: i64| s.iter().find(|x| x.1[SUBAGENT_TOKENS] == n).unwrap();
         let line = at(500);
-        assert_eq!(names(line), ["skill:foo", md.as_str(), "# Foo", "## Run", "Run `scripts/run.py` first.", "requested model:sonnet", "subagent model:claude-sonnet-5-5"]);
+        assert_eq!(names(line), ["skill:foo", md.as_str(), "# Foo", "## Run", "Run `scripts/run.py` first.", "m48/sonnet.requested", "m48/sonnet.ran on claude-sonnet-5-5"]);
         assert_eq!(line.0.last().unwrap().2, 13);
         assert!(line.2.iter().any(|l| l.0 == "subagent_model" && l.1 == "claude-sonnet-5-5"));
         assert!(line.2.iter().any(|l| l.0 == "requested_model" && l.1 == "sonnet"));
         assert!(line.2.iter().any(|l| l.0 == "subagent_type" && l.1 == "general-purpose"));
         assert!(line.2.iter().any(|l| l.0 == "arm" && l.1 == "as_is"), "group labels too");
         let file = at(70);
-        assert_eq!(names(file).last().copied(), Some("subagent model:claude-opus-5-5"));
-        assert_eq!(names(file)[names(file).len() - 4..][..3], ["skills/foo/references/a.md", DISPATCH_FRAME, "requested model:(inherit)"]);
+        assert_eq!(names(file).last().copied(), Some("m181/opus.ran on claude-opus-5-5"));
+        assert_eq!(
+            names(file)[names(file).len() - 4..][..3],
+            ["skills/foo/references/a.md", DISPATCH_FRAME, "m87/inherit.requested (none: inherits session model)"]
+        );
         assert!(!file.2.iter().any(|l| l.0 == "subagent_type"), "no type: no label");
-        assert_eq!(names(at(9)), [UNATTRIBUTED_DISPATCH, "requested model:haiku", "subagent model:claude-haiku-5-5"]);
+        assert_eq!(names(at(9)), [UNATTRIBUTED_DISPATCH, "m44/haiku.requested", "m44/haiku.ran on claude-haiku-5-5"]);
+        // Line 4 is the second line of its item: a line frame under the item names it (line
+        // 13 above is its item's first line: none).
+        let second = names(at(44));
+        assert_eq!(
+            second[second.len() - 4..],
+            ["line one of a", "4: line two of a", "m44/haiku.requested claude-haiku-5-5", "m44/haiku.ran on claude-haiku-5-5"]
+        );
+        assert_eq!(at(44).0[second.len() - 3].2, 4);
         assert!(!LABEL_KEYS.contains(&"subagent_model"), "not a group label");
+    }
+
+    /// SHA-256 (FIPS 180-4), to recompute pprof's colour index without a dependency.
+    fn sha256(msg: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+            0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+            0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+            0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+            0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+            0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+            0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] =
+            [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let mut m = msg.to_vec();
+        m.push(0x80);
+        while m.len() % 64 != 56 {
+            m.push(0);
+        }
+        m.extend_from_slice(&((msg.len() as u64) * 8).to_be_bytes());
+        for block in m.chunks(64) {
+            let mut w = [0u32; 64];
+            for (i, c) in block.chunks(4).enumerate() {
+                w[i] = u32::from_be_bytes(c.try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let mut v = h;
+            for (k, wi) in K.iter().zip(w) {
+                let [a, b, c, d, e, f, g, hh] = v;
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ (!e & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(*k).wrapping_add(wi);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+                v = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+            }
+            for (x, y) in h.iter_mut().zip(v) {
+                *x = x.wrapping_add(y);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, x) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes());
+        }
+        out
+    }
+
+    /// pprof's flame-graph hue (degrees) of function `name`: its package (`package.go`
+    /// `pkgRE` group 1: up to the first `.` or `::` after the last `/`, a word before it, no
+    /// `/` after it) hashed as in `stacks.go` `pickColor`, turned into a hue as in
+    /// `stacks.js` `makeColor`.
+    fn pprof_hue(name: &str) -> f64 {
+        let slash = name.rfind('/').map_or(0, |i| i + 1);
+        let tail = &name[slash..];
+        let word = tail.chars().take_while(|c| c.is_alphanumeric() || *c == '_').count();
+        let rest = &tail[word..];
+        let pkg = if word > 0 && (rest.starts_with('.') || rest.starts_with("::")) { &name[..slash + word] } else { "" };
+        let h = sha256(pkg.as_bytes());
+        let index = u32::from_le_bytes(h[..4].try_into().unwrap()) % 1_048_576;
+        ((f64::from(index) + 1.0) * 1.618033988 * 360.0) % 360.0
+    }
+
+    #[test]
+    fn sha256_matches_the_standard() {
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hex(sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    /// Each model family gets its own hue, away from the one hue of every shielded frame. A
+    /// change to [`MODEL_COLOURS`] or to the frame names shows up here (pprof's own colour
+    /// code is reimplemented above, from its 2025 source).
+    #[test]
+    fn model_frames_get_distinct_pprof_hues() {
+        let dist = |a: f64, b: f64| (a - b).abs().min(360.0 - (a - b).abs());
+        let near = |a: f64, b: f64| dist(a, b) < 2.0;
+        let ran = |model: &str| pprof_hue(&subagent_frame(model));
+        assert!(near(ran("claude-opus-5-5"), 265.0), "opus violet: {}", ran("claude-opus-5-5"));
+        assert!(near(ran("claude-sonnet-5-5"), 206.0), "sonnet blue");
+        assert!(near(ran("claude-haiku-5-5"), 131.0), "haiku green");
+        assert!(near(pprof_hue(&requested_frame("(inherit)")), 50.0), "inherit yellow");
+        assert!(near(ran("gpt-x"), 24.0), "other orange");
+        assert!(near(pprof_hue(&shield("skills/foo/SKILL.md")), 343.0), "every shielded frame");
+        // A family's requested and ran-on frames share the hue, whatever the model text.
+        for m in ["haiku", "claude-haiku-4.5", "us.anthropic/claude-haiku"] {
+            assert!(near(pprof_hue(&requested_frame(m)), 131.0), "{m}");
+            assert!(near(ran(m), 131.0), "{m}");
+        }
+        let mut hues: Vec<f64> = MODEL_COLOURS.iter().map(|(f, k)| pprof_hue(&format!("{k}/{f}.x"))).collect();
+        hues.push(pprof_hue(""));
+        for (i, a) in hues.iter().enumerate() {
+            for b in &hues[i + 1..] {
+                assert!(dist(*a, *b) > 20.0, "{hues:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn model_frame_names_read_as_family_and_role() {
+        assert_eq!(model_family("claude-opus-5-5"), "opus");
+        assert_eq!(model_family("(inherit)"), "inherit");
+        assert_eq!(model_family("(no subagent log)"), "other");
+        assert_eq!(requested_frame("opus"), "m181/opus.requested");
+        assert_eq!(shown(&requested_frame("claude-sonnet-5-5")), "sonnet.requested claude-sonnet-5-5");
+        assert_eq!(shown(&subagent_frame("claude-haiku-4.5")), "haiku.ran on claude-haiku-4\u{2024}5");
+        assert_eq!(shown(&requested_frame("(inherit)")), "inherit.requested (none: inherits session model)");
+        assert_eq!(shown("skill:foo"), "skill:foo");
+    }
+
+    #[test]
+    fn extra_labels_go_on_every_sample_and_split() {
+        let f = fx();
+        let mut l = labels("as_is");
+        l.extra.insert("variant".into(), "before".into());
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let g = Group { labels: Some(l.clone()), profile: measured(f.p.clone()), attrib: Attribution::default() };
+        let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
+        assert!(!s.is_empty());
+        let once = |x: &Sample| x.2.iter().filter(|l| l.0 == "variant" && l.1 == "before").count() == 1;
+        assert!(s.iter().all(once), "every sample, markers too, once");
+        assert_eq!(label_value(&l, "variant").as_deref(), Some("before"));
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("p.pb.gz");
+        let g = Group { labels: Some(l), profile: measured(f.p.clone()), attrib: Attribution::default() };
+        let w = write_split(vec![g], &inp, "variant", &out).unwrap();
+        assert_eq!(w.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["before"]);
+        let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib: Attribution::default() };
+        assert!(write_split(vec![g], &inp, "nope", &out).is_err());
     }
 
     fn rec(arm: Arm, passed: bool, hash: &str) -> RunRecord {

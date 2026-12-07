@@ -54,6 +54,10 @@ pub struct Labels {
     pub model: Option<String>,
     /// Steering hash, for runs.
     pub steering_hash: Option<String>,
+    /// `profile --label key=value`: the same on every group (e.g. `variant=A` to tell two
+    /// profiles apart once merged).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 impl Labels {
@@ -70,6 +74,7 @@ impl Labels {
             arm: s.arm.clone(),
             model: s.model.clone(),
             steering_hash: s.steering_hash.clone(),
+            extra: Default::default(),
         }
     }
 }

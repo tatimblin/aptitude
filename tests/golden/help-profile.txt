@@ -18,5 +18,6 @@ Options:
       --show-projects        With --installed: name the projects
       --pprof <FILE>         Also write a pprof profile (gzipped protobuf) to this file: skill › file › headings › item stacks; open with `go tool pprof -http=: FILE` from the repo root
       --pprof-base <REF>     With --pprof: also write the static profile of the steering at git REF (`<stem>.base.pb.gz`) and of the working tree (`<stem>.static.pb.gz`), for `go tool pprof -diff_base`
-      --pprof-split <LABEL>  With --pprof: also write one profile per value of this session label (origin, test, arm, model, steering_hash) as `<stem>.<label>-<value>.pb.gz`
+      --pprof-split <LABEL>  With --pprof: also write one profile per value of this session label (origin, test, arm, model, steering_hash, or a --label key) as `<stem>.<label>-<value>.pb.gz`
+      --label <KEY=VALUE>    With --pprof: a string label on every sample (repeatable), e.g. `--label variant=before`; tell two profiles apart once merged (`go tool pprof -tagroot=variant A.pb.gz B.pb.gz`). Keys aptitude sets itself (origin, test, arm, model, ...) are refused
   -h, --help                 Print help

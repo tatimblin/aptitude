@@ -50,21 +50,21 @@ wrote 3 file(s), one per arm: <TMP>/runs.arm-as_is.pb.gz, <TMP>/runs.arm-variant
 === runs.arm-as_is.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent, subagent_tokens/tokens, dispatches/count
 default sample type: tokens
-comment: aptitude <VERSION> profile: arm=as_is; tokens are estimates
+comment: aptitude <VERSION> profile: arm=as_is; 6 sessions; tokens are estimates
 samples: 149
 totals: 915 6 7 12 11 6 0 28 0 1433 0 0 0
 labels: agent=main, arm=as_is, model=sonnet, origin=run, steering_hash=37e859d8, steering_hash=5eed0001, steering_hash=5eed0002, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml, test=tests/list-notes/test.aptitude.yaml
 === runs.arm-variant.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent, subagent_tokens/tokens, dispatches/count
 default sample type: tokens
-comment: aptitude <VERSION> profile: arm=variant; tokens are estimates
+comment: aptitude <VERSION> profile: arm=variant; 1 session; tokens are estimates
 samples: 26
 totals: 131 1 1 2 1 0 1 0 0 185 0 0 0
 labels: agent=main, arm=variant, model=sonnet, origin=run, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml
 === runs.arm-without_context.pb.gz
 sample types: tokens/tokens, invocations/count, opens/count, loads/count, actions/count, denials/count, errors/count, reads/count, prompts/count, weighted_cost/tokens, effect/percent, subagent_tokens/tokens, dispatches/count
 default sample type: tokens
-comment: aptitude <VERSION> profile: arm=without_context; tokens are estimates
+comment: aptitude <VERSION> profile: arm=without_context; 4 sessions; tokens are estimates
 samples: 10
 totals: 68 0 0 4 0 0 0 0 0 0 0 0 0
 labels: arm=without_context, model=sonnet, origin=run, steering_hash=37e859d8, steering_hash=5eed0001, steering_hash=a116c278, test=tests/add-note/test.aptitude.yaml, test=tests/list-notes/test.aptitude.yaml

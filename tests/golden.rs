@@ -627,7 +627,7 @@ fn help() {
     let mut s = Scratch::new();
     let here = s.path();
     s.case("help", &here, &["--help"]);
-    for sub in ["lint", "run", "profile", "analyze", "agents", "log"] {
+    for sub in ["lint", "run", "profile", "flamegraph", "analyze", "agents", "log"] {
         s.case(&format!("help-{sub}"), &here, &[sub, "--help"]);
     }
     s.finish();

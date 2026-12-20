@@ -1,0 +1,18 @@
+$ aptitude flamegraph --help
+exit: 0
+--- stdout
+Draw a pprof profile (`profile --pprof`), or the diff of two, as an SVG flame graph
+
+Usage: aptitude flamegraph [OPTIONS] <PROFILE>
+
+Arguments:
+  <PROFILE>  The profile to draw (a `--pprof` file; with --base, the "after" side)
+
+Options:
+      --base <PROFILE>     Draw the diff against this profile (the "before" side, e.g. the base branch's)
+  -o, --output <FILE.svg>  Write the SVG here (default: stdout)
+      --sample <TYPE>      Sample type to draw: tokens (default), or any other type in the profile [default: tokens]
+      --width <PX>         Image width in px [default: 1400]
+      --title <TEXT>       Title (default: the `task` label, else the test, else the skill)
+      --names <BASE,NEW>   With --base: the two sides' names, BASE,NEW (default: the `variant` label or the first label whose value differs, else base,new)
+  -h, --help               Print help

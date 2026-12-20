@@ -1305,14 +1305,15 @@ pub fn sibling(out: &Path, suffix: &str) -> PathBuf {
 }
 
 /// A label value made safe for a file name.
-fn file_safe(v: &str) -> String {
+pub fn file_safe(v: &str) -> String {
     let s: String = v.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
     s.trim_matches('_').chars().take(60).collect()
 }
 
-/// Write one profile per value of group label `key` next to `out`
-/// (`<stem>.<key>-<value>.pb.gz`; groups without it: `none`). Effects are not split.
-pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+/// One profile per value of group label `key` (groups without it: `none`), as
+/// `(value, gzipped bytes)`, each with its own comment and session count. Effects are not
+/// split.
+pub fn split(groups: Vec<Group>, inp: &Inputs, key: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     let known = LABEL_KEYS.contains(&key) || groups.iter().any(|g| g.labels.as_ref().is_some_and(|l| l.extra.contains_key(key)));
     anyhow::ensure!(known, "--pprof-split: unknown label `{key}` (one of {}, or a --label key)", LABEL_KEYS.join(", "));
     let mut by: BTreeMap<String, Vec<Group>> = BTreeMap::new();
@@ -1321,11 +1322,26 @@ pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> a
         by.entry(v).or_default().push(g);
     }
     let no_ledger = Inputs { model: inp.model, skills: inp.skills, ledger: &[], cpt: inp.cpt };
-    let mut written = Vec::new();
+    let mut out = Vec::new();
     for (v, gs) in by {
+        let sessions: u64 = gs.iter().map(|g| g.profile.sessions.total as u64).sum();
+        let comment = format!(
+            "aptitude {} profile: {key}={v}; {sessions} session{}; tokens are estimates",
+            env!("CARGO_PKG_VERSION"),
+            if sessions == 1 { "" } else { "s" }
+        );
+        out.push((v, bytes_groups(&gs, &no_ledger, &comment)?));
+    }
+    Ok(out)
+}
+
+/// Write one profile per value of group label `key` next to `out`
+/// (`<stem>.<key>-<value>.pb.gz`; groups without it: `none`); see [`split`].
+pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let mut written = Vec::new();
+    for (v, bytes) in split(groups, inp, key)? {
         let path = sibling(out, &format!("{key}-{}", file_safe(&v)));
-        let comment = format!("aptitude {} profile: {key}={v}; tokens are estimates", env!("CARGO_PKG_VERSION"));
-        std::fs::write(&path, bytes_groups(&gs, &no_ledger, &comment)?)?;
+        std::fs::write(&path, bytes)?;
         written.push((v, path));
     }
     Ok(written)

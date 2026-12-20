@@ -436,7 +436,7 @@ fn pprof_of(root: &Path, sessions: &[super::session::Session], g: collect::Gathe
     let skills = steering::discover::skills(root).unwrap();
     let ctx = Context { root, model: &model, skills: &skills, ledger: &[] };
     let p = measure::measure(&ctx, sessions, g);
-    decode(&super::pprof::bytes(&p, &model, &skills, 4.0).unwrap())
+    decode(&super::pprof::bytes(&p, &model, &skills, 4.0, None).unwrap())
 }
 
 #[test]

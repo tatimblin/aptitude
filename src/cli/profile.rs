@@ -279,7 +279,7 @@ fn annotation(
 }
 
 /// Label keys `--label` may not set: the group labels and the sample labels aptitude sets.
-const RESERVED_LABELS: [&str; 11] = [
+const RESERVED_LABELS: [&str; 12] = [
     "origin",
     "test",
     "arm",
@@ -291,6 +291,7 @@ const RESERVED_LABELS: [&str; 11] = [
     "subagent_type",
     "n",
     "n_as_is",
+    "repo",
 ];
 
 /// The `--label key=value` pairs. Keys are letters, digits, `_` and `-`, not a key aptitude
@@ -377,7 +378,8 @@ fn write_exports(
     cpt: f64,
     scfg: &steering::SteeringConfig,
 ) -> anyhow::Result<()> {
-    let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
+    let repo = ctx.root.file_name().map(|n| n.to_string_lossy().into_owned());
+    let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt, repo: repo.as_deref() };
     let extra = parse_labels(&args.labels)?;
     let gs = groups(ctx, sessions, profile, &extra);
     let main = pprof::bytes_groups(&gs, &inp, comment)?;
@@ -416,11 +418,11 @@ fn write_exports(
         let base_ctx = Context { root: &tree.root, model: &base_model, skills: &base_skills, ledger: &[] };
         let base_profile = measure::measure(&base_ctx, &[], Gathered::default());
         let comment = format!("aptitude static profile at {rev} ({}); tokens are estimates", &tree.sha[..tree.sha.len().min(12)]);
-        let mut bb = pprof::build(&base_profile, &base_model, &base_skills, cpt);
+        let mut bb = pprof::build(&base_profile, &base_model, &base_skills, cpt, repo.as_deref());
         let base_bytes = pprof::finish(&mut bb, &comment)?;
         let head_ctx = Context { root: ctx.root, model: ctx.model, skills: ctx.skills, ledger: &[] };
         let head_profile = measure::measure(&head_ctx, &[], Gathered::default());
-        let head_bytes = pprof::bytes(&head_profile, ctx.model, ctx.skills, cpt)?;
+        let head_bytes = pprof::bytes(&head_profile, ctx.model, ctx.skills, cpt, repo.as_deref())?;
         if let Some(out) = &args.pprof {
             let base_path = pprof::sibling(out, "base");
             let head_path = pprof::sibling(out, "static");

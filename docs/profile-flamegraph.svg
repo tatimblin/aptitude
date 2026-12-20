@@ -1,170 +1,170 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="314" viewBox="0 0 1400 314" role="img" aria-label="deploy: steering tokens per session, estimated">
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="314" viewBox="0 0 1400 314" role="img" aria-label="deploy: estimated steering tokens per session">
 <title>deploy</title>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Helvetica,Arial,sans-serif;fill:#1f1f1c}.l{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace;font-size:12px}.t{font-size:19px;font-weight:600}.s{font-size:13px;fill:#55534c}.f{font-size:12px;fill:#55534c}.b{font-size:13px;font-weight:600}</style>
 <defs><pattern id="only" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="#ffffff" fill-opacity="0.55"/></pattern></defs>
 <rect width="1400" height="314" fill="#fcfbf8"/>
 <text class="t" x="16" y="30">deploy</text>
-<text class="s" x="16" y="51">main → pr · steering tokens per session, estimated: 1,782 → 593 (−67%)</text>
+<text class="s" x="16" y="51">main → pr · estimated steering tokens per session: 1,782 → 593 (−67%)</text>
 <g><title>all
 main: 1,782 tokens
 pr: 593 tokens
-change: −1,190 (−67%)</title><rect x="16.0" y="64" width="1367.0" height="18" rx="2" fill="#77a4dd"/><text class="l" x="20.0" y="77">all  1.78k → 593 (−67%)</text></g>
+change: −1,189 (−67%)</title><rect x="16.0" y="64" width="1367.0" height="18" rx="2" fill="#77a4dd"/><text class="l" x="20.0" y="77">all  1.78k → 593 (−67%)</text></g>
 <g><title>skill:deploy
 main: 1,782 tokens
 pr: 593 tokens
-change: −1,190 (−67%)</title><rect x="16.0" y="84" width="1367.0" height="18" rx="2" fill="#77a4dd"/><text class="l" x="20.0" y="97">skill:deploy  1.78k → 593</text></g>
+change: −1,189 (−67%)</title><rect x="16.0" y="84" width="1367.0" height="18" rx="2" fill="#77a4dd"/><text class="l" x="20.0" y="97">skill:deploy  1.78k → 593 (−67%)</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md
 main: 1,766 tokens
 pr: 577 tokens
-change: −1,190 (−67%)</title><rect x="16.0" y="104" width="1356.5" height="18" rx="2" fill="#76a4dd"/><text class="l" x="20.0" y="117">skills/deploy/SKILL.md  1.77k → 577</text></g>
+change: −1,189 (−67%)</title><rect x="16.0" y="104" width="1356.5" height="18" rx="2" fill="#76a4dd"/><text class="l" x="20.0" y="117">skills/deploy/SKILL.md  1.77k → 577 (−67%)</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy
 main: 1,766 tokens
 pr: 577 tokens
-change: −1,190 (−67%)</title><rect x="16.0" y="124" width="1356.5" height="18" rx="2" fill="#76a4dd"/><text class="l" x="20.0" y="137"># Deploy  1.77k → 577</text></g>
+change: −1,189 (−67%)</title><rect x="16.0" y="124" width="1356.5" height="18" rx="2" fill="#76a4dd"/><text class="l" x="20.0" y="137"># Deploy  1.77k → 577 (−67%)</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback
 main: 854 tokens
 pr: 176 tokens
-change: −678 (−79%)</title><rect x="17.3" y="144" width="672.6" height="18" rx="2" fill="#699bd9"/><text class="l" x="21.3" y="157">## Rollback  854 → 176</text></g>
+change: −678 (−79%)</title><rect x="18.0" y="144" width="672.2" height="18" rx="2" fill="#699bd9"/><text class="l" x="22.0" y="157">## Rollback  854 → 176 (−79%)</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md
 main: 0 tokens
 pr: 142 tokens
-change: 142 (new) (only in pr)</title><rect x="19.3" y="164" width="92.3" height="18" rx="2" fill="#ec8c3e"/><rect x="19.3" y="164" width="92.3" height="18" rx="2" fill="url(#only)"/><text class="l" x="23.3" y="177">→ referenc…</text></g>
+change: 142 (new) (only in pr)</title><rect x="19.9" y="164" width="92.1" height="18" rx="2" fill="#ec8c3e"/><rect x="19.9" y="164" width="92.1" height="18" rx="2" fill="url(#only)"/><text class="l" x="23.9" y="177">→ referenc…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md
 main: 0 tokens
 pr: 142 tokens
-change: 142 (new) (only in pr)</title><rect x="19.3" y="184" width="92.3" height="18" rx="2" fill="#ec8c3e"/><rect x="19.3" y="184" width="92.3" height="18" rx="2" fill="url(#only)"/><text class="l" x="23.3" y="197">skills/dep…</text></g>
+change: 142 (new) (only in pr)</title><rect x="19.9" y="184" width="92.1" height="18" rx="2" fill="#ec8c3e"/><rect x="19.9" y="184" width="92.1" height="18" rx="2" fill="url(#only)"/><text class="l" x="23.9" y="197">skills/dep…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback
 main: 0 tokens
 pr: 142 tokens
-change: 142 (new) (only in pr)</title><rect x="19.3" y="204" width="92.3" height="18" rx="2" fill="#ec8c3e"/><rect x="19.3" y="204" width="92.3" height="18" rx="2" fill="url(#only)"/><text class="l" x="23.3" y="217"># Rollback</text></g>
+change: 142 (new) (only in pr)</title><rect x="19.9" y="204" width="92.1" height="18" rx="2" fill="#ec8c3e"/><rect x="19.9" y="204" width="92.1" height="18" rx="2" fill="url(#only)"/><text class="l" x="23.9" y="217"># Rollback</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › Rollback detail 1: if the previous version also fa…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="19.6" y="224" width="13.0" height="18" rx="2" fill="#ec8c3e"/><rect x="19.6" y="224" width="13.0" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="21.4" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="21.4" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › Rollback detail 2: if the previous version also fa…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="33.6" y="224" width="13.0" height="18" rx="2" fill="#ec8c3e"/><rect x="33.6" y="224" width="13.0" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="35.1" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="35.1" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › Rollback detail 3: if the previous version also fa…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="47.6" y="224" width="13.0" height="18" rx="2" fill="#ec8c3e"/><rect x="47.6" y="224" width="13.0" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="48.9" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="48.9" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › Rollback detail 4: if the previous version also fa…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="61.6" y="224" width="13.0" height="18" rx="2" fill="#ec8c3e"/><rect x="61.6" y="224" width="13.0" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="62.6" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="62.6" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › Rollback detail 5: if the previous version also fa…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="75.6" y="224" width="13.0" height="18" rx="2" fill="#ec8c3e"/><rect x="75.6" y="224" width="13.0" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="76.4" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="76.4" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › Rollback detail 6: if the previous version also fa…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="89.5" y="224" width="13.0" height="18" rx="2" fill="#ec8c3e"/><rect x="89.5" y="224" width="13.0" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="90.2" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="90.2" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › 1. Run `./scripts/deploy.sh rollback --to previous…
 main: 0 tokens
 pr: 4.2 tokens
-change: 4.2 (new) (only in pr)</title><rect x="103.5" y="224" width="1.7" height="18" rx="2" fill="#ec8c3e"/><rect x="103.5" y="224" width="1.7" height="18" rx="2" fill="url(#only)"/></g>
+change: 4.2 (new) (only in pr)</title><rect x="103.9" y="224" width="1.7" height="18" rx="2" fill="#ec8c3e"/><rect x="103.9" y="224" width="1.7" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › 3. Keep the failed build: do not delete its image…
 main: 0 tokens
 pr: 3.5 tokens
-change: 3.5 (new) (only in pr)</title><rect x="106.3" y="224" width="1.3" height="18" rx="2" fill="#ec8c3e"/><rect x="106.3" y="224" width="1.3" height="18" rx="2" fill="url(#only)"/></g>
+change: 3.5 (new) (only in pr)</title><rect x="106.7" y="224" width="1.3" height="18" rx="2" fill="#ec8c3e"/><rect x="106.7" y="224" width="1.3" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › 2. Post in #deploys: what failed, which version is…
 main: 0 tokens
 pr: 3.3 tokens
-change: 3.3 (new) (only in pr)</title><rect x="108.6" y="224" width="1.2" height="18" rx="2" fill="#ec8c3e"/><rect x="108.6" y="224" width="1.2" height="18" rx="2" fill="url(#only)"/></g>
+change: 3.3 (new) (only in pr)</title><rect x="109.0" y="224" width="1.2" height="18" rx="2" fill="#ec8c3e"/><rect x="109.0" y="224" width="1.2" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › → references/rollback.md › skills/deploy/references/rollback.md › # Rollback › When a deploy fails health checks, roll back befor…
 main: 0 tokens
 pr: 2.8 tokens
-change: 2.8 (new) (only in pr)</title><rect x="110.7" y="224" width="0.9" height="18" rx="2" fill="#ec8c3e"/><rect x="110.7" y="224" width="0.9" height="18" rx="2" fill="url(#only)"/></g>
+change: 2.8 (new) (only in pr)</title><rect x="111.2" y="224" width="0.9" height="18" rx="2" fill="#ec8c3e"/><rect x="111.2" y="224" width="0.9" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › Rollback detail 1: if the previous version also fa…
 main: 128 tokens
 pr: 0 tokens
-change: −128 (−100%) (only in main)</title><rect x="112.6" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="112.6" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="116.6" y="177">Rollback …</text></g>
+change: −128 (−100%) (only in main)</title><rect x="113.0" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="113.0" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="117.0" y="177">Rollback …</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › Rollback detail 2: if the previous version also fa…
 main: 128 tokens
 pr: 0 tokens
-change: −128 (−100%) (only in main)</title><rect x="196.5" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="196.5" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="200.5" y="177">Rollback …</text></g>
+change: −128 (−100%) (only in main)</title><rect x="196.9" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="196.9" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="200.9" y="177">Rollback …</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › Rollback detail 3: if the previous version also fa…
 main: 128 tokens
 pr: 0 tokens
-change: −128 (−100%) (only in main)</title><rect x="280.4" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="280.4" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="284.4" y="177">Rollback …</text></g>
+change: −128 (−100%) (only in main)</title><rect x="280.8" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="280.8" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="284.8" y="177">Rollback …</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › Rollback detail 4: if the previous version also fa…
 main: 128 tokens
 pr: 0 tokens
-change: −128 (−100%) (only in main)</title><rect x="364.4" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="364.4" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="368.4" y="177">Rollback …</text></g>
+change: −128 (−100%) (only in main)</title><rect x="364.7" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="364.7" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="368.7" y="177">Rollback …</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › Rollback detail 5: if the previous version also fa…
 main: 128 tokens
 pr: 0 tokens
-change: −128 (−100%) (only in main)</title><rect x="448.3" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="448.3" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="452.3" y="177">Rollback …</text></g>
+change: −128 (−100%) (only in main)</title><rect x="448.6" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="448.6" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="452.6" y="177">Rollback …</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › Rollback detail 6: if the previous version also fa…
 main: 128 tokens
 pr: 0 tokens
-change: −128 (−100%) (only in main)</title><rect x="532.2" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="532.2" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="536.2" y="177">Rollback …</text></g>
+change: −128 (−100%) (only in main)</title><rect x="532.5" y="164" width="82.9" height="18" rx="2" fill="#548dd4"/><rect x="532.5" y="164" width="82.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="536.5" y="177">Rollback …</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › When a deploy fails health checks, read [reference…
 main: 0 tokens
 pr: 31 tokens
-change: 31 (new) (only in pr)</title><rect x="616.1" y="164" width="19.3" height="18" rx="2" fill="#ec8c3e"/><rect x="616.1" y="164" width="19.3" height="18" rx="2" fill="url(#only)"/></g>
+change: 31 (new) (only in pr)</title><rect x="616.4" y="164" width="19.3" height="18" rx="2" fill="#ec8c3e"/><rect x="616.4" y="164" width="19.3" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › 1. Run `./scripts/deploy.sh rollback --to previous…
 main: 25 tokens
 pr: 0 tokens
-change: −25 (−100%) (only in main)</title><rect x="636.5" y="164" width="15.4" height="18" rx="2" fill="#548dd4"/><rect x="636.5" y="164" width="15.4" height="18" rx="2" fill="url(#only)"/></g>
+change: −25 (−100%) (only in main)</title><rect x="636.7" y="164" width="15.4" height="18" rx="2" fill="#548dd4"/><rect x="636.7" y="164" width="15.4" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › 3. Keep the failed build: do not delete its image…
 main: 21 tokens
 pr: 0 tokens
-change: −21 (−100%) (only in main)</title><rect x="652.8" y="164" width="12.8" height="18" rx="2" fill="#548dd4"/><rect x="652.8" y="164" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
+change: −21 (−100%) (only in main)</title><rect x="653.1" y="164" width="12.8" height="18" rx="2" fill="#548dd4"/><rect x="653.1" y="164" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › 2. Post in #deploys: what failed, which version is…
 main: 20 tokens
 pr: 0 tokens
-change: −20 (−100%) (only in main)</title><rect x="666.6" y="164" width="12.1" height="18" rx="2" fill="#548dd4"/><rect x="666.6" y="164" width="12.1" height="18" rx="2" fill="url(#only)"/></g>
+change: −20 (−100%) (only in main)</title><rect x="666.9" y="164" width="12.1" height="18" rx="2" fill="#548dd4"/><rect x="666.9" y="164" width="12.1" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Rollback › When a deploy fails health checks, roll back befor…
 main: 17 tokens
 pr: 0 tokens
-change: −17 (−100%) (only in main)</title><rect x="679.7" y="164" width="10.1" height="18" rx="2" fill="#548dd4"/><rect x="679.7" y="164" width="10.1" height="18" rx="2" fill="url(#only)"/></g>
+change: −17 (−100%) (only in main)</title><rect x="680.0" y="164" width="10.1" height="18" rx="2" fill="#548dd4"/><rect x="680.0" y="164" width="10.1" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations
 main: 649 tokens
 pr: 137 tokens
-change: −512 (−79%)</title><rect x="690.9" y="144" width="510.5" height="18" rx="2" fill="#6a9cda"/><text class="l" x="694.9" y="157">## Database migrations  649 → 137</text></g>
+change: −512 (−79%)</title><rect x="691.2" y="144" width="510.3" height="18" rx="2" fill="#6a9cda"/><text class="l" x="695.2" y="157">## Database migrations  649 → 137 (−79%)</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › Migration rule 1: every migration is backward comp…
 main: 126 tokens
 pr: 0 tokens
-change: −126 (−100%) (only in main)</title><rect x="694.8" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="694.8" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="698.8" y="177">Migration…</text></g>
+change: −126 (−100%) (only in main)</title><rect x="695.1" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="695.1" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="699.1" y="177">Migration…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › Migration rule 2: every migration is backward comp…
 main: 126 tokens
 pr: 0 tokens
-change: −126 (−100%) (only in main)</title><rect x="777.4" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="777.4" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="781.4" y="177">Migration…</text></g>
+change: −126 (−100%) (only in main)</title><rect x="777.7" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="777.7" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="781.7" y="177">Migration…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › Migration rule 3: every migration is backward comp…
 main: 126 tokens
 pr: 0 tokens
-change: −126 (−100%) (only in main)</title><rect x="860.0" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="860.0" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="864.0" y="177">Migration…</text></g>
+change: −126 (−100%) (only in main)</title><rect x="860.3" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="860.3" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="864.3" y="177">Migration…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › Migration rule 4: every migration is backward comp…
 main: 126 tokens
 pr: 0 tokens
-change: −126 (−100%) (only in main)</title><rect x="942.6" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="942.6" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="946.6" y="177">Migration…</text></g>
+change: −126 (−100%) (only in main)</title><rect x="942.9" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="942.9" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="946.9" y="177">Migration…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › Migration rule 5: every migration is backward comp…
 main: 126 tokens
 pr: 0 tokens
-change: −126 (−100%) (only in main)</title><rect x="1025.3" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="1025.3" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="1029.3" y="177">Migration…</text></g>
+change: −126 (−100%) (only in main)</title><rect x="1025.4" y="164" width="81.6" height="18" rx="2" fill="#548dd4"/><rect x="1025.4" y="164" width="81.6" height="18" rx="2" fill="url(#only)"/><text class="l" x="1029.4" y="177">Migration…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md
 main: 0 tokens
 pr: 108 tokens
-change: 108 (new) (only in pr)</title><rect x="1107.9" y="164" width="69.9" height="18" rx="2" fill="#ec8c3e"/><rect x="1107.9" y="164" width="69.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="1111.9" y="177">→ refer…</text></g>
+change: 108 (new) (only in pr)</title><rect x="1108.0" y="164" width="69.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1108.0" y="164" width="69.8" height="18" rx="2" fill="url(#only)"/><text class="l" x="1112.0" y="177">→ refer…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md
 main: 0 tokens
 pr: 108 tokens
-change: 108 (new) (only in pr)</title><rect x="1107.9" y="184" width="69.9" height="18" rx="2" fill="#ec8c3e"/><rect x="1107.9" y="184" width="69.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="1111.9" y="197">skills/…</text></g>
+change: 108 (new) (only in pr)</title><rect x="1108.0" y="184" width="69.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1108.0" y="184" width="69.8" height="18" rx="2" fill="url(#only)"/><text class="l" x="1112.0" y="197">skills/…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md › # Database migrations
 main: 0 tokens
 pr: 108 tokens
-change: 108 (new) (only in pr)</title><rect x="1107.9" y="204" width="69.9" height="18" rx="2" fill="#ec8c3e"/><rect x="1107.9" y="204" width="69.9" height="18" rx="2" fill="url(#only)"/><text class="l" x="1111.9" y="217"># Datab…</text></g>
+change: 108 (new) (only in pr)</title><rect x="1108.0" y="204" width="69.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1108.0" y="204" width="69.8" height="18" rx="2" fill="url(#only)"/><text class="l" x="1112.0" y="217"># Datab…</text></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md › # Database migrations › Migration rule 1: every migration is backward comp…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="1108.5" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1108.5" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="1108.6" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1108.6" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md › # Database migrations › Migration rule 2: every migration is backward comp…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="1122.3" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1122.3" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="1122.4" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1122.4" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md › # Database migrations › Migration rule 3: every migration is backward comp…
 main: 0 tokens
 pr: 21 tokens
@@ -172,7 +172,7 @@ change: 21 (new) (only in pr)</title><rect x="1136.1" y="224" width="12.8" heigh
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md › # Database migrations › Migration rule 4: every migration is backward comp…
 main: 0 tokens
 pr: 21 tokens
-change: 21 (new) (only in pr)</title><rect x="1149.8" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1149.8" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
+change: 21 (new) (only in pr)</title><rect x="1149.9" y="224" width="12.8" height="18" rx="2" fill="#ec8c3e"/><rect x="1149.9" y="224" width="12.8" height="18" rx="2" fill="url(#only)"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Database migrations › → references/migrations.md › skills/deploy/references/migrations.md › # Database migrations › Migration rule 5: every migration is backward comp…
 main: 0 tokens
 pr: 21 tokens
@@ -193,49 +193,17 @@ change: −13 (−100%) (only in main)</title><rect x="1193.9" y="164" width="7.
 main: 234 tokens
 pr: 234 tokens
 change: 0 (0%)</title><rect x="1202.4" y="144" width="152.4" height="18" rx="2" fill="#e0dfda"/><text class="l" x="1206.4" y="157">## Workflow  234</text></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Workflow › Workflow note 1: deploy from main only, never from…
-main: 60 tokens
-pr: 60 tokens
-change: 0 (0%)</title><rect x="1204.4" y="164" width="38.3" height="18" rx="2" fill="#e0dfda"/><text class="l" x="1208.4" y="177">Wor…</text></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Workflow › Workflow note 2: deploy from main only, never from…
-main: 60 tokens
-pr: 60 tokens
-change: 0 (0%)</title><rect x="1243.7" y="164" width="38.3" height="18" rx="2" fill="#e0dfda"/><text class="l" x="1247.7" y="177">Wor…</text></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Workflow › Workflow note 3: deploy from main only, never from…
-main: 60 tokens
-pr: 60 tokens
-change: 0 (0%)</title><rect x="1283.0" y="164" width="38.3" height="18" rx="2" fill="#e0dfda"/><text class="l" x="1287.0" y="177">Wor…</text></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Workflow › 3. Promote with `./scripts/deploy.sh production` o…
-main: 22 tokens
-pr: 22 tokens
-change: 0 (0%)</title><rect x="1322.4" y="164" width="13.4" height="18" rx="2" fill="#e0dfda"/></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Workflow › 2. Run `./scripts/deploy.sh staging` and watch the…
-main: 17 tokens
-pr: 17 tokens
-change: 0 (0%)</title><rect x="1336.8" y="164" width="10.1" height="18" rx="2" fill="#e0dfda"/></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## Workflow › 1. Check CI is green on the commit you deploy.
-main: 12 tokens
-pr: 12 tokens
-change: 0 (0%)</title><rect x="1347.9" y="164" width="6.9" height="18" rx="2" fill="#e0dfda"/></g>
 <g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## After the deploy
 main: 27 tokens
 pr: 27 tokens
 change: 0 (0%)</title><rect x="1355.8" y="144" width="16.7" height="18" rx="2" fill="#e0dfda"/></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## After the deploy › - Close the deploy thread with the version number.
-main: 13 tokens
-pr: 13 tokens
-change: 0 (0%)</title><rect x="1359.1" y="164" width="7.5" height="18" rx="2" fill="#e0dfda"/></g>
-<g><title>skill:deploy › skills/deploy/SKILL.md › # Deploy › ## After the deploy › - Watch error rates for 15 minutes.
-main: 9 tokens
-pr: 9 tokens
-change: 0 (0%)</title><rect x="1367.6" y="164" width="4.9" height="18" rx="2" fill="#e0dfda"/></g>
 <g><title>skill:deploy › (listing)
 main: 16 tokens
 pr: 16 tokens
 change: 0 (0%)</title><rect x="1373.5" y="104" width="9.5" height="18" rx="2" fill="#e0dfda"/></g>
 <rect x="0" y="256" width="1400" height="58" fill="#f1efe8"/><line x1="0" x2="1400" y1="256" y2="256" stroke="#dedbd1"/>
 <text class="b" x="16" y="278">aptitude v0.8.0</text>
-<text class="f" x="139" y="278">steering tokens per session, estimated · main: 6 sessions · pr: 6 sessions</text>
+<text class="f" x="139" y="278">estimated steering tokens per session · main: 6 sessions · pr: 6 sessions</text>
 <text class="f" x="1384" y="278" text-anchor="end">github.com/tatimblin/aptitude</text>
 <rect x="16" y="290" width="14" height="12" rx="2" fill="#88b0e1"/><text class="f" x="35" y="300">fewer tokens in pr than main</text>
 <rect x="239" y="290" width="14" height="12" rx="2" fill="#f2af76"/><text class="f" x="258" y="300">more tokens in pr</text>

@@ -674,3 +674,83 @@ fn findings_lead_the_report_sorted_and_capped() {
     let hint = super::findings::pprof_hint(&f, Path::new("p.pb.gz"));
     assert_eq!(hint, "go tool pprof -list . -sample_index=denials -show='skills/foo/SKILL\\.md$' p.pb.gz");
 }
+
+// ---- Bash reads shown by their output ----
+
+/// Reference files with enough distinctive lines to be recognized in a Bash result.
+const REF_X: &str = "# Calling convention\n\nResolve the reviewer before any review call.\nPin the model and the reasoning effort.\nNever send the raw prompt twice in one round.\n";
+const REF_Y: &str = "# Round log\n\nAppend the full raw reviewer response verbatim.\nRecord the score and the verdict on one line.\nList the actions taken since the last round.\n";
+const REF_Z: &str = "# Debate\n\nRules for the executor's rebuttal, point by point.\nQuote the criticism before answering it.\nConcede a point when the evidence is against you.\nNever rebut the same point twice in a round.\n\n## Ruling\n\nThe reviewer rules SUSTAINED or OVERRULED on each.\nA sustained point stays on the weakness list.\nAn overruled point is dropped from the next prompt.\n";
+
+fn result_text(uuid: &str, ts: &str, id: &str, text: &str) -> String {
+    line(json!({"type":"user","uuid":uuid,"timestamp":ts,"toolUseResult":{},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":text}]}}))
+}
+
+/// A session that invokes `foo` and reads its references through Bash with no literal path:
+/// `cat $R/x.md` (a variable set in the same command), a `cd` + glob loop (y.md, z.md), and
+/// partial views of z.md through a variable (`grep -h`, `head -4`: three of its eight
+/// distinctive lines) in a turn of their own.
+fn bash_reads_log(cwd: &str) -> String {
+    let skill_dir = format!("{cwd}/skills/foo");
+    let both = format!("=== y.md\n{REF_Y}=== z.md\n{REF_Z}");
+    let grep = "Quote the criticism before answering it.\nThe reviewer rules SUSTAINED or OVERRULED on each.\n";
+    let head = REF_Z.lines().take(4).collect::<Vec<_>>().join("\n");
+    [
+        prompt("u1", "2026-11-01T00:00:01.000Z", cwd, "do the foo thing"),
+        call("c1", "2026-11-01T00:00:02.000Z", "t1", "Skill", json!({"skill":"foo"})),
+        meta("m1", "2026-11-01T00:00:02.200Z", "t1", &format!("Base directory for this skill: {skill_dir}\n\nbody")),
+        call("c2", "2026-11-01T00:00:03.000Z", "t2", "Bash", json!({"command":"R=skills/foo/references; cat $R/x.md"})),
+        result_text("r2", "2026-11-01T00:00:03.100Z", "t2", REF_X),
+        call("c3", "2026-11-01T00:00:04.000Z", "t3", "Bash", json!({"command":"cd skills/foo/references && for f in *.md; do echo \"=== $f\"; cat \"$f\"; done"})),
+        result_text("r3", "2026-11-01T00:00:04.100Z", "t3", &both),
+        prompt("u2", "2026-11-01T00:01:00.000Z", cwd, "again"),
+        call("c4", "2026-11-01T00:01:01.000Z", "t4", "Skill", json!({"skill":"foo"})),
+        meta("m4", "2026-11-01T00:01:01.200Z", "t4", &format!("Base directory for this skill: {skill_dir}\n\nbody")),
+        call("c5", "2026-11-01T00:01:02.000Z", "t5", "Bash", json!({"command":"R=skills/foo/references; grep -h -e criticism -e rules $R/z.md; head -4 $R/z.md"})),
+        result_text("r5", "2026-11-01T00:01:02.100Z", "t5", &format!("{grep}{head}\n")),
+    ]
+    .join("\n")
+}
+
+fn bash_reads_repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(&r.join("skills/foo/SKILL.md"), "---\nname: foo\ndescription: does foo\n---\n# Foo\n\nRead `references/x.md` first.\n");
+    write(&r.join("skills/foo/references/x.md"), REF_X);
+    write(&r.join("skills/foo/references/y.md"), REF_Y);
+    write(&r.join("skills/foo/references/z.md"), REF_Z);
+    d
+}
+
+#[test]
+fn bash_reads_through_a_variable_or_a_glob_loop_count_as_opens() {
+    let r = bash_reads_repo();
+    let root = r.path().canonicalize().unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    let s = Session::from_trace(&crate::trace::decode_claude(&bash_reads_log(&cwd), Some(&[])), Path::new("s.jsonl"), Origin::User, 4.0);
+    let p = profile_of(&root, &[s], Default::default());
+    let files = &p.skill_files[0];
+    assert_eq!(files.invocations, 2);
+    let get = |f: &str| files.files.iter().find(|r| r.path == f).unwrap();
+    for f in ["x", "y", "z"] {
+        let row = get(&format!("skills/foo/references/{f}.md"));
+        assert_eq!(row.opened, 1, "{f}.md: once, in the first turn; the second turn's grep and head do not count");
+        assert_eq!(row.via.get("Bash-read"), Some(&1), "{f}.md");
+    }
+    assert_eq!(get("skills/foo/references/x.md").first_opened, 1);
+}
+
+#[test]
+fn partial_views_through_a_variable_are_not_opens() {
+    let r = bash_reads_repo();
+    let root = r.path().canonicalize().unwrap();
+    let cwd = root.to_string_lossy().into_owned();
+    // Only the second turn: grep hits and `head -4` of z.md.
+    let log = bash_reads_log(&cwd);
+    let log: Vec<&str> = log.lines().skip(7).collect();
+    let s = Session::from_trace(&crate::trace::decode_claude(&log.join("\n"), Some(&[])), Path::new("s.jsonl"), Origin::User, 4.0);
+    let p = profile_of(&root, &[s], Default::default());
+    let files = &p.skill_files[0];
+    assert_eq!(files.invocations, 1);
+    assert!(files.files.iter().all(|r| r.opened == 0), "{:?}", files.files);
+}

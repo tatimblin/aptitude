@@ -7,6 +7,7 @@
 //! - [`ask`]: the `needs-approval` finding that predicted a denial;
 //! - [`paths`]: a path tool's target against the docs' `path`/`script` refs, and which
 //!   lines a Bash read covers;
+//! - [`shown`]: the skill files a Bash result shows in full, however the command named them;
 //! - [`store`]: the docs in every version sessions saw ([`TextStore`]);
 //! - [`versions`]: where a version's text comes from (logged text, git) and the line diff
 //!   that maps it onto the working tree;
@@ -43,6 +44,7 @@
 pub mod ask;
 pub mod command;
 pub mod paths;
+pub mod shown;
 pub mod store;
 pub mod versions;
 

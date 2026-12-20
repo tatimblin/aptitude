@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `profile` with session logs missed skill files read through Bash when the command did not name the file literally: `R=skills/foo/references; cat $R/x.md`, `cd references && for f in *.md; do cat "$f"; done`. Such reads were not counted as opens, so pprof's `tokens` undercounted reference files (in one eval, 1.4k reference tokens per run measured against 6.9k actually read). A Bash result that shows most of a markdown skill file (at least half of its distinct lines of 16 or more characters, and at least 3) now counts as a read of it, beside the reader commands with a literal path. A grep hit or a few lines shown that way do not count. Only the hashes of the output's lines are kept.
+
 ## 0.8.0
 
 ### Added

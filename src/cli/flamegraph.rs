@@ -28,7 +28,7 @@ pub struct FlamegraphArgs {
     #[arg(long, value_name = "PX", default_value_t = flame::DEFAULT_WIDTH)]
     pub width: u32,
 
-    /// Title (default: the `task` label, else the test, else the skill)
+    /// Title (default: the `task` label, else the test, else `<repo>: steering`)
     #[arg(long, value_name = "TEXT")]
     pub title: Option<String>,
 
@@ -36,6 +36,12 @@ pub struct FlamegraphArgs {
     /// first label whose value differs, else base,new)
     #[arg(long, value_name = "BASE,NEW", requires = "base")]
     pub names: Option<String>,
+
+    /// With --base: draw every box, from the root (by default a box with nothing changed
+    /// below it draws no children, and the graph starts at the frame holding every change
+    /// when that is under a quarter of the whole)
+    #[arg(long, requires = "base")]
+    pub full: bool,
 }
 
 fn read(p: &std::path::Path) -> anyhow::Result<flame::Pprof> {
@@ -55,7 +61,7 @@ pub fn run(args: &FlamegraphArgs) -> anyhow::Result<i32> {
         }
         None => None,
     };
-    let opts = flame::Opts { sample: args.sample.clone(), width: args.width, title: args.title.clone(), names };
+    let opts = flame::Opts { sample: args.sample.clone(), width: args.width, title: args.title.clone(), names, full: args.full };
     let new = read(&args.profile)?;
     let base = args.base.as_deref().map(read).transpose()?;
     let svg = flame::render(base.as_ref(), &new, &opts)?;

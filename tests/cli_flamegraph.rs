@@ -61,19 +61,24 @@ fn profile_writes_a_flamegraph_with_or_without_pprof() {
     assert!(err.contains("wrote ") && err.contains("fg.svg"), "{err}");
     let svg = std::fs::read_to_string(&fg).unwrap();
     assert!(svg.starts_with("<svg "));
-    assert!(svg.contains("<title>greet</title>"), "titled by the skill");
-    assert!(svg.contains("steering tokens, static view (each file once), estimated"));
+    // Titled by the repo (the `repo` label the writer sets), not by its one skill.
+    let repo_name = r.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(svg.contains(&format!("<title>{repo_name}: steering</title>")), "{}", &svg[..400]);
+    assert!(svg.contains("estimated steering tokens, static view (each file once)"));
     assert!(svg.contains("## Steps"));
     assert!(!r.join("out/fg.pb.gz").exists(), "no pprof file without --pprof");
 
-    // --label works with --flamegraph alone; --flamegraph-* options apply.
-    ok(&profile(r)
-        .args(["--label", "task=hello", "--flamegraph-width", "900", "--flamegraph"])
-        .arg(&fg)
-        .output()
-        .unwrap());
+    // --label works with --flamegraph alone; a `task` label beats the repo name.
+    ok(&profile(r).args(["--label", "task=hello", "--flamegraph"]).arg(&fg).output().unwrap());
     let svg = std::fs::read_to_string(&fg).unwrap();
-    assert!(svg.contains("width=\"900\"") && svg.contains("<title>hello</title>"), "{}", &svg[..300]);
+    assert!(svg.contains("<title>hello</title>"), "{}", &svg[..300]);
+    // The drawing options live on `aptitude flamegraph` only.
+    for flag in ["--flamegraph-sample", "--flamegraph-width", "--flamegraph-title"] {
+        let o = profile(r).arg("--flamegraph").arg(&fg).args([flag, "x"]).output().unwrap();
+        assert!(!o.status.success(), "{flag} is gone");
+    }
+    // `repo` is aptitude's own label.
+    assert!(!profile(r).args(["--label", "repo=x", "--flamegraph"]).arg(&fg).output().unwrap().status.success());
 }
 
 #[test]
@@ -137,4 +142,8 @@ fn flags_need_an_export_and_bad_input_fails() {
     ok(&profile(r).arg("--pprof").arg(&p).output().unwrap());
     let o = bin().arg("flamegraph").arg(&p).args(["--sample", "nope"]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no sample type `nope`"));
+    let o = bin().arg("flamegraph").arg(&p).args(["--sample", "effect"]).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("not additive"));
+    // --full needs a diff.
+    assert!(!bin().arg("flamegraph").arg(&p).arg("--full").output().unwrap().status.success());
 }

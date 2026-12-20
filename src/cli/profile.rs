@@ -77,7 +77,8 @@ pub struct ProfileArgs {
 
     /// Also write a flame graph of the profile as an SVG image: the same stacks as --pprof,
     /// drawn by aptitude with a title, the totals and a footer (version, what is measured,
-    /// session counts), for a PR or a README
+    /// session counts), for a PR or a README; tokens by default (another sample type, width
+    /// or title: draw a --pprof file with `aptitude flamegraph`)
     #[arg(long, value_name = "FILE.svg")]
     pub flamegraph: Option<PathBuf>,
 
@@ -85,19 +86,6 @@ pub struct ProfileArgs {
     /// from the base branch's checkout): width the larger side, colour the change
     #[arg(long, value_name = "PROFILE", requires = "flamegraph")]
     pub flamegraph_base: Option<PathBuf>,
-
-    /// With --flamegraph: the sample type to draw (default tokens; any --pprof type, e.g.
-    /// dispatches, subagent_tokens, actions)
-    #[arg(long, value_name = "TYPE", requires = "flamegraph")]
-    pub flamegraph_sample: Option<String>,
-
-    /// With --flamegraph: image width in px (default 1400)
-    #[arg(long, value_name = "PX", requires = "flamegraph")]
-    pub flamegraph_width: Option<u32>,
-
-    /// With --flamegraph: the title (default: the `task` label, else the test, else the skill)
-    #[arg(long, value_name = "TEXT", requires = "flamegraph")]
-    pub flamegraph_title: Option<String>,
 
     /// Annotate the steering diff since --base REF with what the agent did on each line:
     /// the subagent dispatches and tool calls of the --base-sessions (attributed against
@@ -348,16 +336,6 @@ fn groups(ctx: &Context, sessions: &[Session], overall: &Profile, extra: &BTreeM
         .collect()
 }
 
-/// The `--flamegraph-*` options.
-fn flame_opts(args: &ProfileArgs) -> flame::Opts {
-    flame::Opts {
-        sample: args.flamegraph_sample.clone().unwrap_or_else(|| "tokens".into()),
-        width: args.flamegraph_width.unwrap_or(flame::DEFAULT_WIDTH),
-        title: args.flamegraph_title.clone(),
-        names: None,
-    }
-}
-
 /// Draw `new` (against `base`) to `path` and say so.
 fn write_flame(path: &Path, base: Option<&flame::Pprof>, new: &flame::Pprof, opts: &flame::Opts) -> anyhow::Result<()> {
     std::fs::write(path, flame::render(base, new, opts)?)?;
@@ -383,7 +361,7 @@ fn write_exports(
     let extra = parse_labels(&args.labels)?;
     let gs = groups(ctx, sessions, profile, &extra);
     let main = pprof::bytes_groups(&gs, &inp, comment)?;
-    let fopts = flame_opts(args);
+    let fopts = flame::Opts::default();
     if let Some(out) = &args.pprof {
         std::fs::write(out, &main)?;
         let o = out.display();

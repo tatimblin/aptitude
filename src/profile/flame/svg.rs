@@ -9,7 +9,7 @@
 //! the session counts, the colour key). Labels are monospace, so their width is predictable
 //! and truncation (`…`) never overflows a box.
 
-use super::{Graph, Node};
+use super::{is_marker, Graph, Node, SAME};
 
 const PAD: f64 = 16.0;
 const HEADER: f64 = 64.0;
@@ -22,8 +22,10 @@ const LABEL_PX: f64 = 12.0;
 const CHAR_W: f64 = 7.4;
 /// Boxes narrower than this are not drawn.
 const MIN_W: f64 = 0.6;
-/// A change under this share of the larger side is drawn as unchanged.
-const SAME: f64 = 0.005;
+/// Width, px, an unused-file marker box is pinned to (a merged one widens to fit `∅74`);
+/// all markers together take at most [`MARKER_CAP`] of the width.
+const MARKER_PX: f64 = 10.0;
+const MARKER_CAP: f64 = 0.1;
 
 const SANS: &str = "-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Helvetica,Arial,sans-serif";
 const MONO: &str = "ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace";
@@ -144,6 +146,7 @@ pub enum Kind {
     Reference,
     Item,
     Marker,
+    Unused,
     Model(&'static str),
 }
 
@@ -183,6 +186,7 @@ impl Kind {
             Kind::Reference => (206, 192, 234),
             Kind::Item => (252, 230, 196),
             Kind::Marker => GRAY,
+            Kind::Unused => (250, 249, 245),
             Kind::Model("opus") => (196, 176, 240),
             Kind::Model("sonnet") => (170, 204, 242),
             Kind::Model("haiku") => (178, 222, 178),
@@ -200,45 +204,78 @@ struct Bx<'a> {
     depth: usize,
 }
 
-/// The boxes of the graph, pre-order, with their x and width in px.
+/// `(pinned px, value)` of the unused-file markers under `n`: a marker box is pinned to
+/// [`MARKER_PX`] whatever its value (a merged one, `(not opened: 74 files)`, to fit `∅74`),
+/// so its ancestors widen by that much.
+fn marked_px(n: &Node, diff: bool) -> (f64, f64) {
+    if is_marker(&n.name) {
+        let px = if n.members.is_empty() {
+            MARKER_PX
+        } else {
+            MARKER_PX.max(8.0 + CHAR_W * (1 + n.members.len().to_string().len()) as f64)
+        };
+        return (px, n.span(diff));
+    }
+    n.children.iter().map(|c| marked_px(c, diff)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+/// The boxes of the graph, pre-order, with their x and width in px. A diff draws from the
+/// focused frame ([`Graph::top`]), and with [`Graph::collapse`] a box with no change below
+/// draws no children.
 fn layout(g: &Graph) -> Vec<Bx<'_>> {
     let inner = f64::from(g.width) - 2.0 * PAD;
-    let total = g.root.span(g.diff);
-    let scale = if total > 0.0 { inner / total } else { 0.0 };
+    let top = g.top();
+    let total = top.span(g.diff);
+    // Pinned markers take their px first (at most a tenth of the width); the rest is shared
+    // by value.
+    let (m, mv) = marked_px(top, g.diff);
+    let pinned = m.min(inner * MARKER_CAP);
+    let shrink = if m > 0.0 { pinned / m } else { 0.0 };
+    let rest = total - mv;
+    let scale = if rest > 0.0 { (inner - pinned) / rest } else { 0.0 };
+    let px = |n: &Node| {
+        let (k, kv) = marked_px(n, g.diff);
+        (n.span(g.diff) - kv) * scale + k * shrink
+    };
     let mut out = Vec::new();
-    fn walk<'a>(n: &'a Node, x: f64, depth: usize, g: &Graph, scale: f64, out: &mut Vec<Bx<'a>>) {
-        let w = n.span(g.diff) * scale;
+    fn walk<'a>(n: &'a Node, x: f64, depth: usize, g: &Graph, scale: f64, px: &dyn Fn(&Node) -> f64, out: &mut Vec<Bx<'a>>) {
+        let w = px(n);
         if w < MIN_W && depth > 0 {
             return;
         }
         out.push(Bx { node: n, x, w, depth });
+        if g.collapse && !n.changed_below() {
+            return;
+        }
         let mut cx = x;
         if g.diff {
             // A diff box's own value is drawn first: the larger side's, left of its children.
             cx += n.base_self().max(n.new_self()) * scale;
         }
         for c in &n.children {
-            walk(c, cx, depth + 1, g, scale, out);
-            cx += c.span(g.diff) * scale;
+            walk(c, cx, depth + 1, g, scale, px, out);
+            cx += px(c);
         }
     }
-    walk(&g.root, PAD, 0, g, scale, &mut out);
+    walk(top, PAD, 0, g, scale, &px, &mut out);
     out
 }
 
-/// The value text of a box: `12.3k`; in a diff `1.9k → 1.2k` when changed, the size when not.
+/// The value text of a box: `12.3k`; in a diff `1.9k → 1.2k (−37%)` when changed, `0 → 35`
+/// when on one side only, the size when unchanged. Counts are whole numbers.
 fn value_text(g: &Graph, n: &Node) -> String {
-    if !g.diff {
-        return compact(n.new);
-    }
-    if n.change().abs() < SAME {
-        compact(n.new)
+    let (b, v) = (g.v(n.base), g.v(n.new));
+    if !g.diff || !n.changed() {
+        compact(v)
+    } else if n.base <= 0.0 || n.new <= 0.0 {
+        format!("{} \u{2192} {}", compact(b), compact(v))
     } else {
-        format!("{} \u{2192} {}", compact(n.base), compact(n.new))
+        format!("{} \u{2192} {} ({})", compact(b), compact(v), pct(n.base, n.new))
     }
 }
 
-/// The label of a box `chars` characters wide: name and value, else the name, cut with `…`.
+/// The label of a box `chars` characters wide: name and value; else the name cut with `…`
+/// and the value, when at least 8 characters of the name still fit; else the name, cut.
 pub fn label(name: &str, value: &str, chars: usize) -> String {
     let both = format!("{name}\u{a0}\u{a0}{value}");
     if both.chars().count() <= chars {
@@ -247,10 +284,24 @@ pub fn label(name: &str, value: &str, chars: usize) -> String {
     if chars < 4 {
         return String::new();
     }
+    let room = chars.saturating_sub(value.chars().count() + 2);
+    if room >= 8 {
+        return format!("{}\u{a0}\u{a0}{value}", fit(name, room));
+    }
     fit(name, chars)
 }
 
 fn tooltip(g: &Graph, n: &Node, path: &str) -> String {
+    if !n.members.is_empty() {
+        let mut t = path.to_string();
+        for m in n.members.iter().take(30) {
+            t.push_str(&format!("\n  {m}"));
+        }
+        if n.members.len() > 30 {
+            t.push_str(&format!("\n  \u{2026} {} more", n.members.len() - 30));
+        }
+        return t;
+    }
     let unit = g.unit();
     if g.diff {
         let only = if n.new <= 0.0 {
@@ -263,14 +314,14 @@ fn tooltip(g: &Graph, n: &Node, path: &str) -> String {
         format!(
             "{path}\n{}: {} {unit}\n{}: {} {unit}\nchange: {} ({}){only}",
             g.names.0,
-            full(n.base),
+            full(g.v(n.base)),
             g.names.1,
-            full(n.new),
-            full(n.new - n.base),
+            full(g.v(n.new)),
+            full(g.v(n.new) - g.v(n.base)),
             pct(n.base, n.new)
         )
     } else {
-        format!("{path}\n{} {unit}", full(n.new))
+        format!("{path}\n{} {unit}", full(g.v(n.new)))
     }
 }
 
@@ -279,7 +330,7 @@ pub fn svg(g: &Graph) -> String {
     let boxes = layout(g);
     let depth = boxes.iter().map(|b| b.depth).max().unwrap_or(0);
     let w = f64::from(g.width);
-    let graph_top = HEADER;
+    let graph_top = header_h(g);
     let graph_h = (depth + 1) as f64 * ROW;
     let footer_top = graph_top + graph_h + 12.0;
     let h = footer_top + footer_h(g);
@@ -299,29 +350,76 @@ pub fn svg(g: &Graph) -> String {
     // Header.
     o.push_str(&format!("<text class=\"t\" x=\"{PAD}\" y=\"30\">{}</text>\n", esc(&g.title)));
     o.push_str(&format!("<text class=\"s\" x=\"{PAD}\" y=\"51\">{}</text>\n", esc(&subtitle(g))));
-    // Boxes, with the path of names for tooltips.
-    let mut path: Vec<&str> = Vec::new();
+    if let Some(f) = focus_text(g) {
+        o.push_str(&format!("<text class=\"s\" x=\"{PAD}\" y=\"71\">{}</text>\n", esc(&f)));
+    }
+    // Boxes, with the path of names for tooltips (from the root, when focused).
+    let off = g.focus.len();
+    let mut path: Vec<&str> = std::iter::once("all").chain(g.focus.iter().map(String::as_str)).collect();
     for b in &boxes {
-        path.truncate(b.depth);
-        path.push(&b.node.name);
+        path.truncate(b.depth + off);
+        if b.depth > 0 || off == 0 {
+            path.push(&b.node.name);
+        }
         let y = graph_top + b.depth as f64 * ROW;
-        let fill = if g.diff { diff_fill(b.node) } else { rgb(Kind::of(&b.node.name, b.depth).fill()) };
-        let shown_path = if b.depth == 0 { "all".to_string() } else { path[1..].join(" \u{203a} ") };
+        let marker = b.depth + off > 0 && is_marker(&b.node.name);
+        let fill = if marker {
+            rgb(Kind::Unused.fill())
+        } else if g.diff {
+            diff_fill(b.node)
+        } else {
+            rgb(Kind::of(&b.node.name, b.depth + off).fill())
+        };
+        let shown_path = if path.len() == 1 { "all".to_string() } else { path[1..].join(" \u{203a} ") };
         o.push_str(&format!("<g><title>{}</title>", esc(&tooltip(g, b.node, &shown_path))));
         let bw = (b.w - 1.0).max(0.5);
         o.push_str(&format!(
             "<rect x=\"{:.1}\" y=\"{y:.0}\" width=\"{bw:.1}\" height=\"{BOX}\" rx=\"2\" fill=\"{fill}\"/>",
             b.x
         ));
-        if g.diff && b.depth > 0 && (b.node.base <= 0.0 || b.node.new <= 0.0) {
+        if g.diff && !marker && b.depth + off > 0 && (b.node.base <= 0.0 || b.node.new <= 0.0) {
             o.push_str(&format!(
                 "<rect x=\"{:.1}\" y=\"{y:.0}\" width=\"{bw:.1}\" height=\"{BOX}\" rx=\"2\" fill=\"url(#only)\"/>",
                 b.x
             ));
         }
+        if marker {
+            // Near-white, dotted outline, `∅` (merged: `∅74`) instead of a name.
+            o.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.0}\" rx=\"1.5\" fill=\"none\" stroke=\"#8a877c\" stroke-width=\"1\" stroke-dasharray=\"1.5 1.5\"/>",
+                b.x + 0.5,
+                y + 0.5,
+                (bw - 1.0).max(0.5),
+                BOX - 1.0
+            ));
+            let glyph = if b.node.members.is_empty() { "\u{2205}".to_string() } else { format!("\u{2205}{}", b.node.members.len()) };
+            if b.w >= 6.0 {
+                o.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.0}\" text-anchor=\"middle\" style=\"font-size:{}px;fill:#6b685f;font-family:{MONO}\">{}</text>",
+                    b.x + bw / 2.0,
+                    y + 13.0,
+                    if b.w >= 10.0 { 11 } else { 8 },
+                    esc(&glyph)
+                ));
+            }
+            o.push_str("</g>\n");
+            continue;
+        }
         let chars = ((b.w - 8.0) / CHAR_W).floor().max(0.0) as usize;
-        let value = if b.depth == 0 { root_value(g) } else { value_text(g, b.node) };
-        let text = label(&b.node.name, &value, chars);
+        let only_markers = {
+            let (k, kv) = marked_px(b.node, g.diff);
+            k > 0.0 && kv >= b.node.span(g.diff) - 1e-9
+        };
+        let value = if b.depth == 0 && off == 0 {
+            root_value(g)
+        } else if only_markers {
+            "\u{2205}".to_string()
+        } else {
+            value_text(g, b.node)
+        };
+        // A focused top row says it is not the root: `… › # Sanity Singletons`.
+        let name = if b.depth == 0 && off > 0 { format!("\u{2026} \u{203a} {}", b.node.name) } else { b.node.name.clone() };
+        let text = label(&name, &value, chars);
         if !text.is_empty() {
             o.push_str(&format!("<text class=\"l\" x=\"{:.1}\" y=\"{:.0}\">{}</text>", b.x + 4.0, y + 13.0, esc(&text)));
         }
@@ -332,13 +430,32 @@ pub fn svg(g: &Graph) -> String {
     o
 }
 
+/// Header height: one more line when focused.
+fn header_h(g: &Graph) -> f64 {
+    if g.focus.is_empty() {
+        HEADER
+    } else {
+        HEADER + 20.0
+    }
+}
+
+/// `focus: skill:x › SKILL.md (2.1% of the whole graph)` when the graph starts below the root.
+pub fn focus_text(g: &Graph) -> Option<String> {
+    if g.focus.is_empty() {
+        return None;
+    }
+    let share = g.top().span(g.diff) / g.root.span(g.diff).max(f64::MIN_POSITIVE) * 100.0;
+    let share = if share < 9.95 { format!("{share:.1}") } else { format!("{share:.0}") };
+    Some(format!("focus: {} ({share}% of the whole graph)", g.focus.join(" \u{203a} ")))
+}
+
 /// The root box's value: the total, and for a diff the change.
 fn root_value(g: &Graph) -> String {
     let r = &g.root;
     if g.diff {
-        format!("{} \u{2192} {} ({})", compact(r.base), compact(r.new), pct(r.base, r.new))
+        format!("{} \u{2192} {} ({})", compact(g.v(r.base)), compact(g.v(r.new)), pct(r.base, r.new))
     } else {
-        compact(r.new)
+        compact(g.v(r.new))
     }
 }
 
@@ -351,12 +468,12 @@ pub fn subtitle(g: &Graph) -> String {
             g.names.0,
             g.names.1,
             g.measured(),
-            full(r.base),
-            full(r.new),
+            full(g.v(r.base)),
+            full(g.v(r.new)),
             pct(r.base, r.new)
         )
     } else {
-        format!("{}: {}", g.measured(), full(r.new))
+        format!("{}: {}", g.measured(), full(g.v(r.new)))
     }
 }
 
@@ -394,6 +511,30 @@ impl Key {
 /// The footer's key entries.
 fn keys(g: &Graph) -> Vec<Key> {
     let k = |fill: (u8, u8, u8), hatch: bool, text: String| Key { swatch: Some((rgb(fill), hatch)), text };
+    let mut v = kind_keys(g, &k);
+    // Before the closing sentence: the markers, `∅ never opened: 3 files`.
+    if !g.markers.is_empty() {
+        let n = |b: usize, n: usize| if g.diff && b != n { format!("{b} \u{2192} {n}") } else { n.max(b).to_string() };
+        let parts: Vec<String> = g
+            .markers
+            .iter()
+            .map(|(what, b, c)| {
+                let noun = if what == "invoked" { "skill" } else { "file" };
+                format!("never {what}: {} {noun}{}", n(*b, *c), if (*b).max(*c) == 1 { "" } else { "s" })
+            })
+            .collect();
+        let at = v.len() - 1;
+        v.insert(at, k(Kind::Unused.fill(), false, format!("\u{2205} {}", parts.join(" \u{b7} "))));
+    }
+    // `tokens` is exposure (what entered context), not what it cost while it stayed there.
+    if g.sample == "tokens" && g.has_weighted_cost && (g.sessions.0.is_some() || g.sessions.1.is_some()) {
+        v.push(Key { swatch: None, text: "Exposure, not residency: --sample weighted_cost for the cost in context.".into() });
+    }
+    v
+}
+
+/// The colour key proper, ending in a sentence on width.
+fn kind_keys(g: &Graph, k: &dyn Fn((u8, u8, u8), bool, String) -> Key) -> Vec<Key> {
     if g.diff {
         let (b, n) = (&g.names.0, &g.names.1);
         let unit = g.unit();
@@ -460,7 +601,7 @@ fn footer(g: &Graph, o: &mut String, top: f64, w: f64) {
     let x = PAD + sans_w(&brand, 13.0) + 14.0;
     o.push_str(&format!(
         "<text class=\"f\" x=\"{x:.0}\" y=\"{y1:.0}\">{}</text>\n",
-        esc(&if g.sessions == (None, None) {
+        esc(&if g.sessions == (None, None) || (g.counts && !g.diff) {
             g.measured()
         } else {
             format!("{} \u{b7} {}", g.measured(), sessions_text(g))

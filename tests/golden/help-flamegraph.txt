@@ -13,6 +13,7 @@ Options:
   -o, --output <FILE.svg>  Write the SVG here (default: stdout)
       --sample <TYPE>      Sample type to draw: tokens (default), or any other type in the profile [default: tokens]
       --width <PX>         Image width in px [default: 1400]
-      --title <TEXT>       Title (default: the `task` label, else the test, else the skill)
+      --title <TEXT>       Title (default: the `task` label, else the test, else `<repo>: steering`)
       --names <BASE,NEW>   With --base: the two sides' names, BASE,NEW (default: the `variant` label or the first label whose value differs, else base,new)
+      --full               With --base: draw every box, from the root (by default a box with nothing changed below it draws no children, and the graph starts at the frame holding every change when that is under a quarter of the whole)
   -h, --help               Print help

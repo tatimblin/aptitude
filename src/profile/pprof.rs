@@ -91,6 +91,25 @@ pub const SAMPLE_TYPES: [(&str, &str); N] = [
     ("dispatches", "count"),
 ];
 
+/// What each sample type measures, by index: written to the profile as one
+/// `measure:<type>=<wording>` comment each, so a renderer captions the values without
+/// guessing from the type's name.
+pub const MEASURES: [&str; N] = [
+    "estimated steering tokens",
+    "skill invocations",
+    "skill file opens",
+    "steering loads",
+    "tool calls traced to a steering line",
+    "denied tool calls traced to a steering line",
+    "errored tool calls traced to a steering line",
+    "steering line reads (per line, so a long item reads hotter)",
+    "tool calls approved at a permission prompt",
+    "estimated weighted cost of steering in context (input-token equivalents)",
+    "pass-rate gap with an item removed (points; not additive)",
+    "raw tokens of dispatched subagents",
+    "subagent dispatches",
+];
+
 /// Group label keys, in the order they are attached (and the values of `--pprof-split`).
 pub const LABEL_KEYS: [&str; 5] = ["origin", "test", "arm", "model", "steering_hash"];
 
@@ -207,10 +226,13 @@ impl Builder {
         self.samples.push((leaf_first, values, labels));
     }
 
-    /// The encoded (uncompressed) `Profile` message.
+    /// The encoded (uncompressed) `Profile` message: `comment`, then a
+    /// `measure:<type>=<wording>` comment per sample type ([`MEASURES`]).
     pub fn encode(&mut self, comment: &str, time_nanos: i64) -> Vec<u8> {
         let st: Vec<(i64, i64)> = SAMPLE_TYPES.iter().map(|(t, u)| (self.s(t), self.s(u))).collect();
         let comment_idx = self.s(comment);
+        let measure_idx: Vec<i64> =
+            SAMPLE_TYPES.iter().zip(MEASURES).map(|((t, _), w)| self.s(&format!("measure:{t}={w}"))).collect();
         let default_type = self.s("tokens");
         let mapping_file = self.s("aptitude-steering");
         let mut out = Vec::new();
@@ -274,6 +296,9 @@ impl Builder {
             field_varint(&mut out, 9, time_nanos as u64);
         }
         field_varint(&mut out, 13, comment_idx as u64);
+        for m in measure_idx {
+            field_varint(&mut out, 13, m as u64);
+        }
         field_varint(&mut out, 14, default_type as u64);
         out
     }
@@ -868,6 +893,8 @@ pub struct Inputs<'a> {
     pub ledger: &'a [RunRecord],
     /// `steering.chars_per_token`.
     pub cpt: f64,
+    /// The repo's directory name: a `repo` label on every sample (a codebase profile's title).
+    pub repo: Option<&'a str>,
 }
 
 /// State across groups.
@@ -1234,10 +1261,17 @@ pub fn build_groups(groups: &[Group], inp: &Inputs) -> Builder {
         static_loaded_done: false,
         markers: Markers::default(),
     };
-    // `--label` pairs are the same on every group: put them on every sample, the unlabeled
-    // ones (markers, effect) included, so `-tagroot` / `-tagfocus` see the whole file.
-    if let Some(l) = groups.iter().find_map(|g| g.labels.as_ref()) {
-        let extra: Vec<(String, String)> = l.extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    // `--label` pairs and `repo` are the same on every group: put them on every sample, the
+    // unlabeled ones (markers, effect) included, so `-tagroot` / `-tagfocus` see the whole file.
+    let mut extra: Vec<(String, String)> = groups
+        .iter()
+        .find_map(|g| g.labels.as_ref())
+        .map(|l| l.extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    if let Some(r) = inp.repo {
+        extra.push(("repo".into(), r.to_string()));
+    }
+    if !extra.is_empty() {
         b.set_extra(&extra);
     }
     for g in groups {
@@ -1248,9 +1282,9 @@ pub fn build_groups(groups: &[Group], inp: &Inputs) -> Builder {
     b
 }
 
-/// Build the (unlabeled, effect-free) pprof profile for `p`.
-pub fn build(p: &Profile, model: &SteeringModel, skills: &[SkillDir], cpt: f64) -> Builder {
-    let inp = Inputs { model, skills, ledger: &[], cpt };
+/// Build the (unlabeled but for `repo`, effect-free) pprof profile for `p`.
+pub fn build(p: &Profile, model: &SteeringModel, skills: &[SkillDir], cpt: f64, repo: Option<&str>) -> Builder {
+    let inp = Inputs { model, skills, ledger: &[], cpt, repo };
     build_groups(&[Group::unlabeled(p.clone())], &inp)
 }
 
@@ -1283,9 +1317,9 @@ pub fn finish(b: &mut Builder, comment: &str) -> anyhow::Result<Vec<u8>> {
     Ok(gz.finish()?)
 }
 
-/// The gzipped profile bytes for `p` (unlabeled).
-pub fn bytes(p: &Profile, model: &SteeringModel, skills: &[SkillDir], cpt: f64) -> anyhow::Result<Vec<u8>> {
-    finish(&mut build(p, model, skills, cpt), &comment(p, None))
+/// The gzipped profile bytes for `p` (unlabeled but for `repo`).
+pub fn bytes(p: &Profile, model: &SteeringModel, skills: &[SkillDir], cpt: f64, repo: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    finish(&mut build(p, model, skills, cpt, repo), &comment(p, None))
 }
 
 /// The gzipped profile bytes of `groups`.
@@ -1305,14 +1339,15 @@ pub fn sibling(out: &Path, suffix: &str) -> PathBuf {
 }
 
 /// A label value made safe for a file name.
-fn file_safe(v: &str) -> String {
+pub fn file_safe(v: &str) -> String {
     let s: String = v.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
     s.trim_matches('_').chars().take(60).collect()
 }
 
-/// Write one profile per value of group label `key` next to `out`
-/// (`<stem>.<key>-<value>.pb.gz`; groups without it: `none`). Effects are not split.
-pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+/// One profile per value of group label `key` (groups without it: `none`), as
+/// `(value, gzipped bytes)`, each with its own comment and session count. Effects are not
+/// split.
+pub fn split(groups: Vec<Group>, inp: &Inputs, key: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     let known = LABEL_KEYS.contains(&key) || groups.iter().any(|g| g.labels.as_ref().is_some_and(|l| l.extra.contains_key(key)));
     anyhow::ensure!(known, "--pprof-split: unknown label `{key}` (one of {}, or a --label key)", LABEL_KEYS.join(", "));
     let mut by: BTreeMap<String, Vec<Group>> = BTreeMap::new();
@@ -1320,12 +1355,27 @@ pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> a
         let v = g.labels.as_ref().and_then(|l| label_value(l, key)).unwrap_or_else(|| "none".into());
         by.entry(v).or_default().push(g);
     }
-    let no_ledger = Inputs { model: inp.model, skills: inp.skills, ledger: &[], cpt: inp.cpt };
-    let mut written = Vec::new();
+    let no_ledger = Inputs { ledger: &[], ..*inp };
+    let mut out = Vec::new();
     for (v, gs) in by {
+        let sessions: u64 = gs.iter().map(|g| g.profile.sessions.total as u64).sum();
+        let comment = format!(
+            "aptitude {} profile: {key}={v}; {sessions} session{}; tokens are estimates",
+            env!("CARGO_PKG_VERSION"),
+            if sessions == 1 { "" } else { "s" }
+        );
+        out.push((v, bytes_groups(&gs, &no_ledger, &comment)?));
+    }
+    Ok(out)
+}
+
+/// Write one profile per value of group label `key` next to `out`
+/// (`<stem>.<key>-<value>.pb.gz`; groups without it: `none`); see [`split`].
+pub fn write_split(groups: Vec<Group>, inp: &Inputs, key: &str, out: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let mut written = Vec::new();
+    for (v, bytes) in split(groups, inp, key)? {
         let path = sibling(out, &format!("{key}-{}", file_safe(&v)));
-        let comment = format!("aptitude {} profile: {key}={v}; tokens are estimates", env!("CARGO_PKG_VERSION"));
-        std::fs::write(&path, bytes_groups(&gs, &no_ledger, &comment)?)?;
+        std::fs::write(&path, bytes)?;
         written.push((v, path));
     }
     Ok(written)
@@ -1522,7 +1572,7 @@ mod tests {
     #[test]
     fn line_spread_sums_to_item_tokens() {
         let f = fx();
-        let (types, samples) = decode(&bytes(&f.p, &f.model, &f.skills, 4.0).unwrap());
+        let (types, samples) = decode(&bytes(&f.p, &f.model, &f.skills, 4.0, None).unwrap());
         assert_eq!(types.len(), N);
         for it in f.model.items.iter().filter(|i| i.kind != ItemKind::Frontmatter) {
             let file = it.source.to_string_lossy();
@@ -1555,7 +1605,7 @@ mod tests {
         let a_tokens = item_tokens(&f.model, "skills/foo/references/a.md");
         let mut attrib = Attribution::default();
         attrib.edges.insert(("skills/foo/SKILL.md".into(), 9, "skills/foo/references/a.md".into()), 2);
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let g = Group { labels: Some(labels("as_is")), profile: p, attrib };
         let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         let a: Vec<&Sample> = s.iter().filter(|x| x.0.iter().any(|f| f.1 == "skills/foo/references/a.md")).collect();
@@ -1590,7 +1640,7 @@ mod tests {
         attrib.lines.insert(("skills/foo/SKILL.md".into(), 13, "main".into()), hit);
         attrib.lines.insert(("CLAUDE.md".into(), 4, "subagent".into()), LineHits { reads: 2, ..Default::default() });
         attrib.residency.insert("CLAUDE.md".into(), Residency { loads: 2, weighted: 37 });
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let g = Group { labels: Some(labels("as_is")), profile: p, attrib };
         let (types, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         assert_eq!(&types[4..], ["actions", "denials", "errors", "reads", "prompts", "weighted_cost", "effect", "subagent_tokens", "dispatches"]);
@@ -1619,7 +1669,7 @@ mod tests {
         let old = Held::Mapped { lines: [1, 2, 3].into_iter().collect(), removed: vec![(Some(1), "gone line".into())] };
         let mut attrib = Attribution::default();
         attrib.held.insert((a.into(), Entry::Read), HeldTally { versions: vec![(old, 2), (Held::Current, 1)] });
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib };
         let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         let at = |line: i64| -> i64 {
@@ -1646,7 +1696,7 @@ mod tests {
         let denied = LineHits { actions: 2, denials: 2, ..Default::default() };
         attrib.off_lines.insert((md.clone(), OffLine::Removed(Some(11)), "main".into()), denied);
         attrib.off_lines.insert((md.clone(), OffLine::Older, "main".into()), LineHits { actions: 1, ..Default::default() });
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib };
         let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         let r = s.iter().find(|x| x.1[DENIALS] > 0).unwrap();
@@ -1671,7 +1721,7 @@ mod tests {
         attrib.dispatches.insert(("skills/foo/references/a.md".into(), DispatchAt::File), tally(&[("(inherit)", "claude-opus-5-5", "", 70)]));
         attrib.dispatches.insert(("skills/foo/references/a.md".into(), DispatchAt::Line(4)), tally(&[("claude-haiku-5-5", "claude-haiku-5-5", "", 44)]));
         attrib.dispatches_unattributed = tally(&[("haiku", "claude-haiku-5-5", "", 9)]);
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let plain = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib: Attribution::default() };
         let g = Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib };
         let (_, before) = decode(&bytes_groups(&[plain], &inp, "t").unwrap());
@@ -1824,7 +1874,7 @@ mod tests {
         let f = fx();
         let mut l = labels("as_is");
         l.extra.insert("variant".into(), "before".into());
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let g = Group { labels: Some(l.clone()), profile: measured(f.p.clone()), attrib: Attribution::default() };
         let (_, s) = decode(&bytes_groups(&[g], &inp, "t").unwrap());
         assert!(!s.is_empty());
@@ -1882,7 +1932,7 @@ mod tests {
         let e = effects(&ledger);
         let mine = e.iter().find(|x| x.item_id == item).unwrap();
         assert_eq!((mine.points, mine.n, mine.n_as_is), (25, 2, 4));
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &ledger, cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &ledger, cpt: 4.0, repo: None };
         let (_, s) = decode(&bytes_groups(&[Group::unlabeled(f.p.clone())], &inp, "t").unwrap());
         let on: Vec<&Sample> = s.iter().filter(|x| x.1[EFFECT] != 0).collect();
         assert_eq!(on.len(), 1, "only tested items that exist");
@@ -1895,7 +1945,7 @@ mod tests {
     #[test]
     fn split_writes_one_file_per_label_value() {
         let f = fx();
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let gs: Vec<Group> = ["as_is", "without_context", "variant"]
             .iter()
             .map(|a| Group { labels: Some(labels(a)), profile: measured(f.p.clone()), attrib: Attribution::default() })
@@ -1938,7 +1988,7 @@ mod tests {
         assert_eq!(shield("api/v2/x and v1. /v/x"), "api\u{2215}v2/x and v1\u{2024} /v/x");
         assert_eq!(plain(&shield("→ references/x.md")), "→ references/x.md");
         let f = fx();
-        let gz = bytes(&f.p, &f.model, &f.skills, 4.0).unwrap();
+        let gz = bytes(&f.p, &f.model, &f.skills, 4.0, None).unwrap();
         let names = raw_names(&gz);
         assert!(names.iter().any(|n| n == "skills/foo/SKILL\u{2024}md"), "{names:?}");
         assert!(names.iter().all(|n| !n.contains('.') && !n.contains("::")), "{names:?}");
@@ -1965,7 +2015,7 @@ mod tests {
     #[test]
     fn unused_markers_once_per_profile_and_only_when_unused_everywhere() {
         let f = fx();
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         // scripts/run.py has no row: never opened, in every group.
         let gs: Vec<Group> = ["as_is", "without_context", "variant"]
             .iter()
@@ -2017,7 +2067,7 @@ mod tests {
         let mut attrib = Attribution::default();
         attrib.lines.insert(("CLAUDE.md".into(), 3, "main".into()), LineHits { reads: 5, ..Default::default() });
         let gs = vec![Group { labels: Some(labels("as_is")), profile: measured(f.p.clone()), attrib }];
-        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0 };
+        let inp = Inputs { model: &f.model, skills: &f.skills, ledger: &[], cpt: 4.0, repo: None };
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("p.pb.gz");
         std::fs::write(&out, bytes_groups(&gs, &inp, "t").unwrap()).unwrap();

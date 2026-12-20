@@ -31,7 +31,11 @@ enum Commands {
 
     /// What does my steering cost, and what does the agent use? (session logs)
     #[cfg(feature = "yaml")]
-    Profile(ProfileArgs),
+    Profile(Box<ProfileArgs>),
+
+    /// Draw a pprof profile (`profile --pprof`), or the diff of two, as an SVG flame graph
+    #[cfg(feature = "yaml")]
+    Flamegraph(cli::flamegraph::FlamegraphArgs),
 
     /// Analyze an existing session log against a test (no execution)
     #[cfg(feature = "yaml")]
@@ -80,6 +84,8 @@ fn main() -> Result<()> {
         Commands::Run(args) => exit_with(cli::run::run(&args)?),
         #[cfg(feature = "yaml")]
         Commands::Profile(args) => exit_with(cli::profile::run(&args)?),
+        #[cfg(feature = "yaml")]
+        Commands::Flamegraph(args) => exit_with(cli::flamegraph::run(&args)?),
         #[cfg(feature = "yaml")]
         Commands::Analyze { test, session, agent } => {
             let agent_type = parse_agent_type(agent.as_deref())?;

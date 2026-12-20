@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+- `profile --flamegraph out.svg`: the profile's flame graph as an SVG image, drawn by aptitude (no Go, browser or network), for a PR or a README. A header with the title and the totals; values in the boxes (a name too long is cut with `…` and keeps its value when 8 characters of it fit), `<title>` tooltips; a footer band with `aptitude vX.Y.Z`, what is measured (`estimated steering tokens per session`), the session counts per side and the colour key. Values are per session when the profile states its session count. `--flamegraph-base <profile.pb.gz>` draws the diff against a profile written earlier (e.g. by `--pprof` in the base branch's checkout): a box is as wide as the larger of its two sides (unchanged text once, removed and added text both visible, unlike pprof's base + new), coloured blue for fewer, orange for more, gray for unchanged, hatched when on one side only. With `--pprof-base` it also writes `<stem>.static.svg` (the static diff), with `--pprof-split` one image per value and the diffs worth drawing (`arm` pairs with `as_is`, or a label with exactly two values). `--label`, `--pprof-base` and `--pprof-split` now work with `--flamegraph` alone. It draws `tokens`; other sample types, widths and titles are `aptitude flamegraph`'s. See `docs/profile.md`.
+  - Diffs show the change: a changed box reads `5.27k → 4.98k (−5.6%)`, a box on one side `0 → 35`; a box with nothing changed below it draws no children; and when the deepest frame holding every change is under a quarter of the whole, the graph starts there, with a header line `focus: skill:x › SKILL.md (3.7% of the whole graph)` and the top row marked `… › `.
+  - Title: the `task` label, else the test both sides share, else `<repo>: steering` (from the new `repo` label), else the skills when `skill:` frames are at least half the graph, else `steering`.
+  - Counts (`actions`, `dispatches`, ...) are whole totals, never `0.2` per session; a count diff whose sides ran different session counts scales the base to the new side's and says so.
+  - Unused-file markers are pinned to a readable width with a `∅` and a dotted outline; sibling marker subtrees merge into one `(not opened: 74 files)` box showing `∅74`; the footer counts them (`∅ never opened: 74 files`).
+  - `tokens` with sessions adds a footer line pointing at `--sample weighted_cost` for the cost while in context.
+- `aptitude flamegraph <profile.pb.gz> [--base <profile.pb.gz>]`: the same image from existing pprof files, with `--sample TYPE`, `--width PX`, `--title TEXT`, `--names BASE,NEW` to name the sides (default: the `variant` label, or the first label that differs) and `--full` to draw every box of a diff from the root. It refuses `effect` (a pass-rate gap is not additive across frames; see `run --stats`).
+
+### Changed
+- `--pprof-split` files' comments now carry their session count (`arm=as_is; 6 sessions`).
+- `--pprof` files say what each sample type measures, in one comment per type (`measure:tokens=estimated steering tokens`, `go tool pprof -comments`); the flame graph captions its values from them, and from `<type> (<unit>)` for a profile without them.
+- `--pprof` samples carry a `repo` label (the repo's directory name), the static view and markers included. `--label repo=…` is refused.
+
 ### Fixed
 - `profile` with session logs missed skill files read through Bash when the command did not name the file literally: `R=skills/foo/references; cat $R/x.md`, `cd references && for f in *.md; do cat "$f"; done`. Such reads were not counted as opens, so pprof's `tokens` undercounted reference files (in one eval, 1.4k reference tokens per run measured against 6.9k actually read). A Bash result that shows most of a markdown skill file (at least half of its distinct lines of 16 or more characters, and at least 3) now counts as a read of it, beside the reader commands with a literal path. A grep hit or a few lines shown that way do not count. Only the hashes of the output's lines are kept.
 

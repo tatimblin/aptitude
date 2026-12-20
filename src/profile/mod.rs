@@ -12,6 +12,7 @@ pub mod annotate;
 pub mod attrib;
 pub mod collect;
 pub mod findings;
+pub mod flame;
 pub mod measure;
 pub mod pprof;
 pub mod render;

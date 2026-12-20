@@ -31,7 +31,7 @@ cargo build --no-default-features --features yaml   # yaml only, no Kiro
 
 ## CLI Usage
 
-The `aptitude` binary has three verbs (lint / run / profile) plus three helpers:
+The `aptitude` binary has three verbs (lint / run / profile) plus four helpers:
 
 ```bash
 # lint: is my steering broken? (static; --base <ref> adds the diff rules)
@@ -62,6 +62,12 @@ cargo run -- profile [path] [--runs | --sessions <glob>] [--since <d>] [--files]
 #     [--pprof-split <label>]        + one file per value of origin|test|arm|model|steering_hash
 #   [--base <ref> --annotate[=text|md|svg] [--base-sessions <glob>] [--json]]   steering diff since ref,
 #                                    each line with the dispatches + tool calls before (base sessions) vs after
+#   [--flamegraph <out.svg>]         SVG flame graph of the same stacks (footer: version, measure, sessions)
+#     [--flamegraph-base <p.pb.gz>]  diff against an earlier --pprof file (tokens; other types: aptitude flamegraph)
+#                                    (--label, --pprof-base, --pprof-split also apply: <stem>.static.svg, <stem>.<label>-<v>.svg)
+
+# Draw an existing pprof profile, or the diff of two, as SVG (no repo or logs read)
+cargo run -- flamegraph <new.pb.gz> [--base <base.pb.gz>] [-o out.svg] [--sample T] [--width PX] [--title T] [--names A,B] [--full]
 
 # Version
 cargo run -- --version
@@ -95,7 +101,7 @@ assertions are written against canonical names regardless of which agent produce
 
 ### Top-level modules (`src/`)
 
-- **main.rs** — CLI entry point (`clap`). Dispatches `lint`/`run`/`analyze`/`profile` to `cli/`, sets
+- **main.rs** — CLI entry point (`clap`). Dispatches `lint`/`run`/`analyze`/`profile`/`flamegraph` to `cli/`, sets
   exit codes, and holds the small `log` and `agents` commands. No test logic.
 - **lib.rs** — Library crate root; re-exports the public API (fluent API, agents, prompt
   builder, review, streaming, YAML, `execute_test`, workspace, reports).
@@ -192,8 +198,14 @@ assertions are written against canonical names regardless of which agent produce
   the pprof export (session groups by `attrib::Labels`, line-spread tokens, reference edges,
   hot lines/reads/residency from `attrib.rs`, `effect` from the ledger's item variants; frame
   names shielded from pprof's symbol shortening). With logs, text/JSON/pprof comment report
-  the hot-line share (traced / ties / no match).
-- **cli/** — `lint`, `profile`, `run.rs` (`run` and `analyze`: `RunArgs` → `RunOptions`, test/trigger
+  the hot-line share (traced / ties / no match). `flame/` draws pprof as an SVG flame graph
+  (`--flamegraph`, `aptitude flamegraph`): `decode.rs` reads any pprof file, `mod.rs` merges
+  one or two profiles into a per-session tree (diff width = larger side, colour = change;
+  counts stay whole totals; marker subtrees merge; diff focus on the change; captions from the
+  profile's `measure:<type>=` comments; refuses `effect`), `svg.rs` lays it out with header,
+  in-box values, pinned `∅` markers and a footer band. The pprof writer emits those
+  `measure:` comments and a `repo` label on every sample.
+- **cli/** — `lint`, `profile`, `flamegraph` (draws existing pprof files), `run.rs` (`run` and `analyze`: `RunArgs` → `RunOptions`, test/trigger
   selection, `TestReport` rendering as text or `--json`; the steering modes it calls live in `run/`), `hook.rs` (settings merge for `--install-hook`), the PostToolUse hook (`lint_hook.rs`: pre-edit baseline from
   `originalFile`, never runs script rules, exits 0 on any error).
 

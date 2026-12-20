@@ -8,12 +8,13 @@ use crate::profile::measure::{self, Context};
 use crate::profile::findings::{self, Findings};
 use crate::profile::render::{self, ChargedText, HotLines};
 use crate::profile::session::Session;
-use crate::profile::{annotate, attrib, attrib::Labels, collect::Gathered, pprof, Profile};
+use crate::profile::{annotate, attrib, attrib::Labels, collect::Gathered, flame, pprof, Profile};
 use std::collections::BTreeMap;
 use crate::steering;
 
 /// Arguments of `aptitude profile`.
 #[derive(clap::Args, Debug, Clone, Default)]
+#[command(group(clap::ArgGroup::new("export").multiple(true).args(["pprof", "flamegraph"])))]
 pub struct ProfileArgs {
     /// Repo root (default: the enclosing git repo, else the current directory)
     pub path: Option<PathBuf>,
@@ -56,21 +57,35 @@ pub struct ProfileArgs {
 
     /// With --pprof: also write the static profile of the steering at git REF
     /// (`<stem>.base.pb.gz`) and of the working tree (`<stem>.static.pb.gz`), for
-    /// `go tool pprof -diff_base`
-    #[arg(long, value_name = "REF", requires = "pprof")]
+    /// `go tool pprof -diff_base`; with --flamegraph, their diff as `<stem>.static.svg`
+    #[arg(long, value_name = "REF", requires = "export")]
     pub pprof_base: Option<String>,
 
     /// With --pprof: also write one profile per value of this session label
     /// (origin, test, arm, model, steering_hash, or a --label key) as
-    /// `<stem>.<label>-<value>.pb.gz`
-    #[arg(long, value_name = "LABEL", requires = "pprof")]
+    /// `<stem>.<label>-<value>.pb.gz`; with --flamegraph, one image per value
+    /// (`<stem>.<label>-<value>.svg`) and the diffs worth drawing (`<stem>.<label>-<a>-vs-<b>.svg`)
+    #[arg(long, value_name = "LABEL", requires = "export")]
     pub pprof_split: Option<String>,
 
-    /// With --pprof: a string label on every sample (repeatable), e.g. `--label variant=before`;
-    /// tell two profiles apart once merged (`go tool pprof -tagroot=variant A.pb.gz B.pb.gz`).
-    /// Keys aptitude sets itself (origin, test, arm, model, ...) are refused
-    #[arg(long = "label", value_name = "KEY=VALUE", requires = "pprof")]
+    /// With --pprof or --flamegraph: a string label on every sample (repeatable), e.g.
+    /// `--label variant=before`; tell two profiles apart once merged (`go tool pprof
+    /// -tagroot=variant A.pb.gz B.pb.gz`); `variant` and `task` also name a flame graph's
+    /// sides and title. Keys aptitude sets itself (origin, test, arm, model, ...) are refused
+    #[arg(long = "label", value_name = "KEY=VALUE", requires = "export")]
     pub labels: Vec<String>,
+
+    /// Also write a flame graph of the profile as an SVG image: the same stacks as --pprof,
+    /// drawn by aptitude with a title, the totals and a footer (version, what is measured,
+    /// session counts), for a PR or a README; tokens by default (another sample type, width
+    /// or title: draw a --pprof file with `aptitude flamegraph`)
+    #[arg(long, value_name = "FILE.svg")]
+    pub flamegraph: Option<PathBuf>,
+
+    /// With --flamegraph: draw the diff against this pprof profile (one --pprof wrote, e.g.
+    /// from the base branch's checkout): width the larger side, colour the change
+    #[arg(long, value_name = "PROFILE", requires = "flamegraph")]
+    pub flamegraph_base: Option<PathBuf>,
 
     /// Annotate the steering diff since --base REF with what the agent did on each line:
     /// the subagent dispatches and tool calls of the --base-sessions (attributed against
@@ -180,12 +195,12 @@ pub fn run(args: &ProfileArgs) -> anyhow::Result<i32> {
     let hot = attribution.as_ref().map(HotLines::of);
     let charged = attribution.as_ref().map(ChargedText::of);
     let found: Option<Findings> = attribution.as_ref().map(|a| findings::build(&ctx, &profile, a));
-    if let Some(out) = &args.pprof {
+    if args.pprof.is_some() || args.flamegraph.is_some() {
         let comment = match &charged {
             Some(c) => format!("{}; steering text entering context: {}", pprof::comment(&profile, hot.as_ref()), c.summary()),
             None => pprof::comment(&profile, hot.as_ref()),
         };
-        write_pprof(args, &ctx, &sessions, &profile, &comment, found.as_ref(), scfg.chars_per_token, &scfg, out)?;
+        write_exports(args, &ctx, &sessions, &profile, &comment, found.as_ref(), scfg.chars_per_token, &scfg)?;
     }
     let dispatches = attribution.as_ref().and_then(|a| render::Dispatches::of(a, &root, &skills));
     if args.json {
@@ -252,7 +267,7 @@ fn annotation(
 }
 
 /// Label keys `--label` may not set: the group labels and the sample labels aptitude sets.
-const RESERVED_LABELS: [&str; 11] = [
+const RESERVED_LABELS: [&str; 12] = [
     "origin",
     "test",
     "arm",
@@ -264,6 +279,7 @@ const RESERVED_LABELS: [&str; 11] = [
     "subagent_type",
     "n",
     "n_as_is",
+    "repo",
 ];
 
 /// The `--label key=value` pairs. Keys are letters, digits, `_` and `-`, not a key aptitude
@@ -320,9 +336,17 @@ fn groups(ctx: &Context, sessions: &[Session], overall: &Profile, extra: &BTreeM
         .collect()
 }
 
-/// `--pprof` (with `--pprof-base` / `--pprof-split`): write the files and print how to open them.
+/// Draw `new` (against `base`) to `path` and say so.
+fn write_flame(path: &Path, base: Option<&flame::Pprof>, new: &flame::Pprof, opts: &flame::Opts) -> anyhow::Result<()> {
+    std::fs::write(path, flame::render(base, new, opts)?)?;
+    eprintln!("wrote {}", path.display());
+    Ok(())
+}
+
+/// `--pprof` / `--flamegraph` (with `--pprof-base` / `--pprof-split`): write the files and
+/// print how to open them.
 #[allow(clippy::too_many_arguments)]
-fn write_pprof(
+fn write_exports(
     args: &ProfileArgs,
     ctx: &Context,
     sessions: &[Session],
@@ -331,63 +355,119 @@ fn write_pprof(
     found: Option<&Findings>,
     cpt: f64,
     scfg: &steering::SteeringConfig,
-    out: &Path,
 ) -> anyhow::Result<()> {
-    let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt };
+    let repo = ctx.root.file_name().map(|n| n.to_string_lossy().into_owned());
+    let inp = pprof::Inputs { model: ctx.model, skills: ctx.skills, ledger: ctx.ledger, cpt, repo: repo.as_deref() };
     let extra = parse_labels(&args.labels)?;
     let gs = groups(ctx, sessions, profile, &extra);
-    std::fs::write(out, pprof::bytes_groups(&gs, &inp, comment)?)?;
-    let o = out.display();
-    eprintln!("wrote {o}; from the repo root:");
-    eprintln!("  go tool pprof -http=: {o}");
-    if gs.iter().any(|g| !g.attrib.dispatch_calls.is_empty()) {
-        // The behavior view: dispatches per line, coloured by model; with --label, two arms
-        // side by side.
-        match extra.keys().next() {
-            Some(k) => eprintln!("  go tool pprof -http=: -sample_index=dispatches -tagroot={k} {o} OTHER.pb.gz"),
-            None => eprintln!("  go tool pprof -http=: -sample_index=dispatches {o}"),
+    let main = pprof::bytes_groups(&gs, &inp, comment)?;
+    let fopts = flame::Opts::default();
+    if let Some(out) = &args.pprof {
+        std::fs::write(out, &main)?;
+        let o = out.display();
+        eprintln!("wrote {o}; from the repo root:");
+        eprintln!("  go tool pprof -http=: {o}");
+        if gs.iter().any(|g| !g.attrib.dispatch_calls.is_empty()) {
+            // The behavior view: dispatches per line, coloured by model; with --label, two arms
+            // side by side.
+            match extra.keys().next() {
+                Some(k) => eprintln!("  go tool pprof -http=: -sample_index=dispatches -tagroot={k} {o} OTHER.pb.gz"),
+                None => eprintln!("  go tool pprof -http=: -sample_index=dispatches {o}"),
+            }
         }
+        let none = Findings::default();
+        eprintln!("  {}", findings::pprof_hint(found.unwrap_or(&none), out));
     }
-    let none = Findings::default();
-    eprintln!("  {}", findings::pprof_hint(found.unwrap_or(&none), out));
+    if let Some(fg) = &args.flamegraph {
+        let new = flame::decode(&main)?;
+        let base = match &args.flamegraph_base {
+            Some(p) => Some(
+                flame::decode(&std::fs::read(p).map_err(|e| anyhow::anyhow!("--flamegraph-base {}: {e}", p.display()))?)
+                    .map_err(|e| anyhow::anyhow!("--flamegraph-base {}: {e}", p.display()))?,
+            ),
+            None => None,
+        };
+        write_flame(fg, base.as_ref(), &new, &fopts)?;
+    }
 
     if let Some(rev) = &args.pprof_base {
         let (tree, base_model) = crate::lint::diff::build_base(ctx.root, rev, scfg)?;
         let base_skills = steering::discover::skills(&tree.root).unwrap_or_default();
         let base_ctx = Context { root: &tree.root, model: &base_model, skills: &base_skills, ledger: &[] };
         let base_profile = measure::measure(&base_ctx, &[], Gathered::default());
-        let base_path = pprof::sibling(out, "base");
         let comment = format!("aptitude static profile at {rev} ({}); tokens are estimates", &tree.sha[..tree.sha.len().min(12)]);
-        let mut bb = pprof::build(&base_profile, &base_model, &base_skills, cpt);
-        std::fs::write(&base_path, pprof::finish(&mut bb, &comment)?)?;
+        let mut bb = pprof::build(&base_profile, &base_model, &base_skills, cpt, repo.as_deref());
+        let base_bytes = pprof::finish(&mut bb, &comment)?;
         let head_ctx = Context { root: ctx.root, model: ctx.model, skills: ctx.skills, ledger: &[] };
         let head_profile = measure::measure(&head_ctx, &[], Gathered::default());
-        let head_path = pprof::sibling(out, "static");
-        std::fs::write(&head_path, pprof::bytes(&head_profile, ctx.model, ctx.skills, cpt)?)?;
-        let (b, h) = (base_path.display(), head_path.display());
-        eprintln!("wrote {b} (static, {rev}) and {h} (static, working tree):");
-        eprintln!("  go tool pprof -http=: -diff_base {b} {h}");
-        eprintln!("  go tool pprof -top -diff_base {b} {h}");
+        let head_bytes = pprof::bytes(&head_profile, ctx.model, ctx.skills, cpt, repo.as_deref())?;
+        if let Some(out) = &args.pprof {
+            let base_path = pprof::sibling(out, "base");
+            let head_path = pprof::sibling(out, "static");
+            std::fs::write(&base_path, &base_bytes)?;
+            std::fs::write(&head_path, &head_bytes)?;
+            let (b, h) = (base_path.display(), head_path.display());
+            eprintln!("wrote {b} (static, {rev}) and {h} (static, working tree):");
+            eprintln!("  go tool pprof -http=: -diff_base {b} {h}");
+            eprintln!("  go tool pprof -top -diff_base {b} {h}");
+        }
+        if let Some(fg) = &args.flamegraph {
+            let opts = flame::Opts { names: Some((rev.clone(), "working tree".into())), ..fopts.clone() };
+            write_flame(&flame::sibling(fg, "static"), Some(&flame::decode(&base_bytes)?), &flame::decode(&head_bytes)?, &opts)?;
+        }
     }
 
     if let Some(key) = &args.pprof_split {
-        let written = pprof::write_split(gs, &inp, key, out)?;
-        let paths: Vec<String> = written.iter().map(|(_, p)| p.display().to_string()).collect();
-        eprintln!("wrote {} file(s), one per {key}: {}", paths.len(), paths.join(", "));
-        for (base, new) in split_diffs(key, &written) {
-            eprintln!("  go tool pprof -http=: -diff_base {} {}", base.display(), new.display());
+        let parts = pprof::split(gs, &inp, key)?;
+        if let Some(out) = &args.pprof {
+            let mut written = Vec::new();
+            for (v, bytes) in &parts {
+                let path = pprof::sibling(out, &format!("{key}-{}", pprof::file_safe(v)));
+                std::fs::write(&path, bytes)?;
+                written.push((v.clone(), path));
+            }
+            let paths: Vec<String> = written.iter().map(|(_, p)| p.display().to_string()).collect();
+            eprintln!("wrote {} file(s), one per {key}: {}", paths.len(), paths.join(", "));
+            for (base, new) in split_diffs(key, &written) {
+                eprintln!("  go tool pprof -http=: -diff_base {} {}", base.display(), new.display());
+            }
+            for p in &paths {
+                eprintln!("  go tool pprof -top -sample_index=actions {p}");
+            }
         }
-        for p in &paths {
-            eprintln!("  go tool pprof -top -sample_index=actions {p}");
+        if let Some(fg) = &args.flamegraph {
+            let decoded: Vec<(String, flame::Pprof)> =
+                parts.iter().map(|(v, b)| Ok((v.clone(), flame::decode(b)?))).collect::<anyhow::Result<_>>()?;
+            for (v, p) in &decoded {
+                write_flame(&flame::sibling(fg, &format!("{key}-{}", pprof::file_safe(v))), None, p, &fopts)?;
+            }
+            for ((bv, b), (nv, n)) in flame_split_diffs(key, &decoded) {
+                let opts = flame::Opts { names: Some((bv.clone(), nv.clone())), ..fopts.clone() };
+                let suffix = format!("{key}-{}-vs-{}", pprof::file_safe(&bv), pprof::file_safe(&nv));
+                write_flame(&flame::sibling(fg, &suffix), Some(b), n, &opts)?;
+            }
         }
     }
     Ok(())
 }
 
+/// One side of a split diff: the label value and its profile.
+type Side<'a, T> = (String, &'a T);
+
+/// The `--pprof-split` diffs worth drawing: for `arm`, those of [`split_diffs`]; for other
+/// labels only when there are exactly two values (two tests, or four, are not a before/after).
+fn flame_split_diffs<'a, T>(key: &str, parts: &'a [(String, T)]) -> Vec<(Side<'a, T>, Side<'a, T>)> {
+    let refs: Vec<(String, (String, &T))> = parts.iter().map(|(v, p)| (v.clone(), (v.clone(), p))).collect();
+    if key != "arm" && parts.len() != 2 {
+        return vec![];
+    }
+    split_diffs(key, &refs)
+}
+
 /// `(base, new)` pairs worth diffing among the `--pprof-split` files: for `arm`, what the
 /// steering adds (`without_context` → `as_is`) and what the removed item adds (`variant` →
 /// `as_is`), never `trigger` (other tests); for other labels, the first two values.
-fn split_diffs(key: &str, written: &[(String, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+fn split_diffs<T: Clone>(key: &str, written: &[(String, T)]) -> Vec<(T, T)> {
     let get = |v: &str| written.iter().find(|(x, _)| x == v).map(|(_, p)| p.clone());
     if key != "arm" {
         return match written {
@@ -432,5 +512,14 @@ mod tests {
         assert_eq!(pairs("arm", &["as_is", "trigger"]), []);
         assert_eq!(pairs("arm", &["trigger", "without_context"]), []);
         assert_eq!(pairs("model", &["a", "b", "c"]), [p("a", "b")]);
+
+        let vals = |key: &str, vs: &[&str]| -> Vec<(String, String)> {
+            let parts: Vec<(String, ())> = vs.iter().map(|v| (v.to_string(), ())).collect();
+            flame_split_diffs(key, &parts).into_iter().map(|((a, _), (b, _))| (a, b)).collect()
+        };
+        let q = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(vals("arm", &["as_is", "without_context"]), [q("without_context", "as_is")]);
+        assert_eq!(vals("model", &["haiku", "opus"]), [q("haiku", "opus")]);
+        assert_eq!(vals("test", &["a", "b", "c"]), [], "three tests are no before/after");
     }
 }

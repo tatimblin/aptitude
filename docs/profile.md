@@ -6,6 +6,8 @@ counts, it does not judge.
 ```
 aptitude profile [path] [--runs | --sessions <glob>] [--since 14d] [--files] [--json]
                  [--installed [--show-projects]] [--pprof <out.pb.gz> [--pprof-base <ref>] [--pprof-split <label>]]
+                 [--flamegraph <out.svg> [--flamegraph-base <profile.pb.gz>]]
+aptitude flamegraph <profile.pb.gz> [--base <profile.pb.gz>] [-o <out.svg>] [--sample <type>] [--full]
 ```
 
 Without session logs you get the static view: every steering source, its load mode
@@ -395,7 +397,9 @@ in the steering model, so they make no edges.
 ### Sample types
 
 Pick one with `-sample_index=<name>` or the SAMPLE menu. Every sample carries all of them;
-unused ones are zero.
+unused ones are zero. The profile says what each measures, one comment per type
+(`measure:tokens=estimated steering tokens`, `measure:actions=tool calls traced to a steering
+line`, ...; `go tool pprof -comments`), so a renderer need not guess from the name.
 
 | type | unit | meaning |
 |---|---|---|
@@ -507,14 +511,16 @@ dispatch with its session, tool_use id, `requested`, `actual`, `tokens`, `usage`
 Sessions are grouped by their labels, and each group's samples carry them as pprof string
 labels: `origin` (`user`, `run`, `installed`), and for runs `test`, `arm` (`as_is`,
 `without_context`, `variant`, `trigger`), `model` and `steering_hash`. The static view has no
-labels. `effect` samples carry `origin=run` and `test`.
+labels but one: every sample, markers and the static view included, carries `repo`, the
+repo's directory name (a codebase profile's flame graph title). `effect` samples carry
+`origin=run` and `test`.
 
 `--label KEY=VALUE` (repeatable) adds a string label to every sample of the file, the
 unlabeled ones (markers, `effect`, the static view) included: use it to tell profiles apart
 once merged (`go tool pprof A.pb.gz B.pb.gz`). `--pprof-split` accepts its keys. Keys are
 letters, digits, `_` and `-`. Keys aptitude sets itself are refused: `origin`, `test`, `arm`,
 `model`, `steering_hash`, `agent`, `requested_model`, `subagent_model`, `subagent_type`, `n`,
-`n_as_is`. (`arm` already holds `as_is` / `without_context` / … on runs; use `variant`, say.)
+`n_as_is`, `repo`. (`arm` already holds `as_is` / `without_context` / … on runs; use `variant`, say.)
 
 ```
 go tool pprof -tags profile.pb.gz                          # every label and its values
@@ -565,3 +571,113 @@ comes from other tests (trigger files), so it is never paired with `as_is`.
   good as the runs behind it (`n`, `n_as_is`); a few runs give a coarse percentage.
 - **Tokens are estimates** (`chars / steering.chars_per_token`), per item and per file; the
   per-line split is by characters.
+
+## Flame graph images (`--flamegraph`)
+
+```
+aptitude profile [path] ... --flamegraph out.svg [--flamegraph-base base.pb.gz]
+aptitude flamegraph new.pb.gz [--base base.pb.gz] [-o out.svg] [--sample TYPE] [--width PX]
+                    [--title TEXT] [--names BASE,NEW] [--full]
+```
+
+`--flamegraph` writes the profile's flame graph as an SVG image, drawn by aptitude from the
+same stacks as `--pprof` (it needs neither Go nor a browser), for a PR or a README. It works
+with or without `--pprof`, and draws `tokens` at the default width and title. `aptitude
+flamegraph` draws a `--pprof` file you already have, or the diff of two, without reading the
+repo or any logs; it takes the drawing options (`--sample`, `--width`, `--title`, `--names`,
+`--full`).
+
+A before/after diff of a steering change, the way a PR shows it: profile each version's
+sessions in its own checkout, then draw the diff.
+
+```
+aptitude profile ~/src/skills-main --sessions 'main/deploy-*.jsonl' \
+  --label variant=main --label task=deploy --pprof main-deploy.pb.gz
+aptitude profile ~/src/skills-pr --sessions 'pr/deploy-*.jsonl' \
+  --label variant=pr --label task=deploy --flamegraph deploy.svg --flamegraph-base main-deploy.pb.gz
+# or, from two existing profiles:
+aptitude flamegraph pr-deploy.pb.gz --base main-deploy.pb.gz -o deploy.svg
+```
+
+![deploy: SKILL.md moved two step-specific sections into references/](profile-flamegraph.svg)
+
+*A skill that moved its rollback and migration sections into `references/`: 6 sessions per
+side. The moved text is gone from SKILL.md (blue, hatched: only in main); the reference read
+in one session of six is new (orange, hatched: only in pr). `## Workflow` did not change, so
+its items are not drawn.*
+
+**What is drawn.** Root on top, as pprof draws it: `all` › `skill:<name>` › file › headings ›
+item, with `→ <reference>` frames as in [Stacks](#stacks). Frames merge by name. Boxes show
+their name and value (`1.78k`; in a diff `854 → 176 (−79%)`, or `0 → 35` for a box on one
+side only) when they fit; else the name is cut with `…` and keeps its value when 8 characters
+of it still fit; else the name alone, cut. Every box has a `<title>` tooltip with its whole
+path and values, shown when the SVG is opened directly. The header is the title and the
+totals; the footer band names aptitude and its version, what is measured, the session counts
+per side and the colour key. Default width 1400 px; light background; labels in the system
+monospace font, so they fit the boxes on any platform.
+
+**Title.** `--title`; else the `task` label, else the test both sides share (its file stem),
+else `<repo>: steering` from the `repo` label, else the skills (`deploy`, `deploy + 2 more
+skills`) when `skill:` frames are at least half of the graph, else `steering`.
+
+**Values.** `tokens` by default (`aptitude flamegraph --sample`: any [sample
+type](#sample-types), e.g. `dispatches`, except `effect`, which it refuses: a pass-rate gap
+does not add up across frames; read it with `run --stats`). The subtitle and footer say what
+is measured from the profile's `measure:<type>=` comment, else `<type> (<unit>)` (profiles
+from before this release, or another tool's). When the profile's comment gives its session
+count (aptitude writes `N sessions`), values are per session, so arms with different run
+counts compare directly. The static view and diffs where a side gives no count show totals,
+and the footer says so. `tokens` is exposure (text that entered context), not what it cost
+while it stayed there: with sessions the footer points at `--sample weighted_cost`.
+
+**Counts.** A count type (`actions`, `dispatches`, `denials`, ...) is drawn as whole totals,
+never `0.2` per session: `actions, total over 5 sessions`. In a diff whose sides ran
+different session counts the base is scaled to the new side's, and the subtitle says so
+(`totals (main scaled to 5 sessions)`).
+
+**Unused files.** The 1-token `(not opened)`, `(not loaded)` and `(not invoked)` markers are
+pinned to 10 px (all markers together at most a tenth of the width), near-white with a dotted
+outline and a `∅`. Sibling subtrees that are only markers merge into one box, `(not opened:
+74 files)` drawn as `∅74`, its tooltip listing the files. The footer counts them: `∅ never
+opened: 74 files · never invoked: 11 skills`.
+
+**Diff width.** pprof's `-diff_base` draws each box as base + new: unchanged text is twice as
+wide and the total reads near 200%. A Gregg-style differential graph draws only the new
+profile, so text that was removed disappears. Here a box is as wide as the larger of its two
+sides' own value, plus its children: unchanged text is drawn once at its size, removed text
+at its base size, added text at its new size. A block moved from SKILL.md to a reference shows
+twice, gone from one place and new in the other.
+
+**Diff colour.** The change of a box's total, relative to the larger side: blue = fewer than
+the base, orange = more, gray = unchanged (under 0.5%); the deeper, the larger the change. A
+box on one side only is hatched. Blue and orange, not pprof's green and red: next to a code
+diff, green reads as "added", the opposite of pprof's "fewer". The footer states the key with
+the two sides' names.
+
+**Diff focus.** A box with nothing changed below it (by 0.5% of its size) draws no children:
+in a repo of a dozen skills, the unchanged ones are one box each, and the changed one stands
+out. When the deepest frame holding every change spans under a quarter of the graph, the
+graph starts there: a header line names it (`focus: skill:x › skills/x/SKILL.md › # X (3.7% of
+the whole graph)`), its top row reads `… › # X`, and the subtitle keeps the whole profile's
+totals. `aptitude flamegraph --full` draws every box, from the root.
+
+**Names.** The sides are named by the first label whose single value differs between the two
+profiles: `variant`, then other `--label` keys, `arm`, `model`, ...; two tests that differ in
+one path part (`tests/before/x` vs `tests/after/x`) give `before` / `after`; else `base` and
+`new`. `aptitude flamegraph --names main,pr` sets them.
+
+**With the other flags.** `--label` and `--pprof-base` / `--pprof-split` work with
+`--flamegraph` alone as with `--pprof`:
+
+- `--pprof-base <ref>` also writes `<stem>.static.svg`: the static profile at `<ref>` against
+  the working tree's (`<ref> → working tree`).
+- `--pprof-split <label>` also writes one image per value, `<stem>.<label>-<value>.svg`, and a
+  diff for each pair worth drawing, `<stem>.<label>-<a>-vs-<b>.svg`: for `arm`,
+  `without_context` and `variant` against `as_is`; for another label, only when it has exactly
+  two values (two models, two `--label` arms).
+
+**On GitHub.** The SVG has no scripts, fonts or external references. `raw.githubusercontent.com`
+serves `.svg` files as `image/svg+xml`, and GitHub shows them in a PR body or a README
+(`![](https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>.svg)` or a relative
+path), as an image: tooltips do not show there, the in-box values do.
+

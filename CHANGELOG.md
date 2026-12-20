@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- `profile --flamegraph out.svg`: the profile's flame graph as an SVG image, drawn by aptitude (no Go, browser or network), for a PR or a README. A header with the title (the `task` label, the test, or the skill) and the totals; values in the boxes, names cut with `…`, `<title>` tooltips; a footer band with `aptitude vX.Y.Z`, what is measured (`steering tokens per session, estimated`), the session counts per side and, for a diff, the colour key. Values are per session when the profile states its session count. `--flamegraph-base <profile.pb.gz>` draws the diff against a profile written earlier (e.g. by `--pprof` in the base branch's checkout): a box is as wide as the larger of its two sides (unchanged text once, removed and added text both visible, unlike pprof's base + new), coloured blue for fewer, orange for more, gray for unchanged, hatched when on one side only. `--flamegraph-sample`, `--flamegraph-width` (default 1400) and `--flamegraph-title` set the rest. With `--pprof-base` it also writes `<stem>.static.svg` (the static diff), with `--pprof-split` one image per value and the diffs worth drawing (`arm` pairs with `as_is`, or a label with exactly two values). `--label`, `--pprof-base` and `--pprof-split` now work with `--flamegraph` alone. See `docs/profile.md`.
+- `aptitude flamegraph <profile.pb.gz> [--base <profile.pb.gz>]`: the same image from existing pprof files, with `--names BASE,NEW` to name the sides (default: the `variant` label, or the first label that differs).
+
+### Changed
+- `--pprof-split` files' comments now carry their session count (`arm=as_is; 6 sessions`).
+
 ### Fixed
 - `profile` with session logs missed skill files read through Bash when the command did not name the file literally: `R=skills/foo/references; cat $R/x.md`, `cd references && for f in *.md; do cat "$f"; done`. Such reads were not counted as opens, so pprof's `tokens` undercounted reference files (in one eval, 1.4k reference tokens per run measured against 6.9k actually read). A Bash result that shows most of a markdown skill file (at least half of its distinct lines of 16 or more characters, and at least 3) now counts as a read of it, beside the reader commands with a literal path. A grep hit or a few lines shown that way do not count. Only the hashes of the output's lines are kept.
 

@@ -169,6 +169,7 @@ assertions are written against canonical names regardless of which agent produce
   to", used by run evidence and profile alike: `Match<T>` (`None`/`Tie`/`One`), `command.rs`
   (a Bash command per part: basis, runners-up, ties), `ask.rs` (the `needs-approval` finding
   that predicted a denial), `paths.rs` (refs, path/template matching, Bash reads, static edges),
+  `shown.rs` (a Bash result that shows a skill file's text counts as reading it),
   `store.rs` (`TextStore`: every doc version a session saw, placed on the working tree),
   `versions.rs` (logged text, else git; line diff), and `Attributor` + `InContext` (call,
   path, edge, prediction; which docs are in context at a call).

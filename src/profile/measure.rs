@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::session::{Call, LoadHow, Origin, Session};
+use crate::attribute::shown;
 use crate::command::{Script, Scoped};
 use crate::fluent::shell_reads::bash_reads;
 use crate::paths::{normalize_lexical, relativize_with, workdir_forms};
@@ -216,6 +217,26 @@ pub fn kind_str(k: SourceKind) -> &'static str {
 pub fn is_build_artifact(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == "__pycache__")
         || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pyc"))
+}
+
+/// A markdown file (`.md`, any case).
+pub fn is_markdown(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+/// The markdown files of skill `sd` besides SKILL.md (repo-relative), with their
+/// [`shown::file_keys`]: what a Bash result is matched against.
+fn shown_files(ctx: &Context, sd: &SkillDir) -> Vec<(String, Vec<u64>)> {
+    shown_sources(ctx.model)
+        .filter(|s| s.kind == SourceKind::SkillFile && s.path.starts_with(&sd.dir))
+        .map(|s| s.path.to_string_lossy().into_owned())
+        .filter(|p| is_markdown(p))
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(ctx.root.join(&p)).ok()?;
+            let keys = shown::file_keys(text.lines());
+            (!keys.is_empty()).then_some((p, keys))
+        })
+        .collect()
 }
 
 fn is_skill_kind(k: SourceKind) -> bool {
@@ -620,6 +641,8 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
     // Skill files: skill → file → row.
     let mut files: HashMap<String, BTreeMap<String, FileRow>> = HashMap::new();
     let mut file_invocations: HashMap<String, usize> = HashMap::new();
+    // Per skill, its markdown files' keys ([`shown_files`]), read on first use.
+    let mut shown_of: HashMap<String, Vec<(String, Vec<u64>)>> = HashMap::new();
 
     for s in sessions {
         let mut listed_here: BTreeSet<String> = BTreeSet::new();
@@ -665,11 +688,25 @@ pub fn measure(ctx: &Context, sessions: &[Session], gathered: super::collect::Ga
                         break;
                     }
                 }
+                let mut opened: Vec<(String, &'static str)> = Vec::new();
                 for (p, via) in opened_paths(c, s.cwd.as_deref()) {
                     let Some((owner, rel)) = map.skill_file(&p) else { continue };
                     if owner.name != dir.name || is_build_artifact(Path::new(&rel)) || !ctx.root.join(&rel).is_file() {
                         continue;
                     }
+                    opened.push((rel, via));
+                }
+                // A Bash result showing a whole file of the skill, however the command named
+                // it (a variable, a `cd`, a glob loop): a read, once per call.
+                if !c.shown.is_empty() {
+                    let cands = shown_of.entry(dir.name.clone()).or_insert_with(|| shown_files(ctx, dir));
+                    for (rel, keys) in cands.iter() {
+                        if !opened.iter().any(|(r, v)| r == rel && *v != "Bash-exec") && shown::shows(&c.shown, keys) {
+                            opened.push((rel.clone(), "Bash-read"));
+                        }
+                    }
+                }
+                for (rel, via) in opened {
                     let first = seen.is_empty();
                     let row = rows.entry(rel.clone()).or_insert_with(|| FileRow {
                         path: rel.clone(),

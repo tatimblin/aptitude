@@ -31,9 +31,10 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::measure::{is_build_artifact, Context, PathMap};
+use super::measure::{is_build_artifact, is_markdown, Context, PathMap};
 use super::session::{Call, Dispatch, Session};
 use crate::attribute::paths::{bash_reads, line_range};
+use crate::attribute::shown;
 use crate::attribute::store::{Held, Place};
 use crate::attribute::versions::Via;
 use crate::attribute::{Attributor, InContext, Line, Match, TextStore};
@@ -345,7 +346,7 @@ pub enum Entry {
     Load,
     /// A skill's SKILL.md body, injected on invocation.
     Invoke,
-    /// Read (`Read`, Bash `cat` / `head` / `sed -n`).
+    /// Read (`Read`, Bash `cat` / `head` / `sed -n`, a Bash result showing most of a skill file).
     Read,
 }
 
@@ -421,12 +422,23 @@ struct Profiler<'a> {
     attr: Attributor,
     map: PathMap<'a>,
     ctx: &'a Context<'a>,
+    /// The working tree's markdown skill files (doc index) with their
+    /// [`shown::file_keys`]: what a Bash result is matched against.
+    shown_docs: Vec<(usize, Vec<u64>)>,
 }
 
 impl<'a> Profiler<'a> {
     fn new(ctx: &'a Context<'a>) -> Self {
         let store = TextStore::steering(ctx.root, ctx.model, ctx.skills, is_build_artifact);
-        Profiler { attr: Attributor::new(store, ctx.root), map: PathMap::new(ctx.root, ctx.skills), ctx }
+        let shown_docs = store
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(i, d)| d.base == *i && d.kind == SourceKind::SkillFile && is_markdown(&d.key))
+            .map(|(i, d)| (i, shown::file_keys(d.idx.lines.iter().map(String::as_str))))
+            .filter(|(_, k)| !k.is_empty())
+            .collect();
+        Profiler { attr: Attributor::new(store, ctx.root), map: PathMap::new(ctx.root, ctx.skills), ctx, shown_docs }
     }
 
     /// The doc index of a logged path, if it is a steering source.
@@ -692,7 +704,8 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                 tally(out.prompts.entry(key).or_default());
             }
         }
-        // Reads: Read, and Bash `cat` / `head` / `sed -n` of a steering file.
+        // Reads: Read, and Bash `cat` / `head` / `sed -n` of a steering file or a Bash result
+        // showing most of a skill file.
         if ran(c) {
             if matches!(c.name.as_str(), "Read" | "NotebookRead") {
                 if let Some(t) = crate::attribute::target_path(&c.name, &c.input, cwd) {
@@ -710,16 +723,36 @@ fn attribute_one(p: &mut Profiler, s: &Session, out: &mut Attribution) {
                 }
             } else if c.name == "Bash" {
                 let cmd = c.input.get("command").and_then(Value::as_str).unwrap_or("");
+                // Files the command names (with the lines it reads), then skill files its
+                // output shows (named through a variable, a `cd`, a glob loop; `None`: the
+                // lines shown): one read per file per call.
+                type FirstAndCount = (u64, Option<u64>);
+                let mut reads: Vec<(usize, String, Option<FirstAndCount>)> = Vec::new();
                 for (path, off, lim) in bash_reads(cmd) {
                     let t = abs(&path);
                     if let Some(base) = p.source_of(&t, s) {
-                        let i = p.attr.view_of(&mut cx, base, s.start());
-                        p.charge(out, s, i, Entry::Read);
-                        let range = line_range(off, lim, p.attr.store.docs[i].idx.lines.len());
-                        p.read(&mut cx, out, s, c, i, range, &t);
-                        if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
-                            turn_reads.push(i);
+                        reads.push((base, t, Some((off, lim))));
+                    }
+                }
+                if !c.shown.is_empty() {
+                    for (base, keys) in &p.shown_docs {
+                        if !reads.iter().any(|r| r.0 == *base) && shown::shows(&c.shown, keys) {
+                            let t = p.ctx.root.join(&p.attr.store.docs[*base].key).to_string_lossy().into_owned();
+                            reads.push((*base, t, None));
                         }
+                    }
+                }
+                for (base, t, lines_read) in reads {
+                    let i = p.attr.view_of(&mut cx, base, s.start());
+                    p.charge(out, s, i, Entry::Read);
+                    let lines = &p.attr.store.docs[i].idx.lines;
+                    let (off, lim) = lines_read.unwrap_or_else(|| {
+                        shown::span(&c.shown, lines.iter().map(String::as_str)).map_or((1, None), |(f, n)| (f, Some(n)))
+                    });
+                    let range = line_range(off, lim, lines.len());
+                    p.read(&mut cx, out, s, c, i, range, &t);
+                    if !c.subagent && p.attr.store.docs[i].kind == SourceKind::SkillFile {
+                        turn_reads.push(i);
                     }
                 }
             }
@@ -1608,6 +1641,38 @@ mod tests {
         assert_eq!(hits(&a, "skills/foo/references/b.md", 1).reads, 0, "denied");
         assert_eq!(a.residency["skills/foo/references/a.md"].loads, 3);
         assert_eq!(bash_reads("sed -n 3p x.md; head -c 10 y.md; sed 's/a/b/' z.md"), [("x.md".to_string(), 3, Some(1))]);
+    }
+
+    #[test]
+    fn a_bash_result_showing_a_skill_file_reads_it() {
+        let x = "# X\n\nResolve the reviewer before any review call.\nPin the model and the reasoning effort.\nNever send the raw prompt twice in one round.\nKeep the thread id for the follow-up call.\n";
+        let y = "# Y\n\nAppend the full raw reviewer response verbatim.\nRecord the score and the verdict on one line.\nList the actions taken since the last round.\nClose the round with its status line.\n";
+        let (_d, root) = repo_with(&[
+            ("skills/foo/SKILL.md", "---\nname: foo\ndescription: d\n---\n# Foo\n\nRead `references/x.md`.\n"),
+            ("skills/foo/references/x.md", x),
+            ("skills/foo/references/y.md", y),
+        ]);
+        let r = root.to_string_lossy().into_owned();
+        let mut l = Log::new(&r);
+        l.invoke("s1", &format!("{r}/skills/foo"), "");
+        // A variable path: the whole of x.md.
+        l.call("b1", "Bash", json!({"command":"R=skills/foo/references; cat $R/x.md"}), "ok", x);
+        // A glob loop cut by truncation: the end of y.md only, a read of lines 4-6.
+        let cut = format!("=== x.md\n# X\n... [900 characters truncated] ...\n{}", y.lines().skip(3).collect::<Vec<_>>().join("\n"));
+        l.call("b2", "Bash", json!({"command":"cd skills/foo/references && for f in *.md; do echo \"=== $f\"; cat \"$f\"; done"}), "ok", &cut);
+        // A literal path is read once, not again for its output.
+        l.call("b3", "Bash", json!({"command":"cat skills/foo/references/x.md"}), "ok", x);
+        // Partial views through a variable: one line, not a read.
+        l.call("b4", "Bash", json!({"command":"R=skills/foo/references; grep -h verbatim $R/y.md"}), "ok", "Append the full raw reviewer response verbatim.");
+        let a = with_ctx(&root, |ctx| attribute(ctx, &[l.session()]));
+        let (fx, fy) = ("skills/foo/references/x.md", "skills/foo/references/y.md");
+        let reads = |f: &str| (1..=6).map(|n| hits(&a, f, n).reads).collect::<Vec<_>>();
+        assert_eq!(reads(fx), [2; 6]);
+        assert_eq!(reads(fy), [0, 0, 0, 1, 1, 1]);
+        let held = |f: &str| a.held.get(&(f.to_string(), Entry::Read)).map_or(0, HeldTally::total);
+        assert_eq!((held(fx), held(fy)), (2, 1));
+        // The read put x.md in context: its edge from SKILL.md.
+        assert_eq!(a.edges.get(&("skills/foo/SKILL.md".into(), 7, fx.into())), Some(&2));
     }
 
     /// Shapes from a proof run, after the skill's fix: the session saw a body that set

@@ -83,6 +83,10 @@ pub struct Call {
     /// For a successful `Read` of a markdown file: `(first line, hash)` of the text it
     /// returned (in [`Session::texts`]), line-number prefixes stripped.
     pub read_text: Option<(u32, u64)>,
+    /// For a `Bash` call with a result that was not a denial: the keys of the result's
+    /// distinctive lines ([`crate::attribute::shown::output_keys`]), to recognize the skill
+    /// files it printed. Hashes only; the text is never kept.
+    pub shown: Vec<u64>,
 }
 
 /// One main-log `Agent`/`Task` call: a subagent dispatch, with what it asked for and what
@@ -264,6 +268,12 @@ impl Session {
                         reason: o.filter(|o| o.status != ToolOutcome::Success).and_then(|o| reason_of(&o.text)),
                         grep_hits: c.grep_hits.clone(),
                         read_text: c.read_text,
+                        shown: match o {
+                            Some(o) if c.tool == "Bash" && o.status != ToolOutcome::Denied => {
+                                crate::attribute::shown::output_keys(&o.text)
+                            }
+                            _ => Vec::new(),
+                        },
                     });
                 }
                 Event::Call(_) | Event::MaxTurns { .. } => {}

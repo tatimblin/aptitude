@@ -127,7 +127,14 @@ file table, and `--json` has them all under `findings`.
    skills those were. Skills outside the repo that were invoked get a row too.
 3. **Skill files** (with logs): per skill that was invoked, which of its files the turn
    after the Skill call opened (Read, Grep on the file, Bash reads, Bash execution of the
-   script), how often each was the first opened, and by which means. Files never opened are
+   script), how often each was the first opened, and by which means. A Bash read is a
+   reader command (`cat`, `head`, `sed`, `grep`, ...) with the file as a literal operand, or
+   a Bash result that shows a markdown file of the skill however the command named it
+   (`R=dir; cat $R/x.md`, `cd dir && for f in *.md; do cat "$f"; done`): at least half of
+   the file's distinct lines of 16 or more characters (and at least 3 of them) appear as
+   whole lines of the output. Half, not all, because Claude Code cuts a long Bash result in
+   the middle. A grep hit or a `head -5` shown that way is not a read; with a literal path
+   the command itself still counts it. Only the hashes of the output's lines are kept. Files never opened are
    named (or counted, past five). SKILL.md is injected on invoke, so it is never listed as
    "not opened". `__pycache__/` and `*.pyc` are skipped everywhere. The turn ends at the next
    user prompt or the next invocation of the same skill.
@@ -399,7 +406,7 @@ unused ones are zero.
 | `actions` | count | tool calls traced to the line that names them (script, subcommand, flag, path, command), any outcome. |
 | `denials` | count | of those, denied. |
 | `errors` | count | of those, errored. |
-| `reads` | count | times the line was read: a `Read` covering it (whole file or `offset`/`limit`), a `Grep` content hit. |
+| `reads` | count | times the line was read: a `Read` covering it (whole file or `offset`/`limit`), a Bash read covering it (`cat`, `head`, `sed -n` of a literal path; a Bash result showing a skill file covers the lines from the first to the last it shows), a `Grep` content hit. |
 | `prompts` | count | of the traced calls, those the user approved at a permission prompt (`decided_by` `user_once`, `user_session`, `user_permanent`). |
 | `weighted_cost` | tokens | file tokens × API calls the file stayed in context after each load (to the session's end or the next compaction), in input-token equivalents: the first call writes the cache (×1.25), later ones read it (×0.1); spread over the file's items by their tokens. |
 | `effect` | percent | for an item removed by `run --without`: \|as-is pass rate − variant pass rate\| × 100, pooled over the experiments (same test, steering hash and model) that have both arms. Only items actually tested get a value; num labels `n` (variant runs) and `n_as_is`. |

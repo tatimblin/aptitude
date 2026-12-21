@@ -6,7 +6,7 @@
 
 A profiler for asserting on agent behavior. Measure correctness, efficiency, and context in your
 skills or codebase steering. [Put aptitude in the hands of your agent](#in-ci-and-in-claude-code)
-to power self-improvement.
+to power its self-improvement.
 
 [Guide](GUIDE.md) · [FAQ](FAQ.md) · [Reference](docs/reference/cli.md) · [Examples](examples/README.md)
 

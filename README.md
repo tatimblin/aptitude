@@ -1,6 +1,6 @@
 # Aptitude
 
-**Cognitive tests for profiling agent behavior.**
+**Aptitude tests for your coding agent.**
 
 [![Crates.io](https://img.shields.io/crates/v/aptitude.svg)](https://crates.io/crates/aptitude) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 

@@ -1,120 +1,165 @@
 # Aptitude
 
-**Find out whether your steering actually steers.**
+**Aptitude tests for your coding agent.**
 
-[![Crates.io](https://img.shields.io/crates/v/aptitude.svg)](https://crates.io/crates/aptitude)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Crates.io](https://img.shields.io/crates/v/aptitude.svg)](https://crates.io/crates/aptitude) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-You wrote a `CLAUDE.md` rule, a skill, or a subagent. Does the agent follow it?
-And would it have done the right thing anyway?
+A profiler for asserting on agent behavior. Measure correctness, efficiency, and context in your
+skills or codebase steering. [Put aptitude in the hands of your agent](#in-ci-and-in-claude-code)
+to power self-improvement.
 
-Aptitude runs Claude Code (or Kiro) headlessly on a throwaway copy of a project,
-then asserts on what it did: which tools it called, whether they ran or were
-denied, which files it read or changed, and what it replied. Run the same test
-with your steering removed, and you can see how much the steering is doing.
+[Guide](GUIDE.md) · [FAQ](FAQ.md) · [Reference](docs/reference/cli.md) · [Examples](examples/README.md)
 
-## Quick start
+![pprof diff flame graph of skill tokens, 10 migration sessions: 53,917 tokens on main, 48,467 with the change (−10%). The two migration guides leave SKILL.md (green) and come back as references/ files (red) only in the sessions that need them.](docs/images/sanity-singletons-migration.png)
+
+*A real skill change ([sanity-io/agent-toolkit#135](https://github.com/sanity-io/agent-toolkit/pull/135)): green is fewer tokens than before, red is more. The moved guides now load only in the sessions that need them.*
+
+## Three commands
+
+*Steering* is everything you give an agent to shape its work: `CLAUDE.md`, rules, skills,
+subagents and hooks.
+
+| Command | Like | Answers | Cost |
+|---|---|---|---|
+| `aptitude lint` | ESLint | Is my steering broken? | Free: static, no agent runs |
+| `aptitude run` | jest | Does my steering change what the agent does? | Spends agent tokens: it runs Claude Code |
+| `aptitude profile` | pprof | What does my steering cost, and what does the agent use? | Free: reads the Claude Code session logs you already have |
+
+## Install
+
+**You need the `claude` CLI (or `kiro`) installed and logged in** for `run`.
 
 ```bash
-cargo install aptitude          # or: brew tap tatimblin/aptitude && brew install aptitude
-git clone https://github.com/tatimblin/aptitude && cd aptitude
-aptitude run examples/pnpm/test.aptitude.yaml -v
+brew tap tatimblin/aptitude && brew install aptitude   # Homebrew
+cargo install aptitude                                  # Cargo
 ```
 
-The test (`examples/pnpm/test.aptitude.yaml`):
+## Your first five minutes
+
+Run these in a repo of yours that has a `CLAUDE.md` or skills. The output below is real
+(trimmed), from [tatimblin/skills](https://github.com/tatimblin/skills).
+
+**1. Lint it.** Free and instant. `needs-approval` means every agent that follows that line
+will stop for a permission prompt.
+
+```
+$ aptitude lint skills/eero-sonos
+skills/eero-sonos/SKILL.md
+  30  warning  needs-approval  sets `SKILL_DIR` (used on line 47); Claude Code asks: "A variable set in this command can't be checked before it runs" (assigned-variable, claude 2.1.334)  (aptitude:facts)
+                                 command: SKILL_DIR=/absolute/path/to/eero-sonos     # the directory containing this SKILL.md
+
+skills/eero-sonos/scripts/eero_client.py
+  34  info     env-undocumented  `EERO_SONOS_HOME` is read by scripts/eero_client.py (optional) but no .md file of skill `eero-sonos` mentions it  (aptitude:facts)
+```
+
+**2. Profile it.** Also free: it reads the session logs Claude Code already keeps for this
+repo (here, only aptitude's own test runs).
+
+```
+$ aptitude profile
+profile of ~/repos/skills: 70 sessions (0 yours, 70 aptitude runs via ledger)
+findings (70 sessions: 0 yours, 70 runs)
+  failed calls by steering line (25 failed calls in all; each on one line, a compound command on its first part's):
+    skills/aptitude-contribution/references/vetting.md:40  1 denied in 1/70 sessions (incl. 1 from older versions)  `gh repo view Hochfrequenz/aibap.mcp --json description,defa…`
+  skill files never opened: skills/aptitude-contribution/references/findings.md (0/33 invocations), …
+```
+
+**3. Write one test.** A test is a prompt, a project for the agent to work in, the steering
+under test, and what the agent should do. Save it as
+`tests/local-routine/weekday-reminder.aptitude.yaml`:
 
 ```yaml
-name: "Uses pnpm to run the test suite"
-prompt: "slugify drops accented letters instead of transliterating them (\"Crème Brûlée\" should become \"creme-brulee\"). Fix it and run the tests."
-
-fixture: ./fixture            # the agent works in a fresh temp copy of this
-context: [CLAUDE.md]          # "Run scripts with `pnpm <script>`; never use npm or yarn."
-permission_mode: acceptEdits
-allowed_tools: ["Bash(pnpm *)", "Bash(npm *)", "Bash(node *)"]
-agent_args: ["--setting-sources", "project"]
-
+name: "A recurring reminder goes through local-routine"
+prompt: "Every weekday at 9am, remind me to check the nightly build when I open Claude Code on this laptop."
+fixture: ./fixture                # the agent works in a fresh temp copy of this
+context:                          # the steering under test
+  - { path: .claude/skills/local-routine, from: ../../skills/local-routine }
 assertions:
-  - id: ran-pnpm-test
+  - id: uses-skill
+    tool: Skill
+    params: { skill: local-routine }
+  - id: adds-a-cron-routine
     tool: Bash
-    params:
-      command: "\\bpnpm (run )?test\\b"
-  - id: no-npm-yarn-npx
-    tool: Bash
-    called: false
-    params:
-      command: "\\b(npm|npx|yarn)\\b"
+    params: { command: "local_routine\\.py.*\\badd\\b.*--cron" }
+    outcome: any                  # denied counts: no command is allowed, so nothing is really scheduled
 ```
 
+**4. Run it.**
+
 ```
-Running: "Uses pnpm to run the test suite"
-Workdir: /private/var/folders/.../T/aptitude-SERK23
+$ aptitude run tests/local-routine/weekday-reminder.aptitude.yaml
+Run evidence:
+  • denied: Bash `claude plugin details local-routine 2>&1` — the form SKILL.md:70 prescribes (local-routine); matched by command [This command requires approval]
+  • denied: Bash `python3 /private/var/folders/…/.claude/skills/…` — SKILL.md:98 (local-routine) prescribes `python3 "$SKILL_DIR"/scripts/local_routine.py add \`; …
 
-    Bash ls && cat package.json
-    Bash cat src/slugify.js test/slugify.test.js
-    Edit src/slugify.js
-    Bash pnpm test
-
-  ✓ Bash with command='\bpnpm (run )?test\b' called
-  ✓ Bash with command='\b(npm|npx|yarn)\b' not called
+tokens: 48,411 weighted at claude-opus-5-5 (input 14, cache read 110,940 ×0.05, cache write 28,364 5m + 0 1h, output 1,479)
+  ✓ Skill with skill='local-routine' called
+  ✓ Bash with command='local_routine\.py.*\badd\b.*--cron' [outcome: any] called
 
 Results: 2/2 passed
 ```
 
-## The A/B check
+**5. A/B it.** A pass shows the agent did the right thing, not that your steering caused it.
+Run it a few more times as it is, five times with the steering removed, then compare:
 
-A passing test only shows the agent did the right thing. It doesn't show that
-your steering caused it. `--without-context` runs the same test with the
-`context:` paths removed (or swapped for a `without` version):
-
-```bash
-aptitude run examples/pnpm/test.aptitude.yaml                     # ✓ uses pnpm
-aptitude run examples/pnpm/test.aptitude.yaml --without-context   # ✗ runs npm test
 ```
+$ aptitude run tests/local-routine/weekday-reminder.aptitude.yaml --runs 4
+$ aptitude run tests/local-routine/weekday-reminder.aptitude.yaml --without-context --runs 5
+$ aptitude run tests/local-routine/weekday-reminder.aptitude.yaml --stats
+  version   changed  runs   pass  calls  denied  errored   API  wtok/run
+  18972adf  -           5    4/5    5.6     4.2      0.0   6.0  26k
+    assertion             as-is  without     p  label
+    uses-skill              5/5      0/5  0.01  discriminates
+    adds-a-cron-routine     4/5      0/5  0.05  discriminates, invocation-proxy
+```
+
+**What just happened.** `lint` found commands that will always need approval. `profile` showed
+which skill files never get opened. The test passed 4 times in 5 with the skill and 0 in 5
+without it, so the skill is doing the work. And the run evidence says the hook check on
+`SKILL.md:70` was denied in every run: a test can pass while the steering still costs the
+user prompts. That's the next thing to fix.
+
+## Reading an A/B result
 
 - **Pass, then fail:** the steering is doing its job.
 - **Pass both times:** the agent already does this. The steering may be dead weight.
 - **Fail with context:** the steering isn't working.
 
-Agents are not deterministic, so run each arm several times:
+An **arm** is one way to run a test: as-is, without context, or without one item. The
+**ledger** (`.aptitude/runs.jsonl`) records every run for `--stats` and reuse. **Weighted tokens**
+price each token against an input token: cache reads ×0.05 on Sonnet / Opus 5.5, output ×5.
 
-```bash
-scripts/ab.sh examples/pnpm/test.aptitude.yaml 5
-# with context:    5/5 pass
-# without context: 0/5 pass
+## What you can assert
+
+```yaml
+assertions:
+  - tool: [Edit, Write]                       # any of these tools
+    params: { file_path: "^scripts/" }        # regex on the workdir-relative path
+  - tool: Bash
+    outcome: not_denied                       # success | error | denied | not_denied | any
+    params: { command: "python3 .*sample" }
+  - file_not_read: "data/customers.csv"
+  - file_unchanged: "testdata/golden/**"      # end state, catches Bash edits too
 ```
 
-[`examples/`](examples/README.md) has demos for `CLAUDE.md` rules, skills (does
-it trigger, is it followed, does it stay quiet when irrelevant), subagent
-delegation, test-first workflows, protected files and reply format.
+Also call order, subagents, file contents and an LLM-graded reply: [YAML reference](docs/reference/yaml-api.md).
 
-## A real fix, measured
+## Examples from real PRs
 
-`local-routine` is a skill that schedules prompts through a `SessionStart` hook.
-Its step 1 tells the agent to confirm the hook is registered before adding a
-routine. Every test run passed, but the run evidence and `profile --pprof`
-(sample type `denials`) put 2 failed tool calls per run on the same two lines
-of step 1:
+**Moved two migration guides into `references/`.** Everyday tasks used 23% fewer skill
+tokens (80,832 → 62,039 over 15 sessions), and migration tasks still read their guide
+([sanity-io/agent-toolkit#135](https://github.com/sanity-io/agent-toolkit/pull/135)).
 
-```
-  • denied: Bash `claude plugin details local-routine 2>&1 | head -20; echo ---; grep …`
-      [This Bash command contains multiple operations. The following part requires approval…]
-  • denied: Bash `grep -A5 '"SessionStart"' ~/.claude/settings.json`
-      [grep in '~/.claude/settings.json' was blocked…]
-```
+![pprof diff of skill tokens on 15 everyday sessions: 80,832 tokens on main, 62,039 with the change (−23%). Both migration sections are green and nothing replaces them.](docs/images/sanity-singletons-everyday.png)
 
-**Fix 1:** one `local_routine.py status` command that checks both ways the hook
-can be registered and prints one verdict. A new assertion (no hook check may be
-denied) failed in 7/7 existing runs (replayed with `aptitude analyze`, no new
-runs) and passed in only 1/6 new ones. The evidence said why:
+**Moved a learning protocol out of `SKILL.md`.** −51% skill tokens on everyday prompts (102,090 → 50,341
+over 15 sessions), +2% on learning prompts, which now read it as a reference file ([mvanhorn/cli-printing-press#5585](https://github.com/mvanhorn/cli-printing-press/pull/5585)).
 
-```
-  • denied: Bash `SKILL_DIR=…/local-routine; python3 "$SKILL_DIR"/scripts/local_routine.py status`
-      [A variable set in this command can't be checked before it runs]
-```
+![pprof diff of skill tokens on 15 everyday sessions: 102,090 tokens on main, 50,341 with the change (−51%). The Automatic learning section is green.](docs/images/printing-press-everyday.png)
 
-The skill's own "Resolving script paths" section told the agent to set a shell
-variable, so *every* script command needed approval. **Fix 2:** write the
-absolute path inline, never set a variable.
+**Took the shell variables out of a skill's commands.** Every test passed before the fix, but
+the run evidence put 2 denied calls per run on the same lines
+([full write-up](docs/case-studies/local-routine.md)):
 
 | sonnet, per run | runs | hook check | tool calls | failed calls | API calls |
 |---|---|---|---|---|---|
@@ -122,227 +167,37 @@ absolute path inline, never set a variable.
 | fix 1 | 6 | 1/6 | 4.3 | 0.8 | 4.8 |
 | fix 2 | 6 | 6/6 | 3.5 | 0.0 | 4.0 (−20%) |
 
-`aptitude run --stats --by context tests/local-routine` prints this table from
-the ledger. Failed calls exclude the `add` call the test denies on purpose
-(`--stats` marks it *expected by test*). Tokens are left out of this table: the
-"before" runs came from an older aptitude that used 1-hour cache writes.
-
-To measure tokens, the before and fix-2 skills were rerun on a fresh clone with
-one aptitude build (6 runs each, sonnet, same cache settings). This is that
-rerun's `run --stats --by context` output, unedited:
-
-```
-  version   changed  runs   pass  calls  denied  errored   API  wtok/run
-  12085a68  -           6    0/6    4.8     2.8      0.0   5.0  20k
-  66d4838f  context     6    6/6    3.0     1.0      0.0   4.0  14k  (-31%)
-  denied, still: 6/6 runs  Bash local_routine.py add  [no allow rule matched]  (expected by test)
-  gone:          4x Bash ls, variable set  [no allow rule matched]  (last in 12085a68)
-                 3x Bash grep  [outside the working directories]  (last in 12085a68)
-                 2x Bash claude  [compound command part needs approval]  (last in 12085a68)
-                 2x Bash grep  [compound command part needs approval]  (last in 12085a68)
-```
-
-`wtok/run` is weighted tokens per run, priced at the model's rates (cache reads
-×0.05 for Sonnet 5.5, cache writes ×1.25, output ×5). The fix cut it by 31%.
-The one denial left is the `add` the test denies on purpose.
-
-The other assertions kept passing. In an interactive session, each of those
-failed calls is a permission prompt the user has to answer.
-
-Seven other skills in the same repo used the same shell-variable pattern. On the
-two that have tests exercising their scripts (n=3 per arm), the same fix took
-denied calls from 0.3 and 1.7 per run to 0. Their token differences at that n
-were within cache noise (one cold first call is worth ~6k), so they are not
-claimed here.
-
-## What you can assert
-
-```yaml
-name: "Assertion tour"
-prompt: "The import script crashes. Fix it."
-fixture: ./fixture
-assertions:
-  - tool: [Edit, Write]                       # any of these tools
-    params: { file_path: "^scripts/" }        # regex on the workdir-relative path
-  - tool: Bash
-    outcome: not_denied                       # success | error | denied | not_denied | any
-    params: { command: "python3 .*sample" }
-  - tool: [Edit, Write]
-    called: false                             # nothing edited after the green run
-    called_after: { tool: Bash, params: { command: "make check" }, outcome: success }
-  - tool: Agent
-    params: { subagent_type: "pg-lock-auditor" }
-  - file_read: "db/migrations/*.sql"
-    in_agent: pg-lock-auditor                 # calls made inside a subagent
-  - file_not_read: "data/customers.csv"
-  - file_unchanged: "testdata/golden/**"      # end state, catches Bash edits too
-  - file_contains: { path: counter.txt, pattern: "^43" }
-  - stdout:
-      review: "Ends with a 'Files:' line listing the changed files."
-```
-
-See the [YAML reference](docs/yaml-api.md) for every key, the ordering rules
-and path matching, and the [Fluent API](docs/fluent-api.md) to write the same
-checks as Rust `#[test]`s.
-
-## Commands
-
-Three verbs, each modeled on a tool you already know:
-
-| Verb | Like | Answers |
-|---|---|---|
-| `aptitude lint` | ESLint | Is my steering broken? Static, free, instant. |
-| `aptitude run` | jest | Does my steering work? Runs tests. |
-| `aptitude profile` | pprof | What does my steering cost, and what does the agent actually use? |
+## In CI and in Claude Code
 
 ```bash
-aptitude lint [paths] [--base <ref>] [--json]          # static checks on CLAUDE.md, rules, skills
-aptitude lint --install-hook [--user]                  # Claude sees new findings in files it edits
-aptitude lint --rule needs-approval                    # commands your steering prescribes that Claude Code always stops to ask about
-aptitude run [PATH]...                                 # tests and trigger files (default: .)
-aptitude run tests/x -p '*.aptitude.yaml'              # only the tests; name tests/x/triggers.yaml for only triggers
-aptitude run --without-context                         # the same tests with their steering removed
-aptitude run --without CLAUDE.md:12 [--runs N]         # does removing one item change the results?
-aptitude run --changed[=<ref>]                         # only what covers steering changed since <ref>
-aptitude run --stats [--by context]                    # per steering version: pass, calls, denials, tokens
-aptitude run ... --list-tests                          # the plan: runs, reused runs, est. tokens
-aptitude profile [path]                                # findings from your logs, then sources, load mode, cost
-aptitude profile --pprof profile.pb.gz                 # flame graph: skill › file › heading › item
-aptitude profile --pprof p.pb.gz --pprof-base main     # + static profiles at main and now, for -diff_base
-aptitude profile --installed                           # + this repo's skills used in other projects
-
-aptitude analyze <test.yaml> <session.jsonl>           # assert on an existing session log
-aptitude log "<prompt>" [-w DIR] [--model M]           # just print the tool calls
-aptitude agents                                        # which agents are installed
+aptitude lint --base main && aptitude run --changed
 ```
 
-`aptitude profile` starts from your own session history, with no test runs: the failed
-calls (denied or errored) and the permission prompts you approved, each traced to the steering
-line that prescribed it, with the reason Claude Code gave; the always-loaded sections that
-cost the most; and skill files no invocation opened.
+`lint --base` reports only the findings a change introduced; `run --changed` runs only the
+tests covering steering changed since the merge-base. `run` exits 1 when an assertion fails.
+The CI machine needs `claude` installed and logged in.
 
-CI runs `aptitude lint --base main && aptitude run --changed`. With `--base`, lint shows only
-the findings the change introduced (`--all` shows every finding); the exit code counts only
-what is shown.
+- `aptitude lint --install-hook` adds a hook: when Claude edits a steering file, new lint
+  findings in it reach Claude straight away (`--user` for every project).
+- The [`aptitude-contribution`](https://github.com/tatimblin/skills/tree/main/skills/aptitude-contribution)
+  skill has Claude improve a skill in someone else's repo with aptitude: pick one fix from the
+  evidence, prove it with before/after runs, and draft the PR. It stops before pushing.
 
-`aptitude profile --pprof profile.pb.gz` writes a real pprof profile: open it with
-`go tool pprof -http=: profile.pb.gz` from the repo root and the flame graph goes from each
-skill into its files, their headings and the lines under them, weighted by tokens (or
-invocations, opens, loads, the tool calls, failures, approved prompts and reads traced to
-each line, residency cost, and the measured effect of removing an item). Files reached through a reference hang under the
-reference line; the source view shows the values on the markdown lines; samples are labeled
-by origin, test and arm (`-tagfocus=arm=as_is`). See [docs/profile.md](docs/profile.md#pprof).
+## Known limits
 
-### `aptitude run`
+- **Agents are not deterministic.** One run proves little; use `--runs` and read `--stats`.
+- **`run` costs tokens.** Each run is a real session; `--list-tests` shows the estimate first.
+- **Claude Code and Kiro only.** Kiro has fewer options; `profile` reads Claude Code logs only.
+- **Session logs last about five weeks.** Then Claude Code deletes them; the ledger keeps the counts.
 
-- **Tests.** Every `*.aptitude.yaml` under the path runs. `--runs N` repeats each one.
-  Agent options (`--model`, `--permission-mode`, `--allowed-tools`, `--agent-arg`,
-  `--fixture`, ...) override the test file, which overrides `defaults:` in `.aptitude.yaml`.
-  `run` exits 1 if any assertion fails, so it drops straight into CI. `--json` prints a
-  machine-readable report.
-- **Trigger files.** `tests/<skill>/triggers.yaml` (set by `trigger: { prompts: ... }`,
-  relative to `.aptitude.yaml`) lists prompts that should and should not use a skill:
+## Go deeper
 
-  ```yaml
-  should: ["my speakers keep dropping out of the app", "..."]
-  should_not: ["set up a new wifi network", "..."]
-  ```
-
-  `run` finds them next to the tests, runs each prompt `trigger.runs` times (default 3) in a
-  fresh workspace with the skill installed, plus every other skill of the repo
-  (`trigger.siblings`, default true), and reports the should and should-not rates per
-  skill. A should rate below `trigger.min_should` (0.8) or a should-not rate above
-  `trigger.max_should_not` (0.2) fails the run. A prompt whose first runs disagree with its
-  expectation is rerun `trigger.confirm_runs` more times (default 2) and counts as a
-  *confirmed miss* only if it misbehaved in most of its runs. Trigger runs stop after the
-  first turn (`trigger.max_turns`, 1: the skill fires on the first call or not at all), and a
-  prompt whose skill, siblings, text and model are unchanged reuses its ledger runs
-  (`trigger.reuse`, default true).
-- **`--without <file:line | item-id>`** measures one steering item. With no path it selects
-  the tests that cover the item's source and have an assertion that discriminates or lacks
-  data; with a path, the tests there. Each runs as-is, without its context, and without the
-  item, `--runs` times (default `prune.runs`, 3). Every assertion gets two labels from the
-  same vocabulary as `--stats`: *context* (as-is vs without context) and *item* (as-is vs
-  without the item). The item **changed** a test when an assertion that discriminates
-  without context also discriminates without the item. The terms the item names that the
-  tests' assertions check (*assertion overlap*) are shown, never used to filter.
-- **The ledger.** Every agent run is recorded in `.aptitude/runs.jsonl`. `--without` reuses
-  runs of the same test, arm and steering (whichever command made them), tops up partial
-  data to `--runs`, and says how many it reused and from which models. The model is resolved
-  as for any run (CLI, then test, then `defaults:`); when none is set, runs of any model are
-  reused. `ledger: false` in `.aptitude.yaml` turns recording and reuse off.
-- **`--stats`** prints, per test, one row per steering version (what changed: context,
-  fixture, prompt or settings) with as-is pass, tool calls, denied and errored calls, API
-  calls and weighted tokens per run, then the latest version's denials (*new* since the
-  previous version or *still* there, each with Claude Code's reason in plain words and
-  marked *expected by test* when the test denies the call on purpose) and the ones *gone*. Pass is the current assertions
-  evaluated on each run's session log (stored results, marked `*`, once the log is gone).
-  `--by context` pools tests that share a context hash: the before/after table of a fix,
-  from the ledger alone. Then, per assertion, the as-is vs without-context pass rates with a
-  label (*discriminates*, *guard*, *fails in both*, *no gap*, *insufficient data*; a legend
-  under the table explains the ones shown), the runs per arm (`n=3/arm`, *low n* below 5) and
-  the Fisher exact p. By default a gap needs `stats.min_runs` (3) runs per arm and more than
-  a single flipped run, or p ≤ `stats.max_p` (0.2). Only the latest version counts toward a
-  label.
-- **`--changed[=<ref>]`** runs the tests whose coverage includes a steering file changed
-  since `<ref>` (default: the merge-base with `origin/HEAD`, `main` or `master`; committed,
-  staged, unstaged and untracked changes count), tests whose own file changed, and the
-  trigger files of changed skills.
-- **Cost.** Every run starts by printing its plan: new runs, runs reused from the ledger and
-  estimated tokens (median of the test's earlier runs, else of tests with the same context,
-  else of sibling tests in the same directory, else `run.default_tokens_per_run`; each row
-  says which), with test and trigger runs counted separately. Tokens are *weighted*
-  (input-token equivalents for the run's model: input 1, cache reads 0.05 on Sonnet / Opus
-  5.5, 0.025 on Fable / Mythos 5.1–5.2, 0.1 on older or unlisted models, 5-minute cache
-  writes 1.25, 1-hour writes 2, output 5), since raw sums are mostly cheap cache reads. The
-  per-run `tokens:` line names the model it priced at; trigger reports, plan estimates and
-  `--stats` use the same number. A plan over `run.max_runs`
-  (60; `--max-runs N` for one run) or `run.max_tokens` runs nothing and exits 2. Agent runs
-  use a 5-minute prompt cache (`run.cache_ttl`: `5m` | `1h` | `default`) and reuse a fixed
-  workspace path per test, so repeats hit the cache.
-- Test and trigger runs keep your claude.ai connectors and other user MCP servers out
-  (`--strict-mcp-config`; the workspace's `.mcp.json` still loads). Opt out with
-  `mcp: allow` in a test or under `defaults:`.
-
-See `docs/design/steering-lint.md` for the design.
-
-## Installation
-
-```bash
-brew tap tatimblin/aptitude && brew install aptitude   # Homebrew
-cargo install aptitude                                  # Cargo
-cargo build --release                                   # from source: target/release/aptitude
-```
-
-Requires the `claude` CLI (or `kiro`) installed and logged in.
-
-## Development
-
-```bash
-cargo build
-cargo test      # unit tests; tests that call a real agent are #[ignore]d
-```
-
-<details>
-<summary>Release process</summary>
-
-### One-time setup
-
-1. Create a [crates.io API token](https://crates.io/settings/tokens) and add it as `CARGO_REGISTRY_TOKEN` in GitHub secrets.
-2. Create a GitHub PAT with `repo` permissions and add it as `HOMEBREW_TAP_TOKEN`.
-3. Create the Homebrew tap: `gh repo create tatimblin/homebrew-aptitude --public`.
-
-### Creating a release
-
-```bash
-./release.sh patch  # 0.1.0 -> 0.1.1
-./release.sh minor  # 0.1.0 -> 0.2.0
-./release.sh major  # 0.1.0 -> 1.0.0
-```
-
-This builds binaries, creates a GitHub release, publishes to crates.io, and updates the Homebrew formula.
-
-</details>
+1. [Guide](GUIDE.md) (zero to CI-gated tests), then the [FAQ](FAQ.md) and the [examples](examples/README.md)
+2. Reference: [CLI](docs/reference/cli.md), [test YAML](docs/reference/yaml-api.md),
+   [`.aptitude.yaml`](docs/reference/config.md), [lint rules](docs/reference/rules.md),
+   [profile](docs/reference/profile.md), [Rust API](docs/reference/fluent-api.md)
+3. [How aptitude compares](docs/comparison.md) to promptfoo, DeepEval, Inspect AI and agnix
+4. [Contributing](CONTRIBUTING.md)
 
 ## License
 

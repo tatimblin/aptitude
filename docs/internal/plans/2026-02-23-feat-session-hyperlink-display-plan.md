@@ -3,7 +3,7 @@ title: "feat: Terminal hyperlinks for session path display"
 type: feat
 status: completed
 date: 2026-02-23
-origin: docs/brainstorms/2026-02-23-session-hyperlink-brainstorm.md
+origin: docs/internal/brainstorms/2026-02-23-session-hyperlink-brainstorm.md
 ---
 
 # Terminal Hyperlinks for Session Path Display
@@ -20,7 +20,7 @@ The current session line is unreadable noise:
 [session: "/Users/tristantimblin/.claude/projects/-Users-tristantimblin-repos-agent-execution-harness-examples-increment-number/fdbb606e-98de-49f3-896c-0aa1b4e57af1.jsonl"]
 ```
 
-The only meaningful identifier is the UUID. The rest is a long project-encoded path that adds no value during normal use. (see brainstorm: docs/brainstorms/2026-02-23-session-hyperlink-brainstorm.md)
+The only meaningful identifier is the UUID. The rest is a long project-encoded path that adds no value during normal use. (see brainstorm: docs/internal/brainstorms/2026-02-23-session-hyperlink-brainstorm.md)
 
 ## Proposed Solution
 
@@ -209,7 +209,7 @@ mod hyperlink_tests {
 
 ## Sources
 
-- **Origin brainstorm:** [docs/brainstorms/2026-02-23-session-hyperlink-brainstorm.md](docs/brainstorms/2026-02-23-session-hyperlink-brainstorm.md) — Key decisions: UUID-only display text, `file://` link target, `TERM_PROGRAM` auto-detect, plain fallback
+- **Origin brainstorm:** [docs/internal/brainstorms/2026-02-23-session-hyperlink-brainstorm.md](../brainstorms/2026-02-23-session-hyperlink-brainstorm.md) — Key decisions: UUID-only display text, `file://` link target, `TERM_PROGRAM` auto-detect, plain fallback
 - OSC 8 spec: https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda
 - Existing formatting: `src/output.rs:77` (`colors_enabled` via `IsTerminal`)
 - Session detection: `src/streaming.rs:216` (`SessionDetected` event)

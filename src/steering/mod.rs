@@ -2,7 +2,7 @@
 //! skills, AGENTS.md, settings) parsed into items with stable IDs, line ranges, load rules,
 //! token costs and resolved references.
 //!
-//! See `docs/design/steering-lint.md` section 5.1. [`build`] is the single entry point that
+//! See `docs/internal/design/steering-lint.md` section 5.1. [`build`] is the single entry point that
 //! produces a [`SteeringModel`]; `aptitude lint`, `run` and `profile` all read it.
 
 pub mod cost;

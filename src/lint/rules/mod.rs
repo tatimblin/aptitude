@@ -1,5 +1,5 @@
 //! Built-in lint rules. Each rule lives in its own module and implements the same public
-//! [`Rule`] trait that user rules use. See `docs/design/steering-lint.md` section 6.1.
+//! [`Rule`] trait that user rules use. See `docs/internal/design/steering-lint.md` section 6.1.
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ pub use steps_reordered::StepsReordered;
 /// Preset enabling the fact and threshold rules (on by default).
 pub const FACTS: &[&str] = &["aptitude:facts"];
 
-/// Every built-in rule: facts and thresholds only. Opinions are user rules (`docs/rules.md`).
+/// Every built-in rule: facts and thresholds only. Opinions are user rules (`docs/reference/rules.md`).
 pub fn builtin() -> Vec<Box<dyn Rule>> {
     vec![
         Box::new(StaleRef),

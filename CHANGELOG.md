@@ -64,7 +64,7 @@ are config, and opinions belong in your own rules.
 
 ### New
 
-**`lint`** (`docs/rules.md`)
+**`lint`** (`docs/reference/rules.md`)
 - 12 built-in rules, each a fact or a threshold:
   - `stale-ref`, `orphan-file`, `skill-frontmatter`, `skill-dependency`
   - `env-undocumented`, `duplicate`, `budget`, `coverage`
@@ -106,7 +106,7 @@ are config, and opinions belong in your own rules.
   - `context: {from}` copies steering in from outside the fixture;
   - `mcp: allow`.
 
-**`profile`** (`docs/profile.md`)
+**`profile`** (`docs/reference/profile.md`)
 - A static view of every steering source: how it loads and how many tokens it costs.
 - From session logs (`--runs`, `--sessions`, `--since`), how each source was used: skills
   invoked, files opened, and failed calls and approval prompts traced to the line that

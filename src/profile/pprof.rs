@@ -19,7 +19,7 @@
 //! values on the markdown lines while the flame graph shows one box per item.
 //!
 //! Sample types (every sample carries all of them; unused ones are zero): see
-//! [`SAMPLE_TYPES`] and `docs/profile.md`. Samples carry string labels for the session
+//! [`SAMPLE_TYPES`] and `docs/reference/profile.md`. Samples carry string labels for the session
 //! group they come from (`origin`, `test`, `arm`, `model`, `steering_hash`, and the
 //! `--label` pairs, those on every sample), `agent` on hot lines, `requested_model` /
 //! `subagent_model` / `subagent_type` on `dispatches` and `subagent_tokens`, and `n` /

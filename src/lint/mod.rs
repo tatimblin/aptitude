@@ -1,5 +1,5 @@
 //! `aptitude lint`: rules over the [`crate::steering::SteeringModel`] that produce
-//! [`diagnostic::Diagnostic`]s. See `docs/design/steering-lint.md` section 6.
+//! [`diagnostic::Diagnostic`]s. See `docs/internal/design/steering-lint.md` section 6.
 
 pub mod baseline;
 pub mod config;

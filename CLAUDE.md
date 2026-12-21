@@ -163,7 +163,7 @@ assertions are written against canonical names regardless of which agent produce
   and resolves refs conservatively (Missing only when clearly missing), assigns load modes.
 - **lint/** — `diagnostic.rs` (Diagnostic, Rule trait), `engine.rs` (preset/extends/rules
   resolution with origins), YAML and script rules (user rules; opinions belong there, see
-  `docs/rules.md`), inline ignores, text/JSON output, `diff.rs` (`--base` tree + git helpers);
+  `docs/reference/rules.md`), inline ignores, text/JSON output, `diff.rs` (`--base` tree + git helpers);
   `rules/` holds the 12 built-ins, all facts or thresholds (`aptitude:facts`); `needs-approval` uses `steering/shell.rs`, shared with run evidence.
 - **attribute/** — the one answer to "which steering line does this call / read / edge belong
   to", used by run evidence and profile alike: `Match<T>` (`None`/`Tie`/`One`), `command.rs`
@@ -294,7 +294,7 @@ assertions:
 
 Ordering is strict: `called_after` = after the LAST reference, `called_before` = before the
 FIRST; a call is never its own reference; a missing reference fails (`called: true`). See
-`docs/yaml-api.md` for the full reference and `docs/fluent-api.md` for the Rust API.
+`docs/reference/yaml-api.md` for the full reference and `docs/reference/fluent-api.md` for the Rust API.
 
 ## Testing Notes
 

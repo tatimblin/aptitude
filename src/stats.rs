@@ -98,7 +98,7 @@ impl Label {
         }
     }
 
-    /// What the label is based on (the legend line; `docs/yaml-api.md` has the same table).
+    /// What the label is based on (the legend line; `docs/reference/yaml-api.md` has the same table).
     pub fn why(self) -> &'static str {
         match self {
             Label::Discriminates => {
@@ -1152,10 +1152,10 @@ mod tests {
         assert!(legend([]).is_empty());
     }
 
-    /// The label table in `docs/yaml-api.md` lists exactly [`Label::ALL`] with their `why()`.
+    /// The label table in `docs/reference/yaml-api.md` lists exactly [`Label::ALL`] with their `why()`.
     #[test]
     fn docs_label_table_matches_the_enum() {
-        let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/yaml-api.md")).unwrap();
+        let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/reference/yaml-api.md")).unwrap();
         let mut lines = doc.lines().skip_while(|l| !l.starts_with("| Label | Meaning |")).skip(2);
         let mut rows: Vec<(String, String)> = Vec::new();
         for l in lines.by_ref() {

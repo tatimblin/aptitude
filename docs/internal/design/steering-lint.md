@@ -136,7 +136,7 @@ IDs combine the heading path with a short content hash, so they stay stable when
 ## 6. Rules
 
 - **YAML rules**: a pattern match on item text or refs and a message. They cover most
-  opinions; `docs/rules.md` has worked examples. A definition needs at least one of `match` (regex over item text),
+  opinions; `docs/reference/rules.md` has worked examples. A definition needs at least one of `match` (regex over item text),
   `match_ref` (regex over each ref value) or `require`. `require: <regex>` reports an item
   that passes the `in`/`kind` filters (and `match`, if also given) but whose text does NOT
   match it; Rust regex has no lookahead, so this is how to say "must start with". With
@@ -195,7 +195,7 @@ is. Each rule belongs to one layer:
 |---|---|---|---|
 | Facts | Nobody; they can be checked | stale refs, what loads where, cost, coverage, measured `run --without` results | Always on |
 | Thresholds | You set the numbers | token budgets, duplicate similarity, runs per arm, `stats.min_gap`, trigger rates | On, neutral defaults |
-| Opinions | You, through your own rules | filler phrases, emphasis, placement policy, skill description style | Not built in; examples in `docs/rules.md` |
+| Opinions | You, through your own rules | filler phrases, emphasis, placement policy, skill description style | Not built in; examples in `docs/reference/rules.md` |
 
 ```yaml
 extends: [aptitude:facts, ./team-style.yaml]   # team-style.yaml: your YAML opinion rules

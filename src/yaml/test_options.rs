@@ -535,7 +535,7 @@ assertions:
             "mcp", "template",
         ];
         expected.sort_unstable();
-        assert_eq!(keys, expected, "update docs/yaml-api.md if the key set changed");
+        assert_eq!(keys, expected, "update docs/reference/yaml-api.md if the key set changed");
     }
 
     #[test]

@@ -315,9 +315,9 @@ pub fn should_use_batch_processing(assertion_count: usize) -> bool {
 ## Related Documentation
 
 ### Core Documentation
-- `/docs/plans/2026-02-22-feat-llm-powered-stdout-review-plan.md` - Technical specification
-- `/docs/fluent-api.md` - Updated fluent API documentation with StdoutAssertion examples
-- `/docs/yaml-api.md` - Updated YAML format documentation for stdout review assertions
+- `/docs/internal/plans/2026-02-22-feat-llm-powered-stdout-review-plan.md` - Technical specification
+- `/docs/reference/fluent-api.md` - Updated fluent API documentation with StdoutAssertion examples
+- `/docs/reference/yaml-api.md` - Updated YAML format documentation for stdout review assertions
 
 ### Performance and Issues
 - `/todos/001-pending-p1-performance-llm-grading-bottleneck.md` - **Critical**: 100,000x slowdown from LLM grading

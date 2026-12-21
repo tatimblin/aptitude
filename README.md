@@ -4,14 +4,15 @@
 
 [![Crates.io](https://img.shields.io/crates/v/aptitude.svg)](https://crates.io/crates/aptitude) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A profiler for asserting on agent behavior. Measure correctness, performance, and context in your
-skills or steering. Put aptitude in the hands of your agent to power self-improvement.
+A profiler for asserting on agent behavior. Measure correctness, efficiency, and context in your
+skills or codebase steering. [Put aptitude in the hands of your agent](#in-ci-and-in-claude-code)
+to power self-improvement.
 
 [Guide](GUIDE.md) · [FAQ](FAQ.md) · [Reference](docs/reference/cli.md) · [Examples](examples/README.md)
 
 ![pprof diff flame graph of skill tokens, 10 migration sessions: 53,917 tokens on main, 48,467 with the change (−10%). The two migration guides leave SKILL.md (green) and come back as references/ files (red) only in the sessions that need them.](docs/images/sanity-singletons-migration.png)
 
-*A skill before and after a change: two `aptitude profile --pprof` files from real sessions, diffed with `go tool pprof -diff_base`. Each box is a heading or line of the skill, sized by the tokens it put in context; green is fewer than before, red is more ([the PR](https://github.com/sanity-io/agent-toolkit/pull/135)).*
+*A real skill change ([sanity-io/agent-toolkit#135](https://github.com/sanity-io/agent-toolkit/pull/135)): green is fewer tokens than before, red is more. The moved guides now load only in the sessions that need them.*
 
 ## Three commands
 

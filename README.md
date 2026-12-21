@@ -4,10 +4,10 @@
 
 [![Crates.io](https://img.shields.io/crates/v/aptitude.svg)](https://crates.io/crates/aptitude) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Steering is what you give a coding agent to shape its work: your `CLAUDE.md`, rules, skills,
-subagents and hooks. aptitude gives the agent a task and watches which instructions fire: it
-asserts on what the agent read and did, checks the steering is sound, and measures what it
-costs.
+A profiler for asserting on agent behavior. Give your coding agent a task and see which of your
+instructions fire: what it read, what it did because of them, and what they cost. It works on
+your steering, everything you give an agent to shape its work: `CLAUDE.md`, rules, skills,
+subagents and hooks.
 
 [Guide](GUIDE.md) · [FAQ](FAQ.md) · [Reference](docs/reference/cli.md) · [Examples](examples/README.md)
 

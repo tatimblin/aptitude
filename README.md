@@ -4,10 +4,8 @@
 
 [![Crates.io](https://img.shields.io/crates/v/aptitude.svg)](https://crates.io/crates/aptitude) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A profiler for asserting on agent behavior. Give your coding agent a task and see which of your
-instructions fire: what it read, what it did because of them, and what they cost. It works on
-your steering, everything you give an agent to shape its work: `CLAUDE.md`, rules, skills,
-subagents and hooks.
+A profiler for asserting on agent behavior. Measure correctness, performance, and context in your
+skills or steering. Put aptitude in the hands of your agent to power self-improvement.
 
 [Guide](GUIDE.md) · [FAQ](FAQ.md) · [Reference](docs/reference/cli.md) · [Examples](examples/README.md)
 
@@ -16,6 +14,9 @@ subagents and hooks.
 *A skill before and after a change: two `aptitude profile --pprof` files from real sessions, diffed with `go tool pprof -diff_base`. Each box is a heading or line of the skill, sized by the tokens it put in context; green is fewer than before, red is more ([the PR](https://github.com/sanity-io/agent-toolkit/pull/135)).*
 
 ## Three commands
+
+*Steering* is everything you give an agent to shape its work: `CLAUDE.md`, rules, skills,
+subagents and hooks.
 
 | Command | Like | Answers | Cost |
 |---|---|---|---|
